@@ -41,7 +41,7 @@ Rules for the values:
 ## 4. Kinds and limits
 
 - `ssh`: a new grant for the listed nodes. The certificate life is at most 60 minutes.
-- `ssh-extend`: more time for an existing grant. The nodes stay the same.
+- `ssh-extend`: more time for an existing grant. The nodes must equal the approved set that the signer state holds for the grant. The set can have grown by an `ssh-amend` token.
 - `ssh-amend`: a node that is not in the approved set. The grant keeps its expiry. The verifier finds the grant by `pod` and `session`. A change inside the approved set and window needs no token. Removing a node never needs a token.
 
 The limits keep the rules of the system that Keywarden replaces:
@@ -83,12 +83,20 @@ The signer checks the token itself. It gets the token and the request from the b
 3. `pod`, the requested nodes and the requested life match the claims and the limits in section 4. For `ssh-extend`, the grant must exist in the signer state.
 4. The `jti` is not in the signer state. The signer writes `jti`, pod, key fingerprint, nodes and window end to a state file. The file is readable only by the signer user (mode 0700 folder). A second first sign of the same `jti` is refused.
 
+**Amend sign** (an `ssh-amend` token):
+
+1. The signature is valid for a trusted `kid` and `iss`.
+2. `aud`, `kind`, `version`, the skew rule and `exp` hold. Now is not after `exp` plus 30 seconds.
+3. `minutes` is 0. The grant exists in the signer state for the same `pod` and `session`. The certificate expires at the window end that the state holds.
+4. The `jti` is not in the signer state.
+5. The signer adds the token nodes to the approved set in the state. It stores the token and the `jti`.
+
 **Re-sign** (an amend inside the approved set, or a renewal of the same certificate life):
 
-1. The signature of the original token is valid. The signer keeps the original token in its state. It ignores `exp`.
+1. The signature of every stored token of the grant is valid (the first token, and each `ssh-amend` token). The signer keeps these tokens in its state. It ignores `exp`.
 2. Now is before the window end that the state holds.
 3. The pod and the key fingerprint equal the state.
-4. The nodes are a subset of the token nodes.
+4. The nodes are a subset of the approved set in the state. The approved set is the union of the nodes of the first token and of every `ssh-amend` token.
 5. The new certificate expires at or before the window end.
 
 **Attestation.** The signer signs only for a node with a fresh attestation:
@@ -98,7 +106,9 @@ The signer checks the token itself. It gets the token and the request from the b
 - The broker passes the signed attestation to the signer. The signer checks the node key, the age (at most 2 minutes), and that the CA fingerprint equals its own CA.
 - A compromised node can forge only its own attestation. A compromised broker cannot forge any.
 
-The signer state is local to the node. If the state is lost, the signer refuses re-signs and extends. A new grant then needs a new token. The central spend in the database still stops use of the same token on another node.
+The signer state is local to the node. It is in a host folder on the node. The signer user owns the folder (mode 0700). The old and the new signer pod of a rollout share the folder. Each read-check-write runs under an exclusive file lock (`flock`). The signer replaces the file with an atomic rename. So two signers on one node, during a rollout, cannot both pass the same `jti` check. A restart or a rollout does not lose the state.
+
+If the state is lost (for example the host folder is removed), the signer refuses re-signs and extends. A new grant then needs a new token. The central spend in the database still stops use of the same token on another node.
 
 ## 8. Cancel table
 
