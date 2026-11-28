@@ -34,9 +34,9 @@ Build Keywarden as a separate project. It has these parts:
 The main choices:
 
 1. **Separate daemon.** Keywarden does not run inside an approval or chat application. That application only issues approvals.
-2. **Per-node placement.** The `broker` and the `signer` run on each node. The `node` role runs on the host next to `sshd`. Agent pods call the daemon on their own node over a node-local unix socket.
+2. **Per-node placement.** The `broker` and the `signer` run on each node. The `node` role runs on the host next to `sshd`. Agent pods call the daemon on their own node over a node-local unix socket. The `node` role does not call the database. It talks only to the daemon on its own node, over a unix socket that only root can use. The daemon writes the node attestation and reads the revocations for it.
 3. **PostgreSQL state.** The store is PostgreSQL behind a `Store` trait. The tables are `approval_spent`, `approval_cancel`, `grant`, `grant_event` (append only), `revocation`, `node_attest` and `audit`.
-4. **Signed approvals.** An approval is a PASETO v4.public token. The owner side signs it. The broker and the signer check it offline. The broker spends its nonce once. See [the token specification](../approval-token.md).
+4. **Signed approvals.** An approval is a PASETO v4.public token. The owner side signs it. The broker and the signer check it offline. The broker spends its nonce once. See [the token specification](../approval-token.md). Section 7 of the specification lists what the signer checks for a first sign and for a re-sign after the token has expired.
 5. **Small signer.** The signer is its own process and has its own user ID. It has no network (seccomp allows only `AF_UNIX`). It checks `SO_PEERCRED` on every connection. It has no database or cluster credentials. Its code is under 1500 lines.
 6. **Orchestrator keeps only enforcement.** The cluster keeps only the per-node pod labels that a network policy selects. The daemon sets them from the database.
 
@@ -44,8 +44,8 @@ The main choices:
 
 - The certificate principal is `agent-<10 hex>`.
 - Only ed25519 keys are accepted.
-- The maximum life is 240 minutes.
-- The signer signs only for nodes that are in the token and are attested.
+- A new grant lasts at most 60 minutes. No expiry is later than the first grant plus 240 minutes, also after an extension.
+- The signer signs only for nodes that are in the token and have a fresh, signed attestation.
 
 ### The node role
 
@@ -53,8 +53,9 @@ The `node` role replaces the Python program. It does these jobs:
 
 - It answers the user database queries and the principals command of `sshd`.
 - It ends the sessions of expired certificates.
-- It keeps the revocation list (`RevokedKeys`).
-- It attests the node every minute. The attestation proves that `sshd -T` is valid, that the live `TrustedUserCAKeys` fingerprint equals the current CA, and that a loopback test certificate works. The record has a 2 minute time to live.
+- It keeps the revocation list (`RevokedKeys`). The `sshd` setting is only inside the match block for agent users, so a bad list never locks out other users. An empty valid list exists before the `sshd` configuration names it. The `node` role replaces the list with an atomic rename and keeps the `sshd -t` check before each reload.
+- It attests the node every minute. The attestation proves that `sshd -T` is valid, that the live `TrustedUserCAKeys` fingerprint equals the current CA, that the revocation list is readable, and that a loopback test certificate works. The `node` role signs the attestation with a per-node key. The signer holds the list of trusted node keys. The record has a 2 minute time to live.
+- It reads the `revocation` table (through the daemon) after the last id that it applied. It does this at each reconnect and each minute, so a missed notification is never lost.
 
 ## 3. Alternatives considered
 
@@ -84,10 +85,10 @@ The `node` role replaces the Python program. It does these jobs:
 
 Rules:
 
-- The signer checks the token itself. A broker break-in cannot make a certificate that no owner approved.
+- The signer checks the token itself. A broker break-in cannot make a certificate that no owner approved. The signer also keeps a state file (owner only) so that a token is used once for a first sign and a re-sign stays inside the approved window. The signer trusts attestations only when a trusted node key signed them.
 - A process that runs as a normal host user cannot forge an approval. It cannot read the signing key.
-- The socket for agent pods is a hostPath folder. The daemon maps the peer process to its pod and pod user ID. The projected service-account token is a second check.
-- The break-glass issuer is an owner-only command-line tool with its own key. It is a bridge until the approval service issues tokens. It is not a permanent second path.
+- The socket for agent pods is a hostPath folder. The folder is mounted read-only into agent pods, because a connect needs no write access. The daemon needs the host process view. It reads the peer with `SO_PEERPIDFD` (or a pidfd plus a second check of the process ID) before it reads the cgroup, so a reused process ID cannot give a wrong pod. It maps the peer process to its pod and pod user ID. The projected service-account token is a second check. A security review must cover this mapping.
+- The break-glass issuer is an owner-only command-line tool with its own key. It is a bridge until the approval service issues tokens. It is not a permanent second path. The agent host user must never be able to read its key as plain text. Use a hardware key, or a passphrase-encrypted file whose passphrase is not stored on the host. Each use is counted, audited and raises an info alert.
 
 ## 6. Failure modes
 
@@ -97,7 +98,7 @@ Rules:
 | Approval service down, revoke | Works. Revoke needs no approval. |
 | Approval service down, open sessions | Continue until expiry. The node role then ends them. |
 | Database down, issue or extend | Fails closed with a retryable 503. |
-| Database down, revoke | Works on the node. The daemon removes the label, adds the serial to the local revocation list and ends the sessions. The tombstone goes to a local spool. The daemon retries it and raises an alert. |
+| Database down, revoke | Works at once on the node of the pod. The daemon removes the label, which stops new connections to TCP 22. It adds the serial to the local revocation list and ends the sessions on that node. The tombstone goes to a local spool. The daemon retries it and raises an alert. Other nodes apply the revocation list and end their sessions when they read the tombstone, or when the certificate expires. Each node reads missed tombstones in order at each reconnect and each minute. An alert fires when a node has not applied a tombstone within 2 minutes. |
 | Daemon down on one node | Only that node returns 503. Other nodes work. Open sessions continue until expiry. |
 | Signer down on one node | No new certificate on that node. Revoke still works. |
 | A node loses CA trust | The attestation expires after 2 minutes. The node is not offered and not signed. |
@@ -124,8 +125,8 @@ Measured against the current Go and Python system. The targets are for each node
 |---|---|
 | 1. A node offered without CA trust | The node role writes an attestation every minute. The broker offers a node, and the signer signs for it, only when the attestation is fresh and names the current CA. The node list in the configuration is an upper bound, not the truth. |
 | 2. Unreliable read of the approval | There is no read of another system. The token is checked offline. The only remote call is one database write. |
-| 3. A node change needs a revoke | An `ssh-amend` change inside the approved node set and window signs the same key again with no new approval. Removing a node never needs approval. A node outside the set needs an `ssh-amend` token, never a revoke. |
-| 4. Pods cannot reach the broker | Pods use the node-local socket. No Service, selector or network policy is on the path. Each agent pod runs a start-up self-test and a canary that connect and call `status`. A failure fails readiness and raises an alert. |
+| 3. A node change needs a revoke | An `ssh-amend` change inside the approved node set and window signs the same key again with no new approval. The signer allows this re-sign because it keeps the original token and the window (token specification, section 7). Removing a node never needs approval. A node outside the set needs an `ssh-amend` token, never a revoke. |
+| 4. Pods cannot reach the broker | Pods use the node-local socket. No Service, selector or network policy is on the path. Each agent pod runs a start-up self-test and a canary that connect and call `status`. A failure fails readiness and raises an alert. The daemon rolls out without a gap (see section 10). |
 | 5. Revoke refused | Revoke has no approval, no version check and no database on its path. Any node daemon accepts it for its caller pod. It is idempotent. A test runs it with the approval service and PostgreSQL stopped. |
 | 6. Empty event table | There is no foreign event table. The contract is the token specification with test vectors that run in both CIs. The daemon exports `approval_tokens_total{result}`. An alert fires when valid tokens fall to zero while requests arrive. |
 
@@ -134,7 +135,49 @@ Measured against the current Go and Python system. The targets are for each node
 A deployment with a Go broker and a Python node provider moves without downtime:
 
 1. Keep the same CA key and the same `TrustedUserCAKeys`. Certificates from both systems are valid during the whole move.
-2. Shadow phase: Keywarden runs beside the old broker on every node. It decides on a copy of each request but does not sign. A metric compares the decisions. The gate is one week with no unexplained difference.
-3. Cutover phase: move one node at a time. A per-node flag switches the principals command and the pod socket. The gate for each node is a canary login, a revoke test and 24 hours without error.
-4. Rollback: flip the per-node flag back. The old parts stay installed until the end.
+2. Shadow phase: Keywarden runs beside the old broker on every node. It decides on a copy of each request but does not sign and writes no label. The copy holds the pod identity, the node set and the limits, because the old broker has no token. The shadow compares the pod identity, the node set, the attestation, the limits, the extension cap and the revoke result. The token path is tested in parallel with the command-line issuer. The shadow spends nonces only in a shadow table. The gate is one week with no unexplained difference.
+3. Cutover phase: move one node at a time. A flag for each node switches the principals command and the pod client. The gate for each node is a canary login, a revoke test, a cross test and 24 hours without error.
+4. Rollback: flip the flag back. The old parts stay installed until the end.
 5. Removal phase: after all nodes run one week without error, remove the old parts.
+
+### Coexistence of labels
+
+The old broker sweeps every pod that has its label and removes labels without its own grant record. So during the shadow and cutover phases:
+
+- Keywarden marks each grant that it owns with a marker label.
+- A small change in the old broker makes its sweep skip pods that have the marker.
+- The Keywarden reconciler touches only pods that have the marker.
+- The admission policy that limits who may change the grant labels allows the Keywarden account to set the same labels and the marker.
+- The removal phase removes the exception and the marker rule.
+
+### Wire compatibility until the removal phase
+
+Both systems must accept each other's certificates and records:
+
+- Keywarden certificates use the existing key ID grammar and the same user name for the same pod.
+- The `node` role keeps the user ID rule, the home folder root, the users state folder, the user database service name and the metric names of the Python provider.
+- Serials are random 64-bit values from one space, so a revocation entry never matches a certificate of the other system by chance.
+- The gate for each node includes a cross test: an old certificate on a Keywarden node, and a Keywarden certificate on a node that still runs the old provider.
+
+### Switch of running pods
+
+A pod spec is made before the pod is scheduled, so a chart value for one node cannot switch running pods. So:
+
+- Every agent pod mounts the node folder read-only from the first phase.
+- The node setup writes a flag file for each node into that folder.
+- The pod client reads the flag at each call. It uses the Keywarden socket or the old broker.
+- The old broker stays reachable until the removal phase. A rollback then switches running pods too.
+
+### Nodes without a node role
+
+A node that cannot run the `node` role (for example a laptop) cannot be attested. Keywarden does not offer it. Requests for such a node go to the old broker until a separate change ports its rules and defines its gate. The removal phase waits for that change.
+
+## 10. Rollout of the daemon
+
+The `broker` and the `signer` run as one pod on each node, and a node has only one daemon. A restart must not leave a node without one:
+
+- The rollout uses `maxSurge: 1` and `maxUnavailable: 0`.
+- Each pod binds its own socket in the hostPath folder (the name holds the pod UID).
+- After readiness, the pod renames a stable link in the same folder to its own socket. A rename is atomic, and a client resolves the path at each connect.
+- On SIGTERM the old pod fails readiness, closes its listener, finishes its requests and exits.
+- A test runs a client loop during a rollout. It must see no connect failure.
