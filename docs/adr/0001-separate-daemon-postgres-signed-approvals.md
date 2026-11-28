@@ -36,7 +36,7 @@ The main choices:
 1. **Separate daemon.** Keywarden does not run inside an approval or chat application. That application only issues approvals.
 2. **Per-node placement.** The `broker` and the `signer` run on each node. The `node` role runs on the host next to `sshd`. Agent pods call the daemon on their own node over a node-local unix socket. The `node` role does not call the database. It talks only to the daemon on its own node, over a unix socket that only root can use. The daemon writes the node attestation and reads the revocations for it.
 3. **PostgreSQL state.** The store is PostgreSQL behind a `Store` trait. The tables are `approval_spent`, `approval_cancel`, `grant`, `grant_event` (append only), `revocation`, `node_attest` and `audit`.
-4. **Signed approvals.** An approval is a PASETO v4.public token. The owner side signs it. The broker and the signer check it offline. The broker spends its nonce once. See [the token specification](../approval-token.md). Section 7 of the specification lists what the signer checks for a first sign and for a re-sign after the token has expired.
+4. **Signed approvals.** An approval is a PASETO v4.public token. The owner side signs it. The broker and the signer check it offline. The broker spends its nonce once. See [the token specification](../approval-token.md). Section 7 of the specification lists what the signer checks for a first sign, an amend sign and a re-sign after the token has expired.
 5. **Small signer.** The signer is its own process and has its own user ID. It has no network (seccomp allows only `AF_UNIX`). It checks `SO_PEERCRED` on every connection. It has no database or cluster credentials. Its code is under 1500 lines.
 6. **Orchestrator keeps only enforcement.** The cluster keeps only the per-node pod labels that a network policy selects. The daemon sets them from the database.
 
@@ -45,7 +45,7 @@ The main choices:
 - The certificate principal is `agent-<10 hex>`.
 - Only ed25519 keys are accepted.
 - A new grant lasts at most 60 minutes. No expiry is later than the first grant plus 240 minutes, also after an extension.
-- The signer signs only for nodes that are in the token and have a fresh, signed attestation.
+- The signer signs only for nodes in the approved set of the grant (specification, section 7) that have a fresh, signed attestation.
 
 ### The node role
 
@@ -85,7 +85,7 @@ The `node` role replaces the Python program. It does these jobs:
 
 Rules:
 
-- The signer checks the token itself. A broker break-in cannot make a certificate that no owner approved. The signer also keeps a state file (owner only, in a host folder, locked and replaced by an atomic rename, so it survives a rollout) so that a token is used once for a first sign and a re-sign stays inside the approved window. The signer trusts attestations only when a trusted node key signed them.
+- The signer checks the token itself. A broker break-in cannot make a certificate that no owner approved. The signer also keeps a state file (owner only, in a host folder, locked with a separate lock file and replaced by an atomic rename, so it survives a rollout) so that a token is used once for a first sign and a re-sign stays inside the approved window. The signer trusts attestations only when a trusted node key signed them.
 - A process that runs as a normal host user cannot forge an approval. It cannot read the signing key.
 - The socket for agent pods is a hostPath folder. The folder is mounted read-only into agent pods, because a connect needs no write access. The daemon needs the host process view. It reads the peer with `SO_PEERPIDFD` (or a pidfd plus a second check of the process ID) before it reads the cgroup, so a reused process ID cannot give a wrong pod. It maps the peer process to its pod and pod user ID. The projected service-account token is a second check. A security review must cover this mapping.
 - The break-glass issuer is an owner-only command-line tool with its own key. It is a bridge until the approval service issues tokens. It is not a permanent second path. The agent host user must never be able to read its key as plain text. Use a hardware key, or a passphrase-encrypted file whose passphrase is not stored on the host. Each use is counted, audited and raises an info alert.
@@ -146,7 +146,7 @@ The old broker sweeps every pod that has its label and removes labels without it
 
 - Ownership is per label, not per pod. A pod can hold labels of both systems for a time.
 - Keywarden marks each grant that it owns with a marker label.
-- Keywarden sets and removes only the node labels of its own grant rows, and the marker. It never removes the shared umbrella label while an old grant record exists on the pod. It never touches a label for a node that has no node role.
+- Keywarden sets and removes only the node labels of its own grant rows, and the marker. It never sets or removes the shared umbrella label. It never touches a label for a node that has no node role.
 - A small change in the old broker makes it write, on a marked pod, only the node labels of its own old and new grant, and keep the umbrella label. Its sweep on a marked pod checks only the labels that its own record names.
 - The pod client routes by target. A node without a node role goes to the old broker until the removal phase. A revoke goes to both systems until the removal phase.
 - A test in the cutover phase: a pod with a Keywarden grant gets and loses an old-broker grant, and its Keywarden labels stay.
