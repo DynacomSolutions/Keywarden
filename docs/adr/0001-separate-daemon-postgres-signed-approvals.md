@@ -85,7 +85,7 @@ The `node` role replaces the Python program. It does these jobs:
 
 Rules:
 
-- The signer checks the token itself. A broker break-in cannot make a certificate that no owner approved. The signer also keeps a state file (owner only) so that a token is used once for a first sign and a re-sign stays inside the approved window. The signer trusts attestations only when a trusted node key signed them.
+- The signer checks the token itself. A broker break-in cannot make a certificate that no owner approved. The signer also keeps a state file (owner only, in a host folder, locked and replaced by an atomic rename, so it survives a rollout) so that a token is used once for a first sign and a re-sign stays inside the approved window. The signer trusts attestations only when a trusted node key signed them.
 - A process that runs as a normal host user cannot forge an approval. It cannot read the signing key.
 - The socket for agent pods is a hostPath folder. The folder is mounted read-only into agent pods, because a connect needs no write access. The daemon needs the host process view. It reads the peer with `SO_PEERPIDFD` (or a pidfd plus a second check of the process ID) before it reads the cgroup, so a reused process ID cannot give a wrong pod. It maps the peer process to its pod and pod user ID. The projected service-account token is a second check. A security review must cover this mapping.
 - The break-glass issuer is an owner-only command-line tool with its own key. It is a bridge until the approval service issues tokens. It is not a permanent second path. The agent host user must never be able to read its key as plain text. Use a hardware key, or a passphrase-encrypted file whose passphrase is not stored on the host. Each use is counted, audited and raises an info alert.
@@ -125,7 +125,7 @@ Measured against the current Go and Python system. The targets are for each node
 |---|---|
 | 1. A node offered without CA trust | The node role writes an attestation every minute. The broker offers a node, and the signer signs for it, only when the attestation is fresh and names the current CA. The node list in the configuration is an upper bound, not the truth. |
 | 2. Unreliable read of the approval | There is no read of another system. The token is checked offline. The only remote call is one database write. |
-| 3. A node change needs a revoke | An `ssh-amend` change inside the approved node set and window signs the same key again with no new approval. The signer allows this re-sign because it keeps the original token and the window (token specification, section 7). Removing a node never needs approval. A node outside the set needs an `ssh-amend` token, never a revoke. |
+| 3. A node change needs a revoke | A change inside the approved node set and window signs the same key again with no new approval. The signer allows this re-sign because it keeps the original token and the window (token specification, section 7). Removing a node never needs approval. A node outside the set needs an `ssh-amend` token, never a revoke. |
 | 4. Pods cannot reach the broker | Pods use the node-local socket. No Service, selector or network policy is on the path. Each agent pod runs a start-up self-test and a canary that connect and call `status`. A failure fails readiness and raises an alert. The daemon rolls out without a gap (see section 10). |
 | 5. Revoke refused | Revoke has no approval, no version check and no database on its path. Any node daemon accepts it for its caller pod. It is idempotent. A test runs it with the approval service and PostgreSQL stopped. |
 | 6. Empty event table | There is no foreign event table. The contract is the token specification with test vectors that run in both CIs. The daemon exports `approval_tokens_total{result}`. An alert fires when valid tokens fall to zero while requests arrive. |
@@ -144,9 +144,12 @@ A deployment with a Go broker and a Python node provider moves without downtime:
 
 The old broker sweeps every pod that has its label and removes labels without its own grant record. So during the shadow and cutover phases:
 
+- Ownership is per label, not per pod. A pod can hold labels of both systems for a time.
 - Keywarden marks each grant that it owns with a marker label.
-- A small change in the old broker makes its sweep skip pods that have the marker.
-- The Keywarden reconciler touches only pods that have the marker.
+- Keywarden sets and removes only the node labels of its own grant rows, and the marker. It never removes the shared umbrella label while an old grant record exists on the pod. It never touches a label for a node that has no node role.
+- A small change in the old broker makes it write, on a marked pod, only the node labels of its own old and new grant, and keep the umbrella label. Its sweep on a marked pod checks only the labels that its own record names.
+- The pod client routes by target. A node without a node role goes to the old broker until the removal phase. A revoke goes to both systems until the removal phase.
+- A test in the cutover phase: a pod with a Keywarden grant gets and loses an old-broker grant, and its Keywarden labels stay.
 - The admission policy that limits who may change the grant labels allows the Keywarden account to set the same labels and the marker.
 - The removal phase removes the exception and the marker rule.
 
@@ -177,7 +180,9 @@ A node that cannot run the `node` role (for example a laptop) cannot be attested
 The `broker` and the `signer` run as one pod on each node, and a node has only one daemon. A restart must not leave a node without one:
 
 - The rollout uses `maxSurge: 1` and `maxUnavailable: 0`.
+- The signer state is in a host folder on the node, shared by the old and the new pod, and locked (see the token specification, section 7). So a rollout does not lose it, and two signers on one node never share a write.
 - Each pod binds its own socket in the hostPath folder (the name holds the pod UID).
 - After readiness, the pod renames a stable link in the same folder to its own socket. A rename is atomic, and a client resolves the path at each connect.
 - On SIGTERM the old pod fails readiness, closes its listener, finishes its requests and exits.
 - A test runs a client loop during a rollout. It must see no connect failure.
+- A test makes a re-sign after a rollout of the daemon. It must succeed.
