@@ -2,7 +2,7 @@
 
 Keywarden gives AI agents short-lived SSH access to cluster nodes. An owner approves each request. Keywarden then signs a short-lived SSH certificate. It ends the access when the time runs out, or when the agent or the owner revokes it.
 
-Status: design, no code yet. The first document is [ADR 0001](docs/adr/0001-separate-daemon-postgres-signed-approvals.md).
+Status: Phase 1 workspace scaffold and `keywarden-token` v1 crate implemented. The first document is [ADR 0001](docs/adr/0001-separate-daemon-postgres-signed-approvals.md).
 
 ## Components
 

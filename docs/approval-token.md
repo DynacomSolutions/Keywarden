@@ -1,6 +1,6 @@
 # Approval token specification (draft)
 
-Status: draft for version 1. No code exists yet. The `keywarden-token` crate will hold the reference code and the test vectors. The vectors will come with the first release of the crate. Every issuer and every verifier must pass them in its own CI.
+Status: version 1 implemented in `crates/keywarden-token`. The `keywarden-token` crate holds the reference implementation and the shared test vectors (`crates/keywarden-token/vectors/v1-approval-tokens.json`). Every issuer and every verifier must pass them in its own CI.
 
 ## 1. Purpose
 
@@ -20,17 +20,21 @@ An approval token proves that an owner allowed one specific access. The agent ca
 |---|---|---|
 | `iss` | string | The ID of the issuer, for example `approval-service` or `break-glass`. The verifier checks it against the trusted key list (section 5). |
 | `aud` | string | Must be `keywarden:<deployment id>`. A verifier accepts only its own deployment ID. |
-| `kind` | string | `ssh`, `ssh-extend` or `ssh-amend`. |
+| `kind` | string | `ssh`, `ssh-extend`, `ssh-amend`, `db-read`, `cloudwarden-secret` or `gws-token`. |
 | `pod` | string | The unique ID of the agent pod that may use the token. |
 | `session` | string | The agent session that asked for the access. |
-| `nodes` | array of string | The nodes that the owner approved. At least one. Each name is unique and not empty. |
-| `minutes` | integer | The life of the certificate. At least 1 for `ssh` and `ssh-extend`. Must be 0 for `ssh-amend`. The limits are in section 4. |
-| `jti` | string | A random nonce. At least 128 bits. The broker spends it once. |
+| `nodes` | array of string | Required for SSH kinds only. The nodes that the owner approved. At least one. Each name is unique and not empty. |
+| `minutes` | integer | The life of the grant in minutes. At least 1 for `ssh`, `ssh-extend`, `db-read`, `cloudwarden-secret` and `gws-token`. Must be 0 for `ssh-amend`. The limits are in section 4. |
+| `jti` | string | A random nonce. At least 128 bits (at least 22 URL-safe ASCII characters). The broker spends it once. |
 | `iat` | string | When the issuer made the token. |
 | `exp` | string | Must equal `iat` plus 10 minutes. |
 | `approver` | string | The ID of the owner who approved. |
-| `version` | integer | The token specification version. Version 1 for this draft. |
+| `version` | integer | The token specification version. Version 1 for this specification. |
 | `key` | string | Optional. The SHA-256 fingerprint of the agent public key. Use it when the agent makes the key before it asks. A verifier that finds `key` rejects a request with another key. |
+| `tenant` | string | Required for `db-read` only. The target database tenant name. |
+| `secret` | string | Required for `cloudwarden-secret` only. The approved secret reference. |
+| `account` | string | Required for `gws-token` only. The target Google Workspace account. |
+| `scope` | string | Required for `gws-token` only. Either `readonly` or `readwrite`. |
 
 Rules for the values:
 
@@ -128,4 +132,4 @@ An owner Deny or Cancel after the token was issued inserts the `jti` into `appro
 
 ## 10. Test vectors
 
-The vectors will be a set of JSON files in the `keywarden-token` crate. Each file holds the keys, the token, the verification time and the expected result. Issuers and verifiers in other repositories copy the same files into their CI.
+The vectors live in `crates/keywarden-token/vectors/v1-approval-tokens.json`. The file holds the trusted keys, the deployment ID, each token, the verification time and the expected result or error code. Issuers and verifiers in other repositories copy the same file into their CI.
