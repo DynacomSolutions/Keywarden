@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use keywarden_token::{
-    format_utc_rfc3339, parse_utc_rfc3339, verify_token, TokenError, TokenKind, TrustedKeyRing,
-    VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
+    derive_principal, format_utc_rfc3339, parse_utc_rfc3339, verify_token, TokenError, TokenKind,
+    TrustedKeyRing, VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
     DEFAULT_MAX_WINDOW_MINUTES,
 };
 use serde::{Deserialize, Serialize};
@@ -161,6 +161,11 @@ impl SignerService {
     fn sign_inner(&self, req: &SignRequest) -> Result<SignResponse, E> {
         let now = (self.clock)().to_offset(UtcOffset::UTC);
         validate_principal(&req.principal)?;
+        let expected = derive_principal(&req.pod);
+        ensure(
+            req.principal == expected && req.user == expected,
+            E::InvalidRequest("principal and user must match the pod UID".into()),
+        )?;
         let req_nodes = unique_nodes(&req.nodes)?;
         let (user_key, key_fp) = parse_ed25519_public_key(&req.public_key)?;
         self.cfg.static_targets.check_grant(&req_nodes, None)?;

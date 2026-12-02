@@ -405,9 +405,9 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: "alice".to_owned(),
+            user: pod_principal().to_owned(),
             thread: "thread-1".to_owned(),
-            principal: "agent-0123456789".to_owned(),
+            principal: pod_principal(),
             public_key: user_pubkey.clone(),
             nodes: vec!["node-a".to_owned()],
             minutes: Some(20),
@@ -446,9 +446,9 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: "alice".to_owned(),
+            user: pod_principal().to_owned(),
             thread: "thread-1".to_owned(),
-            principal: "agent-0123456789".to_owned(),
+            principal: pod_principal(),
             public_key: user_pubkey.clone(),
             nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
             minutes: Some(0),
@@ -483,9 +483,9 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: "alice".to_owned(),
+            user: pod_principal().to_owned(),
             thread: "thread-1".to_owned(),
-            principal: "agent-0123456789".to_owned(),
+            principal: pod_principal(),
             public_key: user_pubkey.clone(),
             nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
             minutes: Some(15),
@@ -506,9 +506,9 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: "alice".to_owned(),
+            user: pod_principal().to_owned(),
             thread: "thread-1".to_owned(),
-            principal: "agent-0123456789".to_owned(),
+            principal: pod_principal(),
             public_key: user_pubkey.clone(),
             nodes: vec!["node-b".to_owned()],
             minutes: None,
@@ -1121,9 +1121,9 @@ impl Fixture {
                 peer_for(pod),
                 SshAccessRequest {
                     session: session.to_owned(),
-                    user: "alice".to_owned(),
+                    user: keywarden_token::derive_principal(pod),
                     thread: "thread".to_owned(),
-                    principal: "agent-0123456789".to_owned(),
+                    principal: keywarden_token::derive_principal(pod),
                     public_key: make_user_ed25519_pubkey(),
                     nodes: vec!["node-a".to_owned()],
                     minutes: Some(20),
@@ -1413,4 +1413,94 @@ async fn linux_resolver_passes_pidfd_guard_for_live_peer() {
         .expect_err("not a pod cgroup");
     let msg = err.to_string();
     assert!(msg.contains("Kubernetes pod UID"), "unexpected: {msg}");
+}
+
+fn pod_principal() -> String {
+    keywarden_token::derive_principal("agent-pod-uid-1")
+}
+
+fn ssh_req_for(
+    public_key: &str,
+    principal: &str,
+    user: &str,
+    token: Option<String>,
+) -> SshAccessRequest {
+    SshAccessRequest {
+        session: "sess-a".to_owned(),
+        user: user.to_owned(),
+        thread: "thread".to_owned(),
+        principal: principal.to_owned(),
+        public_key: public_key.to_owned(),
+        nodes: vec!["node-a".to_owned()],
+        minutes: Some(20),
+        token,
+        sa_token: None,
+    }
+}
+
+#[tokio::test]
+async fn request_ssh_rejects_another_pods_principal_or_user() {
+    let fx = Fixture::new().await;
+    let pod_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let pod_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let own = keywarden_token::derive_principal(pod_a);
+    let other = keywarden_token::derive_principal(pod_b);
+    let key = make_user_ed25519_pubkey();
+    let now = OffsetDateTime::now_utc();
+    let token = |jti: &str| {
+        make_token(
+            &fx.signer.issuer_sk,
+            "issuer-1",
+            "approval-service",
+            fx.deployment_id,
+            TokenKind::Ssh,
+            pod_a,
+            "sess-a",
+            vec!["node-a".to_owned()],
+            20,
+            jti,
+            now,
+        )
+    };
+
+    // Initial request: foreign principal, foreign user, or an arbitrary user name.
+    for (principal, user) in [(&other, &own), (&own, &other), (&own, &"alice".to_owned())] {
+        let err = fx
+            .service
+            .request_ssh(
+                peer_for(pod_a),
+                ssh_req_for(
+                    &key,
+                    principal,
+                    user,
+                    Some(token("jti-reject-0123456789abcdef")),
+                ),
+            )
+            .await
+            .expect_err("foreign principal or user must fail");
+        assert_eq!(err.code(), "unauthorized_peer");
+    }
+
+    // The rejected requests did not spend the token: the honest request succeeds.
+    fx.service
+        .request_ssh(
+            peer_for(pod_a),
+            ssh_req_for(&key, &own, &own, Some(token("jti-reject-0123456789abcdef"))),
+        )
+        .await
+        .expect("own principal succeeds");
+
+    // Re-sign without a token must fail the same way.
+    for (principal, user) in [(&other, &own), (&own, &other)] {
+        let err = fx
+            .service
+            .request_ssh(peer_for(pod_a), ssh_req_for(&key, principal, user, None))
+            .await
+            .expect_err("foreign principal on re-sign must fail");
+        assert_eq!(err.code(), "unauthorized_peer");
+    }
+    fx.service
+        .request_ssh(peer_for(pod_a), ssh_req_for(&key, &own, &own, None))
+        .await
+        .expect("own principal re-sign succeeds");
 }

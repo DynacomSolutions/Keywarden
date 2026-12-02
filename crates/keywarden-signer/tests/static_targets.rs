@@ -177,9 +177,9 @@ impl H {
         SignRequest {
             pod: "pod-1".into(),
             session: "sess-1".into(),
-            user: "alice".into(),
+            user: pod_principal().into(),
             thread: "thr-1".into(),
-            principal: "agent-0123456789".into(),
+            principal: pod_principal(),
             public_key: self.user_pub.clone(),
             nodes: nodes.iter().map(|s| (*s).to_owned()).collect(),
             minutes,
@@ -204,8 +204,8 @@ fn static_target_skips_attestation_and_adds_extra_principals() {
     let resp = svc
         .sign(&h.req(&[DBG], &[], Some(30), Some(tok)))
         .expect("static target signs without attestation");
-    assert_eq!(resp.principal, "agent-0123456789");
-    assert_eq!(resp.principals, ["agent-0123456789", "debug-user"]);
+    assert_eq!(resp.principal, pod_principal());
+    assert_eq!(resp.principals, [pod_principal().as_str(), "debug-user"]);
     assert_eq!(principals(&resp.certificate), resp.principals);
     assert!(resp.key_id.ends_with(&format!(",n={DBG}")));
 }
@@ -229,7 +229,7 @@ fn mixed_grant_keeps_node_attestation_and_adds_only_static_extras() {
     let resp = svc
         .sign(&h.req(&["node-a", DBG], &["node-a"], Some(30), Some(tok)))
         .expect("mixed grant signs");
-    assert_eq!(resp.principals, ["agent-0123456789", "debug-user"]);
+    assert_eq!(resp.principals, [pod_principal().as_str(), "debug-user"]);
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn normal_node_is_unaffected_by_static_targets() {
     let resp = svc
         .sign(&h.req(&["node-a"], &["node-a"], Some(60), Some(tok)))
         .expect("normal node signs");
-    assert_eq!(resp.principals, ["agent-0123456789"]);
+    assert_eq!(resp.principals, [pod_principal().as_str()]);
     assert_eq!(resp.valid_before - resp.valid_after, 3600);
     // Extension still works for a normal node.
     let ext = h.token(
@@ -315,7 +315,7 @@ fn exclusive_target_rejected_when_combined() {
     let resp = svc
         .sign(&h.req(&[OPS], &[], Some(15), Some(tok)))
         .expect("exclusive alone");
-    assert_eq!(resp.principals, ["agent-0123456789", "ops-role"]);
+    assert_eq!(resp.principals, [pod_principal().as_str(), "ops-role"]);
 }
 
 #[test]
@@ -353,7 +353,7 @@ fn exclusive_target_cannot_be_amended_into_a_grant() {
     let resp = svc
         .sign(&h.req(&["node-a", DBG], &["node-a"], None, Some(amend)))
         .expect("debug amend");
-    assert_eq!(resp.principals, ["agent-0123456789", "debug-user"]);
+    assert_eq!(resp.principals, [pod_principal().as_str(), "debug-user"]);
 }
 
 #[test]
@@ -564,4 +564,8 @@ fn max_minutes_binds_extend_and_amend_certificates() {
         .sign(&h.req(&["node-a", DBG], &["node-a"], None, Some(amend)))
         .expect("amend");
     assert!(r.valid_before - r.valid_after <= 900, "amend over cap");
+}
+
+fn pod_principal() -> String {
+    keywarden_token::derive_principal("pod-1")
 }

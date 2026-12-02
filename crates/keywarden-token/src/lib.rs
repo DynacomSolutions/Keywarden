@@ -8,6 +8,7 @@ pub mod claims;
 pub mod error;
 pub mod keyring;
 mod paseto;
+pub mod principal;
 pub mod spend;
 
 pub use claims::{
@@ -18,6 +19,7 @@ pub use claims::{
 pub use error::TokenError;
 pub use keyring::{signing_key_from_hex, TrustedKey, TrustedKeyRing};
 pub use paseto::PASETO_V4_PUBLIC_HEADER;
+pub use principal::{derive_principal, AGENT_PRINCIPAL_PREFIX};
 pub use spend::{spend_or_err, InMemoryNonceStore, NonceStore, SpendOutcome};
 
 use ed25519_dalek::SigningKey;

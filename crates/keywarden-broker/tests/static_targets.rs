@@ -225,9 +225,9 @@ fn request(
 ) -> SshAccessRequest {
     SshAccessRequest {
         session: "sess-1".into(),
-        user: "alice".into(),
+        user: pod_principal().into(),
         thread: "thread-1".into(),
-        principal: "agent-0123456789".into(),
+        principal: pod_principal(),
         public_key: key.to_owned(),
         nodes: nodes.iter().map(|s| (*s).to_owned()).collect(),
         minutes,
@@ -261,8 +261,11 @@ async fn static_target_is_signed_without_attestation_and_carries_extra_principal
         .request_ssh(peer(), request(&key, &[DBG], Some(30), Some(tok)))
         .await
         .expect("static target signs");
-    assert_eq!(cert_principals(&r), ["agent-0123456789", "debug-user"]);
-    assert_eq!(r.sign.principals, ["agent-0123456789", "debug-user"]);
+    assert_eq!(
+        cert_principals(&r),
+        [pod_principal().as_str(), "debug-user"]
+    );
+    assert_eq!(r.sign.principals, [pod_principal().as_str(), "debug-user"]);
 }
 
 #[tokio::test]
@@ -283,7 +286,7 @@ async fn normal_node_still_needs_attestation_and_is_unaffected() {
         .request_ssh(peer(), request(&key, &["node-a"], Some(60), Some(tok)))
         .await
         .expect("attested node signs");
-    assert_eq!(cert_principals(&r), ["agent-0123456789"]);
+    assert_eq!(cert_principals(&r), [pod_principal().as_str()]);
     assert_eq!(r.sign.valid_before - r.sign.valid_after, 3600);
     let ext = env.token(TokenKind::SshExtend, &["node-a"], 30, "jti-normal-extend");
     svc.request_ssh(peer(), request(&key, &["node-a"], Some(30), Some(ext)))
@@ -319,7 +322,7 @@ async fn exclusive_target_combined_is_refused_before_the_token_is_spent() {
         .request_ssh(peer(), request(&key, &[OPS], Some(15), Some(tok)))
         .await
         .expect("exclusive target alone");
-    assert_eq!(cert_principals(&r), ["agent-0123456789", "ops-role"]);
+    assert_eq!(cert_principals(&r), [pod_principal().as_str(), "ops-role"]);
     assert_eq!(r.sign.valid_before - r.sign.valid_after, 900);
 }
 
@@ -428,4 +431,8 @@ async fn refused_amend_and_extend_leave_the_token_unspent() {
             "{jti} stays unspent"
         );
     }
+}
+
+fn pod_principal() -> String {
+    keywarden_token::derive_principal("pod-uid-1")
 }
