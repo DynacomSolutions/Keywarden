@@ -32,6 +32,8 @@ pub struct SignedCert {
     pub serial: u64,
     pub key_id: String,
     pub principal: String,
+    /// All principals on the certificate: `principal` first, then the extra principals.
+    pub principals: Vec<String>,
     pub valid_after: u64,
     pub valid_before: u64,
 }
@@ -92,6 +94,7 @@ impl CaSigner {
         &self,
         user_key: &PublicKey,
         principal: &str,
+        extra_principals: &[String],
         key_id: &CertKeyId<'_>,
         valid_after: u64,
         valid_before: u64,
@@ -99,6 +102,9 @@ impl CaSigner {
         let is_ed = user_key.algorithm() == Algorithm::Ed25519;
         ensure(is_ed, E::InvalidPublicKey("must be Ed25519".into()))?;
         validate_principal(principal)?;
+        extra_principals
+            .iter()
+            .try_for_each(|p| validate_extra_principal(p))?;
         let ok = valid_before > valid_after;
         ensure(ok, E::InvalidRequest("valid_before <= valid_after".into()))?;
         let kid = format_key_id(key_id)?;
@@ -114,6 +120,9 @@ impl CaSigner {
         b.key_id(&kid).map_err(me)?;
         b.cert_type(CertType::User).map_err(me)?;
         b.valid_principal(principal).map_err(me)?;
+        for p in extra_principals {
+            b.valid_principal(p).map_err(me)?;
+        }
         b.extension("permit-pty", "").map_err(me)?;
         let certificate = b.sign(&self.ca_key).map_err(me)?.to_openssh().map_err(me)?;
         Ok(SignedCert {
@@ -121,6 +130,10 @@ impl CaSigner {
             serial,
             key_id: kid,
             principal: principal.to_owned(),
+            principals: std::iter::once(principal)
+                .chain(extra_principals.iter().map(String::as_str))
+                .map(str::to_owned)
+                .collect(),
             valid_after,
             valid_before,
         })
@@ -145,6 +158,18 @@ pub fn validate_principal(principal: &str) -> Result<(), E> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     });
     ensure(ok, E::InvalidRequest("bad principal".into()))
+}
+
+/// Validates an extra principal from static target configuration: 1 to 64 characters of
+/// lower-case letters, digits, `-`, `_` and `.`, and never an agent principal.
+pub fn validate_extra_principal(p: &str) -> Result<(), E> {
+    let ok = !p.is_empty()
+        && p.len() <= 64
+        && p.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+        && validate_principal(p).is_err();
+    ensure(ok, E::Config("invalid extra principal".into()))
 }
 
 fn validate_seg(v: &str) -> Result<(), E> {

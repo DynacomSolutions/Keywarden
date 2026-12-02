@@ -32,6 +32,8 @@ pub enum SignerError {
     KeyFingerprintMismatch,
     #[error("node set mismatch: {0}")]
     NodeSetMismatch(String),
+    #[error("target policy: {0}")]
+    TargetPolicy(String),
     #[error("claim mismatch: {0}")]
     ClaimMismatch(String),
     #[error("attestation error for node {node}: {reason}")]
@@ -63,6 +65,7 @@ impl SignerError {
             Self::WindowCapExceeded => "window_cap_exceeded",
             Self::KeyFingerprintMismatch => "key_fingerprint_mismatch",
             Self::NodeSetMismatch(_) => "node_set_mismatch",
+            Self::TargetPolicy(_) => "target_policy",
             Self::ClaimMismatch(_) => "claim_mismatch",
             Self::Attestation { .. } => "attestation_failed",
             Self::CertSign(_) => "cert_sign_failed",

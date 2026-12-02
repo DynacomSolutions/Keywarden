@@ -31,6 +31,9 @@ pub enum BrokerError {
     /// Requested node set violates grant rules or lacks fresh attestations.
     #[error("node set error: {0}")]
     NodeError(String),
+    /// A static target rule refused the request (exclusive, life cap, extension, owner approval).
+    #[error("target policy: {0}")]
+    TargetPolicy(String),
     /// Grant not found, expired, or violates window limits.
     #[error("grant error: {0}")]
     GrantError(String),
@@ -70,6 +73,7 @@ impl BrokerError {
             Self::TokenCancelled => "token_cancelled",
             Self::ClaimMismatch(_) => "claim_mismatch",
             Self::NodeError(_) => "node_error",
+            Self::TargetPolicy(_) => "target_policy",
             Self::GrantError(_) => "grant_error",
             Self::InvalidAttestation(_) => "invalid_attestation",
             Self::SignerFailed { code, .. } => code.as_str(),

@@ -17,7 +17,7 @@ use keywarden_node::{
     run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
 };
 use keywarden_signer::{
-    CaSigner, NodeKeyRing, ServerConfig, SignerConfig, SignerServer, SignerService,
+    CaSigner, NodeKeyRing, ServerConfig, SignerConfig, SignerServer, SignerService, StaticTargets,
 };
 use keywarden_token::{
     TrustedKey, TrustedKeyRing, DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES,
@@ -82,7 +82,7 @@ fn usage() -> &'static str {
 fn signer_usage() -> &'static str {
     "Usage: keywarden signer --socket <path> --state-dir <dir> --ca-key <path> \
      --deployment-id <id> --allowed-uid <uid> --issuer-keys <json> --node-keys <json> \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>] [--no-strict-perms] [--no-seccomp]"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>] [--static-targets <json>]\n     [--no-strict-perms] [--no-seccomp]"
 }
 
 fn broker_usage() -> &'static str {
@@ -90,7 +90,7 @@ fn broker_usage() -> &'static str {
      --signer-uid <uid> --spool-dir <dir> --metrics-addr <host:port> --deployment-id <id> \
      --issuer-keys <json> --node-keys <json> [--pod-uid <uid>] [--database-url <dsn>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--in-memory-store] [--migrate] \
-     [--allowed-node-uid <uid>] [--max-grant-minutes <n>] [--max-window-minutes <n>]"
+     [--allowed-node-uid <uid>] [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>]"
 }
 
 fn node_usage() -> &'static str {
@@ -227,6 +227,7 @@ where
     let mut node_keys_path: Option<PathBuf> = None;
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
+    let mut static_targets_path: Option<PathBuf> = None;
     let mut strict_perms = true;
     let mut enable_seccomp = cfg!(target_os = "linux");
 
@@ -263,6 +264,9 @@ where
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --max-window-minutes '{raw}'"))?;
             }
+            "--static-targets" => {
+                static_targets_path = Some(PathBuf::from(next_val("--static-targets")?));
+            }
             "--no-strict-perms" => strict_perms = false,
             "--no-seccomp" => enable_seccomp = false,
             "--help" | "-h" => return Ok(signer_usage().to_owned()),
@@ -286,6 +290,9 @@ where
     svc_cfg.max_grant_minutes = max_grant_minutes;
     svc_cfg.max_window_minutes = max_window_minutes;
     svc_cfg.strict_perms = strict_perms;
+    if let Some(p) = &static_targets_path {
+        svc_cfg.static_targets = StaticTargets::from_json_file(p).map_err(|e| e.to_string())?;
+    }
 
     let service = Arc::new(SignerService::new(svc_cfg, ca).map_err(|e| e.to_string())?);
     let server = SignerServer::bind(
@@ -323,6 +330,7 @@ where
     let mut in_memory_store = false;
     let mut migrate = false;
     let mut allowed_node_uid: u32 = 0;
+    let mut static_targets_path: Option<PathBuf> = None;
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
 
@@ -379,6 +387,9 @@ where
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --max-window-minutes '{raw}'"))?;
             }
+            "--static-targets" => {
+                static_targets_path = Some(PathBuf::from(next_val("--static-targets")?));
+            }
             "--help" | "-h" => return Ok(broker_usage().to_owned()),
             other => return Err(format!("unknown broker flag '{other}'\n{}", broker_usage())),
         }
@@ -403,6 +414,9 @@ where
     let mut broker_cfg = BrokerConfig::new(deployment_id, issuer_keys, node_keys);
     broker_cfg.max_grant_minutes = max_grant_minutes;
     broker_cfg.max_window_minutes = max_window_minutes;
+    if let Some(p) = &static_targets_path {
+        broker_cfg.static_targets = StaticTargets::from_json_file(p).map_err(|e| e.to_string())?;
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
