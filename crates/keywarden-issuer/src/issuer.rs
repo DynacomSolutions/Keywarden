@@ -12,7 +12,7 @@ use keywarden_token::{
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset};
 
-use crate::audit::{append_event, next_counter, AuditEvent};
+use crate::audit::{append_next_event, AuditEvent};
 use crate::backend::{fill_random, SigningKeyBackend};
 use crate::error::IssuerError;
 
@@ -175,12 +175,7 @@ pub fn issue_token(
     let verified =
         verify_token(&token, &ring, &verify_opts).map_err(IssuerError::SelfVerifyFailed)?;
 
-    let counter = match audit_path {
-        Some(path) => next_counter(path)?,
-        None => 1,
-    };
-
-    let audit = AuditEvent {
+    let build_audit = |counter: u64| AuditEvent {
         timestamp: iat_str,
         counter,
         kid: verified.kid,
@@ -193,9 +188,10 @@ pub fn issue_token(
         aud: verified.claims.aud.clone(),
     };
 
-    if let Some(path) = audit_path {
-        append_event(path, &audit)?;
-    }
+    let audit = match audit_path {
+        Some(path) => append_next_event(path, build_audit)?,
+        None => build_audit(1),
+    };
 
     Ok(IssuedToken {
         token,

@@ -445,3 +445,384 @@ fn cli_end_to_end_keygen_pubkey_issue_verify_and_cancel() {
     assert_eq!(cancel_rec.jti, claims.jti);
     assert_eq!(cancel_rec.reason, "emergency grant no longer needed");
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_key_mode_0700_and_dangling_symlink_are_rejected() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempdir().expect("create temp dir");
+    let key_path = dir.path().join("real.key.json");
+    let link_path = dir.path().join("link.key.json");
+    let dangling_path = dir.path().join("dangling.key.json");
+    let passphrase = "symlink-test-passphrase";
+
+    EncryptedFileKey::generate_and_save(
+        &key_path,
+        "bg-sym",
+        DEFAULT_BREAK_GLASS_ISS,
+        passphrase,
+        fast_kdf(),
+    )
+    .expect("generate key");
+
+    // Symlink to a valid key file must be rejected on both unlock and pubkey.
+    symlink(&key_path, &link_path).expect("create symlink");
+    let unlock_sym_err = EncryptedFileKey::unlock(&link_path, passphrase)
+        .expect_err("symlink key file must be rejected on unlock");
+    assert!(matches!(unlock_sym_err, IssuerError::InvalidKeyFile(_)));
+
+    let pubkey_sym_err = EncryptedFileKey::read_public_metadata(&link_path)
+        .expect_err("symlink key file must be rejected on read_public_metadata");
+    assert!(matches!(pubkey_sym_err, IssuerError::InvalidKeyFile(_)));
+
+    // Mode 0o700 (owner-execute bit set) must be rejected on both unlock and pubkey.
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let unlock_700_err = EncryptedFileKey::unlock(&key_path, passphrase)
+        .expect_err("0700 key file must be rejected on unlock");
+    assert!(matches!(
+        unlock_700_err,
+        IssuerError::InsecureKeyFilePermissions { mode: 0o700, .. }
+    ));
+    let pubkey_700_err = EncryptedFileKey::read_public_metadata(&key_path)
+        .expect_err("0700 key file must be rejected on read_public_metadata");
+    assert!(matches!(
+        pubkey_700_err,
+        IssuerError::InsecureKeyFilePermissions { mode: 0o700, .. }
+    ));
+
+    // Dangling symlink must be rejected by generate_and_save without creating its target.
+    let nonexistent_target = dir.path().join("never-created.json");
+    symlink(&nonexistent_target, &dangling_path).expect("create dangling symlink");
+    let dangling_err = EncryptedFileKey::generate_and_save(
+        &dangling_path,
+        "bg-dangling",
+        DEFAULT_BREAK_GLASS_ISS,
+        passphrase,
+        fast_kdf(),
+    )
+    .expect_err("dangling symlink must be rejected by generate_and_save");
+    assert!(matches!(dangling_err, IssuerError::KeyFileExists(_)));
+    assert!(
+        !nonexistent_target.exists(),
+        "dangling symlink target must not be created"
+    );
+}
+
+#[test]
+fn aad_boundary_collision_between_kid_and_iss_fails_decryption() {
+    let dir = tempdir().expect("create temp dir");
+    let key_path = dir.path().join("aad-collision.key.json");
+    let passphrase = "aad-boundary-passphrase";
+
+    EncryptedFileKey::generate_and_save(&key_path, "a:b", "c", passphrase, fast_kdf())
+        .expect("generate key");
+
+    // Verify original envelope unlocks cleanly.
+    let unlocked = EncryptedFileKey::unlock(&key_path, passphrase).expect("unlock original");
+    assert_eq!(unlocked.kid(), "a:b");
+    assert_eq!(unlocked.iss(), "c");
+
+    // Shift the colon boundary from kid="a:b", iss="c" to kid="a", iss="b:c".
+    let raw = fs::read_to_string(&key_path).expect("read key file");
+    let mut doc: serde_json::Value = serde_json::from_str(&raw).expect("parse envelope json");
+    doc["kid"] = serde_json::Value::String("a".to_owned());
+    doc["iss"] = serde_json::Value::String("b:c".to_owned());
+    fs::write(
+        &key_path,
+        serde_json::to_vec_pretty(&doc).expect("serialise tampered envelope"),
+    )
+    .expect("write tampered envelope");
+
+    let err = EncryptedFileKey::unlock(&key_path, passphrase)
+        .expect_err("AAD boundary shift must fail AEAD decryption");
+    assert!(matches!(err, IssuerError::DecryptionFailed));
+}
+
+#[test]
+fn concurrent_audit_writers_produce_strictly_monotonic_counters() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let dir = tempdir().expect("create temp dir");
+    let key_path = dir.path().join("concurrent.key.json");
+    let audit_path = Arc::new(dir.path().join("concurrent-audit.jsonl"));
+    let passphrase = "concurrent-test-passphrase";
+
+    EncryptedFileKey::generate_and_save(
+        &key_path,
+        "bg-conc",
+        DEFAULT_BREAK_GLASS_ISS,
+        passphrase,
+        fast_kdf(),
+    )
+    .expect("generate key");
+
+    let backend = Arc::new(EncryptedFileKey::unlock(&key_path, passphrase).expect("unlock key"));
+    let threads = 6usize;
+    let per_thread = 5usize;
+    let total = threads * per_thread;
+
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let backend = Arc::clone(&backend);
+        let audit_path = Arc::clone(&audit_path);
+        handles.push(thread::spawn(move || {
+            let mut counters = Vec::with_capacity(per_thread);
+            for i in 0..per_thread {
+                let mut req = IssueRequest::new(
+                    "keywarden:conc-test".to_owned(),
+                    "owner-1".to_owned(),
+                    format!("pod-{t}-{i}"),
+                    format!("sess-{t}-{i}"),
+                    TokenKind::DbRead,
+                    15,
+                );
+                req.tenant = Some("analytics".to_owned());
+                let issued =
+                    issue_token(backend.as_ref(), &req, Some(audit_path.as_path())).expect("issue");
+                counters.push(issued.audit.counter);
+            }
+            counters
+        }));
+    }
+
+    let mut returned_counters = Vec::with_capacity(total);
+    for handle in handles {
+        returned_counters.extend(handle.join().expect("join writer thread"));
+    }
+    returned_counters.sort_unstable();
+    let expected: Vec<u64> = (1..=(total as u64)).collect();
+    assert_eq!(returned_counters, expected);
+
+    // Every line on disk must parse cleanly and hold strictly monotonic 1..=total counters.
+    let content = fs::read_to_string(audit_path.as_path()).expect("read audit log");
+    let events: Vec<AuditEvent> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse audit line"))
+        .collect();
+    assert_eq!(events.len(), total);
+    let disk_counters: Vec<u64> = events.iter().map(|e| e.counter).collect();
+    assert_eq!(disk_counters, expected);
+}
+
+#[test]
+fn corrupt_earlier_audit_line_and_non_monotonic_counter_are_rejected() {
+    let dir = tempdir().expect("create temp dir");
+    let key_path = dir.path().join("audit-check.key.json");
+    let audit_path = dir.path().join("corrupt-audit.jsonl");
+    let passphrase = "audit-check-passphrase";
+
+    EncryptedFileKey::generate_and_save(
+        &key_path,
+        "bg-audit",
+        DEFAULT_BREAK_GLASS_ISS,
+        passphrase,
+        fast_kdf(),
+    )
+    .expect("generate key");
+    let backend = EncryptedFileKey::unlock(&key_path, passphrase).expect("unlock key");
+
+    let mut req = IssueRequest::new(
+        "keywarden:audit-test".to_owned(),
+        "owner-1".to_owned(),
+        "pod-1".to_owned(),
+        "sess-1".to_owned(),
+        TokenKind::DbRead,
+        15,
+    );
+    req.tenant = Some("analytics".to_owned());
+
+    // Write two valid events first.
+    issue_token(&backend, &req, Some(&audit_path)).expect("issue 1");
+    issue_token(&backend, &req, Some(&audit_path)).expect("issue 2");
+
+    let original = fs::read_to_string(&audit_path).expect("read audit");
+    let lines: Vec<&str> = original.lines().collect();
+    assert_eq!(lines.len(), 2);
+
+    // Corrupt line 1 while keeping line 2 valid JSON.
+    let corrupted = format!("not-valid-json\n{}\n", lines[1]);
+    fs::write(&audit_path, corrupted).expect("write corrupt audit");
+    let err = issue_token(&backend, &req, Some(&audit_path))
+        .expect_err("corrupt earlier audit line must be rejected");
+    assert!(matches!(err, IssuerError::AuditLog(_)));
+
+    // Non-monotonic counter (2 followed by 1).
+    let non_monotonic = format!("{}\n{}\n", lines[1], lines[0]);
+    fs::write(&audit_path, non_monotonic).expect("write non-monotonic audit");
+    let err = issue_token(&backend, &req, Some(&audit_path))
+        .expect_err("non-monotonic audit counters must be rejected");
+    assert!(matches!(err, IssuerError::AuditLog(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_audit_file_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().expect("create temp dir");
+    let key_path = dir.path().join("sym-audit.key.json");
+    let real_audit = dir.path().join("real-audit.jsonl");
+    let link_audit = dir.path().join("link-audit.jsonl");
+    let passphrase = "sym-audit-passphrase";
+
+    EncryptedFileKey::generate_and_save(
+        &key_path,
+        "bg-sym-audit",
+        DEFAULT_BREAK_GLASS_ISS,
+        passphrase,
+        fast_kdf(),
+    )
+    .expect("generate key");
+    let backend = EncryptedFileKey::unlock(&key_path, passphrase).expect("unlock key");
+
+    fs::write(&real_audit, "").expect("create real audit file");
+    symlink(&real_audit, &link_audit).expect("create audit symlink");
+
+    let mut req = IssueRequest::new(
+        "keywarden:audit-sym".to_owned(),
+        "owner-1".to_owned(),
+        "pod-1".to_owned(),
+        "sess-1".to_owned(),
+        TokenKind::DbRead,
+        15,
+    );
+    req.tenant = Some("analytics".to_owned());
+
+    let err = issue_token(&backend, &req, Some(&link_audit))
+        .expect_err("symlink audit file must be rejected");
+    assert!(matches!(err, IssuerError::AuditLog(_)));
+}
+
+#[test]
+fn keyring_rejects_conflicting_encodings_and_duplicate_kid() {
+    let dir = tempdir().expect("create temp dir");
+    let key1_path = dir.path().join("k1.json");
+    let key2_path = dir.path().join("k2.json");
+
+    let meta1 = EncryptedFileKey::generate_and_save(
+        &key1_path,
+        "kid-1",
+        DEFAULT_BREAK_GLASS_ISS,
+        "pass-1",
+        fast_kdf(),
+    )
+    .expect("generate key 1");
+    let meta2 = EncryptedFileKey::generate_and_save(
+        &key2_path,
+        "kid-2",
+        DEFAULT_BREAK_GLASS_ISS,
+        "pass-2",
+        fast_kdf(),
+    )
+    .expect("generate key 2");
+
+    // Matching hex and base64url on the same entry succeeds.
+    let matching_json = serde_json::json!({
+        "keys": [{
+            "kid": meta1.kid,
+            "iss": meta1.iss,
+            "public_key_hex": meta1.public_key_hex,
+            "public_key_base64url": meta1.public_key_base64url
+        }]
+    })
+    .to_string();
+    assert!(parse_keyring_json(&matching_json).is_ok());
+
+    // Conflicting hex and base64url on the same entry fails.
+    let conflicting_json = serde_json::json!({
+        "keys": [{
+            "kid": meta1.kid,
+            "iss": meta1.iss,
+            "public_key_hex": meta1.public_key_hex,
+            "public_key_base64url": meta2.public_key_base64url
+        }]
+    })
+    .to_string();
+    let conflict_err = parse_keyring_json(&conflicting_json)
+        .expect_err("conflicting hex and base64url must be rejected");
+    assert!(matches!(conflict_err, IssuerError::InvalidKeyRing(_)));
+
+    // Duplicate kid entries fail instead of silently overwriting.
+    let duplicate_json = serde_json::json!({
+        "keys": [
+            {
+                "kid": "dup-kid",
+                "iss": meta1.iss,
+                "public_key_hex": meta1.public_key_hex
+            },
+            {
+                "kid": "dup-kid",
+                "iss": meta2.iss,
+                "public_key_hex": meta2.public_key_hex
+            }
+        ]
+    })
+    .to_string();
+    let dup_err = parse_keyring_json(&duplicate_json).expect_err("duplicate kid must be rejected");
+    assert!(matches!(dup_err, IssuerError::InvalidKeyRing(_)));
+}
+
+#[test]
+fn cli_verify_supports_token_stdin() {
+    let bin = env!("CARGO_BIN_EXE_keywarden-issuer");
+    let dir = tempdir().expect("create temp dir");
+    let key_path = dir.path().join("stdin-verify.key.json");
+    let keyring_path = dir.path().join("stdin-keyring.json");
+    let passphrase = "stdin-verify-passphrase";
+
+    let meta = EncryptedFileKey::generate_and_save(
+        &key_path,
+        "cli-stdin-1",
+        DEFAULT_BREAK_GLASS_ISS,
+        passphrase,
+        fast_kdf(),
+    )
+    .expect("generate key");
+    let keyring_json = format_keyring_snippet(&meta).expect("format keyring");
+    fs::write(&keyring_path, keyring_json).expect("write keyring");
+
+    let backend = EncryptedFileKey::unlock(&key_path, passphrase).expect("unlock key");
+    let mut req = IssueRequest::new(
+        "keywarden:stdin-test".to_owned(),
+        "owner-1".to_owned(),
+        "pod-stdin".to_owned(),
+        "sess-stdin".to_owned(),
+        TokenKind::DbRead,
+        15,
+    );
+    req.tenant = Some("analytics".to_owned());
+    let issued = issue_token(&backend, &req, None).expect("issue token");
+
+    let mut verify_child = Command::new(bin)
+        .args([
+            "verify",
+            "--token-stdin",
+            "--keyring",
+            keyring_path.to_str().expect("utf8 path"),
+            "--aud",
+            "keywarden:stdin-test",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn verify --token-stdin");
+    verify_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(format!("{}\n", issued.token).as_bytes())
+        .expect("write token to stdin");
+    let verify_out = verify_child.wait_with_output().expect("wait verify");
+    assert!(
+        verify_out.status.success(),
+        "verify --token-stdin failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let claims: TokenClaims =
+        serde_json::from_slice(&verify_out.stdout).expect("parse verify stdout");
+    assert_eq!(claims.jti, issued.claims.jti);
+    assert_eq!(claims.tenant.as_deref(), Some("analytics"));
+}

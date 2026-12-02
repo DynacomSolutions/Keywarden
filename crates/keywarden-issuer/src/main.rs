@@ -53,9 +53,16 @@ enum Command {
     Issue(Box<IssueArgs>),
     /// Verify a signed approval token offline against a keyring JSON file.
     Verify {
-        /// Signed PASETO v4.public token string.
-        #[arg(long)]
-        token: String,
+        /// Signed PASETO v4.public token string (use "-" or --token-stdin to read from stdin).
+        #[arg(
+            long,
+            conflicts_with = "token_stdin",
+            required_unless_present = "token_stdin"
+        )]
+        token: Option<String>,
+        /// Read the signed PASETO v4.public token from stdin instead of argv.
+        #[arg(long, conflicts_with = "token", required_unless_present = "token")]
+        token_stdin: bool,
         /// Path to the trusted keyring JSON file.
         #[arg(long)]
         keyring: PathBuf,
@@ -223,6 +230,27 @@ fn read_passphrase(from_stdin: bool, confirm: bool) -> Result<Zeroizing<String>,
     Ok(first)
 }
 
+fn read_token_from_stdin() -> Result<Zeroizing<String>, IssuerError> {
+    let mut line = Zeroizing::new(String::new());
+    let stdin = io::stdin();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|source| IssuerError::Io {
+            path: PathBuf::from("<stdin>"),
+            source,
+        })?;
+    while line.ends_with(['\n', '\r']) {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err(IssuerError::InvalidInput(
+            "token on stdin must not be empty".to_owned(),
+        ));
+    }
+    Ok(line)
+}
+
 fn run(cli: Cli) -> Result<(), IssuerError> {
     match cli.command {
         Command::Keygen {
@@ -309,11 +337,26 @@ fn run(cli: Cli) -> Result<(), IssuerError> {
         }
         Command::Verify {
             token,
+            token_stdin,
             keyring,
             aud,
         } => {
+            let token_value = if token_stdin {
+                read_token_from_stdin()?
+            } else {
+                match token {
+                    Some(t) if t == "-" => read_token_from_stdin()?,
+                    Some(t) => Zeroizing::new(t),
+                    None => {
+                        return Err(IssuerError::InvalidInput(
+                            "either --token or --token-stdin is required".to_owned(),
+                        ));
+                    }
+                }
+            };
             let ring = load_keyring(&keyring)?;
-            let verified = verify_with_keyring(&token, &ring, &aud, OffsetDateTime::now_utc())?;
+            let verified =
+                verify_with_keyring(&token_value, &ring, &aud, OffsetDateTime::now_utc())?;
             let json = serde_json::to_string_pretty(&verified.claims)
                 .map_err(|e| IssuerError::InvalidInput(e.to_string()))?;
             println!("{json}");

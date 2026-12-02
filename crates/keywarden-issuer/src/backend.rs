@@ -1,8 +1,8 @@
 //! Pluggable signing key backends and encrypted key file storage.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -175,18 +175,23 @@ struct EncryptedKeyEnvelope {
 
 impl EncryptedKeyEnvelope {
     fn aad_bytes(&self) -> Vec<u8> {
-        format!(
-            "keywarden-issuer:v{}:{}:{}:{}:{}:{}:{}:{}",
-            self.version,
-            self.kid,
-            self.iss,
-            self.public_key_hex,
-            self.public_key_base64url,
-            self.kdf.m_cost_kib,
-            self.kdf.t_cost,
-            self.kdf.p_cost
-        )
-        .into_bytes()
+        let version = self.version.to_le_bytes();
+        let m_cost = self.kdf.m_cost_kib.to_le_bytes();
+        let t_cost = self.kdf.t_cost.to_le_bytes();
+        let p_cost = self.kdf.p_cost.to_le_bytes();
+        pae(&[
+            b"keywarden-issuer-envelope-v1",
+            &version,
+            self.kid.as_bytes(),
+            self.iss.as_bytes(),
+            self.public_key_hex.as_bytes(),
+            self.public_key_base64url.as_bytes(),
+            self.kdf.algorithm.as_bytes(),
+            &m_cost,
+            &t_cost,
+            &p_cost,
+            self.cipher.as_bytes(),
+        ])
     }
 
     fn public_metadata(&self) -> PublicKeyMetadata {
@@ -240,8 +245,15 @@ impl EncryptedFileKey {
                 "passphrase must not be empty",
             ));
         }
-        if path.exists() {
-            return Err(IssuerError::KeyFileExists(path.to_path_buf()));
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(IssuerError::KeyFileExists(path.to_path_buf())),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(IssuerError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
         }
 
         let mut seed = Zeroizing::new([0u8; SEED_LEN]);
@@ -260,10 +272,7 @@ impl EncryptedFileKey {
     /// Reads public key metadata from an encrypted key file without needing
     /// the passphrase.
     pub fn read_public_metadata(path: &Path) -> Result<PublicKeyMetadata, IssuerError> {
-        let raw = fs::read(path).map_err(|source| IssuerError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let raw = read_secure_key_file(path)?;
         let envelope: EncryptedKeyEnvelope =
             serde_json::from_slice(&raw).map_err(|e| IssuerError::InvalidKeyFile(e.to_string()))?;
         validate_envelope_header(&envelope)?;
@@ -279,12 +288,8 @@ impl EncryptedFileKey {
                 "passphrase must not be empty",
             ));
         }
-        check_key_file_permissions(path)?;
 
-        let raw = fs::read(path).map_err(|source| IssuerError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let raw = read_secure_key_file(path)?;
         let envelope: EncryptedKeyEnvelope =
             serde_json::from_slice(&raw).map_err(|e| IssuerError::InvalidKeyFile(e.to_string()))?;
         validate_envelope_header(&envelope)?;
@@ -483,27 +488,76 @@ pub(crate) fn fill_random(dest: &mut [u8]) -> Result<(), IssuerError> {
     getrandom::getrandom(dest).map_err(|e| IssuerError::Random(e.to_string()))
 }
 
-#[cfg(unix)]
-fn check_key_file_permissions(path: &Path) -> Result<(), IssuerError> {
-    use std::os::unix::fs::PermissionsExt;
+fn pae(pieces: &[&[u8]]) -> Vec<u8> {
+    let total_len = 8 + pieces.iter().map(|p| 8 + p.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&(pieces.len() as u64).to_le_bytes());
+    for piece in pieces {
+        out.extend_from_slice(&(piece.len() as u64).to_le_bytes());
+        out.extend_from_slice(piece);
+    }
+    out
+}
 
-    let metadata = fs::metadata(path).map_err(|source| IssuerError::Io {
+fn read_secure_key_file(path: &Path) -> Result<Vec<u8>, IssuerError> {
+    let link_meta = fs::symlink_metadata(path).map_err(|source| IssuerError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(IssuerError::InsecureKeyFilePermissions {
-            path: path.to_path_buf(),
-            mode,
-        });
+    if link_meta.file_type().is_symlink() {
+        return Err(IssuerError::InvalidKeyFile(format!(
+            "key file {} must not be a symlink",
+            path.display()
+        )));
     }
-    Ok(())
-}
+    if !link_meta.file_type().is_file() {
+        return Err(IssuerError::InvalidKeyFile(format!(
+            "key file {} must be a regular file",
+            path.display()
+        )));
+    }
 
-#[cfg(not(unix))]
-fn check_key_file_permissions(_path: &Path) -> Result<(), IssuerError> {
-    Ok(())
+    let mut file = File::open(path).map_err(|source| IssuerError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file_meta = file.metadata().map_err(|source| IssuerError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !file_meta.file_type().is_file() {
+        return Err(IssuerError::InvalidKeyFile(format!(
+            "key file {} must be a regular file",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        if link_meta.dev() != file_meta.dev() || link_meta.ino() != file_meta.ino() {
+            return Err(IssuerError::InvalidKeyFile(format!(
+                "key file {} changed while opening",
+                path.display()
+            )));
+        }
+        let mode = file_meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            return Err(IssuerError::InsecureKeyFilePermissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+    }
+
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|source| IssuerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(raw)
 }
 
 fn write_file_atomic_0600(path: &Path, data: &[u8]) -> Result<(), IssuerError> {
@@ -549,13 +603,17 @@ fn write_file_atomic_0600(path: &Path, data: &[u8]) -> Result<(), IssuerError> {
     }
     drop(file);
 
-    if let Err(source) = fs::rename(&tmp_path, path) {
+    if let Err(source) = fs::hard_link(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
+        if source.kind() == ErrorKind::AlreadyExists {
+            return Err(IssuerError::KeyFileExists(path.to_path_buf()));
+        }
         return Err(IssuerError::Io {
             path: path.to_path_buf(),
             source,
         });
     }
+    let _ = fs::remove_file(&tmp_path);
 
     Ok(())
 }

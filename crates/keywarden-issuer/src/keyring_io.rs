@@ -1,5 +1,6 @@
 //! JSON loading and formatting for [`TrustedKeyRing`].
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -60,12 +61,24 @@ pub fn parse_keyring_json(raw: &str) -> Result<TrustedKeyRing, IssuerError> {
     };
 
     let mut ring = TrustedKeyRing::new();
+    let mut seen_kids = HashSet::new();
     for entry in entries {
         let key = match (
             entry.public_key_hex.as_deref(),
             entry.public_key_base64url.as_deref(),
         ) {
-            (Some(hex_key), _) => TrustedKey::from_hex(&entry.kid, &entry.iss, hex_key)?,
+            (Some(hex_key), Some(b64_key)) => {
+                let from_hex = TrustedKey::from_hex(&entry.kid, &entry.iss, hex_key)?;
+                let from_b64 = TrustedKey::from_base64url(&entry.kid, &entry.iss, b64_key)?;
+                if from_hex.verifying_key != from_b64.verifying_key {
+                    return Err(IssuerError::InvalidKeyRing(format!(
+                        "key {} has conflicting public_key_hex and public_key_base64url",
+                        entry.kid
+                    )));
+                }
+                from_hex
+            }
+            (Some(hex_key), None) => TrustedKey::from_hex(&entry.kid, &entry.iss, hex_key)?,
             (None, Some(b64_key)) => TrustedKey::from_base64url(&entry.kid, &entry.iss, b64_key)?,
             (None, None) => {
                 return Err(IssuerError::InvalidKeyRing(format!(
@@ -74,6 +87,12 @@ pub fn parse_keyring_json(raw: &str) -> Result<TrustedKeyRing, IssuerError> {
                 )));
             }
         };
+        if !seen_kids.insert(key.kid.clone()) {
+            return Err(IssuerError::InvalidKeyRing(format!(
+                "duplicate kid in keyring: {}",
+                key.kid
+            )));
+        }
         ring.insert(key)?;
     }
 

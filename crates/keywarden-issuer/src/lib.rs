@@ -15,7 +15,7 @@ pub mod error;
 pub mod issuer;
 pub mod keyring_io;
 
-pub use audit::{append_event, next_counter, AuditEvent};
+pub use audit::{append_event, append_next_event, next_counter, AuditEvent};
 pub use backend::{
     EncryptedFileKey, KdfParams, PublicKeyMetadata, SigningKeyBackend, DEFAULT_BREAK_GLASS_ISS,
     KEY_ENVELOPE_VERSION,
