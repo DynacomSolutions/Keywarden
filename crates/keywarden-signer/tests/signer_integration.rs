@@ -208,7 +208,7 @@ impl TestHarness {
         SignRequest {
             pod: "pod-123".into(),
             session: "sess-abc".into(),
-            user: pod_principal().into(),
+            user: pod_principal(),
             thread: "thr-1".into(),
             principal: pod_principal(),
             public_key: self.user_pub.clone(),

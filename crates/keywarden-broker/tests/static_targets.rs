@@ -225,7 +225,7 @@ fn request(
 ) -> SshAccessRequest {
     SshAccessRequest {
         session: "sess-1".into(),
-        user: pod_principal().into(),
+        user: pod_principal(),
         thread: "thread-1".into(),
         principal: pod_principal(),
         public_key: key.to_owned(),

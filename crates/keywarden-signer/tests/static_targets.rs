@@ -177,7 +177,7 @@ impl H {
         SignRequest {
             pod: "pod-1".into(),
             session: "sess-1".into(),
-            user: pod_principal().into(),
+            user: pod_principal(),
             thread: "thr-1".into(),
             principal: pod_principal(),
             public_key: self.user_pub.clone(),
