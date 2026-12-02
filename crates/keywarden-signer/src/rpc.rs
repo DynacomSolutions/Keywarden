@@ -1,23 +1,32 @@
 //! Unix domain socket line-delimited JSON RPC server with `SO_PEERCRED` enforcement.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::event::{poll, PollFd, PollFlags};
+use rustix::io::Errno;
 use rustix::net::sockopt::get_socket_peercred;
 use serde::{Deserialize, Serialize};
 
-use crate::error::SignerError;
+use crate::error::SignerError as E;
 use crate::seccomp::apply_af_unix_only_filter;
 use crate::service::{SignRequest, SignResponse, SignerService};
 use crate::state::check_dir_perms;
 
 const MAX_REQ_BYTES: u64 = 256 * 1024;
+const MAX_CONNS: usize = 64;
+const POLL_TIMEOUT_MS: i32 = 250;
+static SOCK_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn sio(e: impl std::fmt::Display) -> E {
+    E::StateIo(e.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -73,27 +82,40 @@ pub struct SignerServer {
 }
 
 impl SignerServer {
-    /// Validates socket folder (`0750` when strict), binds the Unix socket (`0660`),
-    /// and optionally installs the Linux `AF_UNIX`-only seccomp filter.
-    pub fn bind(cfg: ServerConfig, service: Arc<SignerService>) -> Result<Self, SignerError> {
-        let parent = cfg
+    /// Validates socket folder (`0750` when strict), binds via temp socket (`0660`) and atomic
+    /// rename, and optionally installs the Linux `AF_UNIX`-only seccomp filter.
+    pub fn bind(cfg: ServerConfig, service: Arc<SignerService>) -> Result<Self, E> {
+        let p = cfg
             .socket_path
             .parent()
-            .ok_or_else(|| SignerError::Config("no parent".into()))?;
-        check_dir_perms(parent, 0o750, cfg.strict_perms)?;
-        if cfg.socket_path.exists() {
-            fs::remove_file(&cfg.socket_path).map_err(|e| SignerError::StateIo(e.to_string()))?;
+            .ok_or_else(|| E::Config("no parent".into()))?;
+        check_dir_perms(p, 0o750, cfg.strict_perms)?;
+        match fs::symlink_metadata(&cfg.socket_path) {
+            Ok(m) if !m.file_type().is_socket() => {
+                return Err(E::Permission("not a socket".into()))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(E::Permission(e.to_string())),
         }
-        let listener = UnixListener::bind(&cfg.socket_path)
-            .map_err(|e| SignerError::StateIo(e.to_string()))?;
-        fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o660))
-            .map_err(|e| SignerError::Permission(e.to_string()))?;
+        let seq = SOCK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = p.join(format!(".signer-{}-{seq}.sock", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let listener = UnixListener::bind(&tmp).map_err(sio)?;
+        let res = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o660))
+            .map_err(|e| E::Permission(e.to_string()))
+            .and_then(|()| listener.set_nonblocking(true).map_err(sio))
+            .and_then(|()| fs::rename(&tmp, &cfg.socket_path).map_err(sio));
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         if cfg.enable_seccomp {
-            apply_af_unix_only_filter()?;
+            if let Err(e) = apply_af_unix_only_filter() {
+                let _ = fs::remove_file(&cfg.socket_path);
+                return Err(e);
+            }
         }
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| SignerError::StateIo(e.to_string()))?;
         Ok(Self {
             listener,
             socket_path: cfg.socket_path,
@@ -103,30 +125,64 @@ impl SignerServer {
         })
     }
 
-    #[must_use]
     pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shutdown)
     }
 
-    #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    pub fn serve(&self) -> Result<(), SignerError> {
+    pub fn serve(&self) -> Result<(), E> {
+        let active = Arc::new(AtomicUsize::new(0));
         while !self.shutdown.load(Ordering::Acquire) {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let (svc, uid) = (Arc::clone(&self.service), self.allowed_broker_uid);
-                    std::thread::spawn(move || handle_conn(stream, uid, &svc));
+            let mut fds = [PollFd::new(&self.listener, PollFlags::IN)];
+            match poll(&mut fds, POLL_TIMEOUT_MS) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(e) => return Err(sio(e)),
+            }
+            while !self.shutdown.load(Ordering::Acquire) {
+                match self.listener.accept() {
+                    Ok((stream, _)) => self.spawn_conn(&active, stream),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(sio(e)),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(SignerError::StateIo(e.to_string())),
             }
         }
         Ok(())
+    }
+
+    fn spawn_conn(&self, active: &Arc<AtomicUsize>, mut stream: UnixStream) {
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            refuse(
+                &mut stream,
+                &self.service,
+                "too_many_connections",
+                "connection limit",
+            );
+            return;
+        }
+        let guard = ConnGuard(Arc::clone(active));
+        let (svc, uid) = (Arc::clone(&self.service), self.allowed_broker_uid);
+        let res = std::thread::Builder::new()
+            .name("signer-rpc".into())
+            .spawn(move || {
+                let _g = guard;
+                handle_conn(stream, uid, &svc);
+            });
+        if res.is_err() {
+            self.service.metrics().record_refused("server_busy");
+        }
+    }
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -136,26 +192,25 @@ impl Drop for SignerServer {
     }
 }
 
+fn refuse(stream: &mut UnixStream, svc: &SignerService, code: &str, msg: impl Into<String>) {
+    svc.metrics().record_refused(code);
+    let _ = write_line(stream, &err_resp(code, msg));
+}
+
 fn handle_conn(mut stream: UnixStream, allowed_uid: u32, svc: &SignerService) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let peer_uid = match get_socket_peercred(&stream) {
         Ok(c) => c.uid.as_raw(),
-        Err(e) => {
-            svc.metrics().record_refused("unauthorized_peer");
-            let _ = write_line(&mut stream, &err_resp("unauthorized_peer", e.to_string()));
-            return;
-        }
+        Err(e) => return refuse(&mut stream, svc, "unauthorized_peer", e.to_string()),
     };
     if peer_uid != allowed_uid {
-        let err = SignerError::UnauthorizedPeer {
+        let err = E::UnauthorizedPeer {
             expected: allowed_uid,
             actual: peer_uid,
         };
-        svc.metrics().record_refused(err.code());
-        let _ = write_line(&mut stream, &err_resp(err.code(), err.to_string()));
-        return;
+        return refuse(&mut stream, svc, err.code(), err.to_string());
     }
     let Ok(rs) = stream.try_clone() else { return };
     let mut reader = BufReader::new(rs);
@@ -164,11 +219,7 @@ fn handle_conn(mut stream: UnixStream, allowed_uid: u32, svc: &SignerService) {
         match reader.by_ref().take(MAX_REQ_BYTES + 1).read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(n) if (n as u64) > MAX_REQ_BYTES => {
-                svc.metrics().record_refused("invalid_request");
-                let _ = write_line(
-                    &mut stream,
-                    &err_resp("invalid_request", "request too large"),
-                );
+                refuse(&mut stream, svc, "invalid_request", "request too large");
                 break;
             }
             Ok(_) if write_line(&mut stream, &dispatch(line.trim(), svc)).is_err() => break,
@@ -185,9 +236,9 @@ fn dispatch(line: &str, svc: &SignerService) -> RpcResponse {
             return err_resp("invalid_request", e.to_string());
         }
     };
+    let t = Instant::now();
     match req {
         RpcRequest::Healthz => {
-            let t = Instant::now();
             let healthz = HealthzResponse {
                 status: "ok".into(),
                 ca_fingerprint: svc.ca_fingerprint().into(),
@@ -197,7 +248,6 @@ fn dispatch(line: &str, svc: &SignerService) -> RpcResponse {
             RpcResponse::Healthz { ok: true, healthz }
         }
         RpcRequest::Metrics => {
-            let t = Instant::now();
             let metrics = svc.render_metrics();
             svc.metrics()
                 .observe_request("metrics", true, t.elapsed().as_secs_f64());

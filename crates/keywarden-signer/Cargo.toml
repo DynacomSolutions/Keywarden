@@ -16,12 +16,13 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 keywarden-token = { path = "../keywarden-token" }
 rand_core = { version = "0.6", features = ["getrandom"] }
-rustix = { version = "0.38", features = ["fs", "net", "process"] }
+rustix = { version = "0.38", features = ["event", "fs", "net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 ssh-key = { version = "0.6", features = ["ed25519", "rand_core", "std"] }
 thiserror.workspace = true
 time.workspace = true
+zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = "0.4"

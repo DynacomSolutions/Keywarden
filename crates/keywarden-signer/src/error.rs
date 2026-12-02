@@ -71,3 +71,7 @@ impl SignerError {
         }
     }
 }
+
+pub(crate) fn ensure(cond: bool, err: SignerError) -> Result<(), SignerError> {
+    cond.then_some(()).ok_or(err)
+}

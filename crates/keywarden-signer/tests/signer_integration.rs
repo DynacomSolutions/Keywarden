@@ -682,3 +682,162 @@ fn unix_socket_rpc_peercred_permissions_and_metrics() {
     shutdown2.store(true, std::sync::atomic::Ordering::Release);
     srv_thread2.join().expect("join2").expect("serve2 ok");
 }
+
+#[test]
+fn security_hardening_regression_checks() {
+    use std::os::unix::fs::symlink;
+
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    // 1. Initial grant so we can test amend and resign edge cases.
+    let tok1 = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        60,
+        "jti_sec_init_00000000001",
+        false,
+    );
+    let resp1 = svc
+        .sign(&h.base_req(&["node-a"], Some(60), Some(tok1)))
+        .expect("initial sign");
+
+    // 2. ssh-amend rejects non-zero minutes (e.g. Some(5)).
+    let tok_amend = h.token(
+        TokenKind::SshAmend,
+        &["node-b"],
+        0,
+        "jti_sec_amend_0000000002",
+        false,
+    );
+    let err = svc
+        .sign(&h.base_req(&["node-a", "node-b"], Some(5), Some(tok_amend)))
+        .expect_err("ssh-amend must reject non-zero minutes");
+    assert!(matches!(err, SignerError::ClaimMismatch(_)));
+
+    // 3. resign with minutes: Some(u32::MAX) clamps safely to window_end without panicking.
+    let resign_max = svc
+        .sign(&h.base_req(&["node-a"], Some(u32::MAX), None))
+        .expect("resign with u32::MAX must clamp cleanly");
+    assert_eq!(resign_max.valid_before, resp1.valid_before);
+
+    // 4. Symlinked state_dir is rejected.
+    let real_state = h._tmp.path().join("real-state");
+    fs::create_dir(&real_state).expect("mkdir real_state");
+    fs::set_permissions(&real_state, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let link_state = h._tmp.path().join("link-state");
+    symlink(&real_state, &link_state).expect("symlink state");
+    let cfg_sym = SignerConfig::new(
+        "test-cluster",
+        &link_state,
+        h.issuer_ring.clone(),
+        h.node_ring.clone(),
+    );
+    let ca = CaSigner::from_openssh(&h.ca_pem).expect("ca");
+    assert!(matches!(
+        SignerService::new(cfg_sym, ca),
+        Err(SignerError::Permission(_))
+    ));
+
+    // 5. Symlinked socket directory is rejected.
+    let real_sock_dir = h._tmp.path().join("real-run");
+    fs::create_dir(&real_sock_dir).expect("mkdir real_sock_dir");
+    fs::set_permissions(&real_sock_dir, fs::Permissions::from_mode(0o750)).expect("chmod 0750");
+    let link_sock_dir = h._tmp.path().join("link-run");
+    symlink(&real_sock_dir, &link_sock_dir).expect("symlink sock dir");
+    let svc_arc = Arc::new(h.service());
+    let bind_sym_dir = SignerServer::bind(
+        ServerConfig {
+            socket_path: link_sock_dir.join("signer.sock"),
+            allowed_broker_uid: getuid().as_raw(),
+            strict_perms: true,
+            enable_seccomp: false,
+        },
+        Arc::clone(&svc_arc),
+    );
+    assert!(matches!(bind_sym_dir, Err(SignerError::Permission(_))));
+
+    // 6. Regular file or symlink at socket_path is refused and never unlinked.
+    let regular_file = real_sock_dir.join("not-a-socket.sock");
+    fs::write(&regular_file, b"keep-me").expect("write regular file");
+    let bind_regular = SignerServer::bind(
+        ServerConfig {
+            socket_path: regular_file.clone(),
+            allowed_broker_uid: getuid().as_raw(),
+            strict_perms: true,
+            enable_seccomp: false,
+        },
+        Arc::clone(&svc_arc),
+    );
+    assert!(matches!(bind_regular, Err(SignerError::Permission(_))));
+    assert!(
+        regular_file.exists(),
+        "regular file at socket_path must not be unlinked"
+    );
+
+    let sym_sock = real_sock_dir.join("sym.sock");
+    symlink(&regular_file, &sym_sock).expect("symlink at socket_path");
+    let bind_sym_sock = SignerServer::bind(
+        ServerConfig {
+            socket_path: sym_sock.clone(),
+            allowed_broker_uid: getuid().as_raw(),
+            strict_perms: true,
+            enable_seccomp: false,
+        },
+        Arc::clone(&svc_arc),
+    );
+    assert!(matches!(bind_sym_sock, Err(SignerError::Permission(_))));
+    assert!(
+        fs::symlink_metadata(&sym_sock).is_ok(),
+        "symlink at socket_path must not be unlinked"
+    );
+
+    // 7. Encrypted CA private key is rejected at startup.
+    let enc_path = h._tmp.path().join("ca_encrypted");
+    let gen = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "test-passphrase", "-q", "-f"])
+        .arg(&enc_path)
+        .output()
+        .expect("ssh-keygen encrypted key");
+    assert!(gen.status.success(), "ssh-keygen failed: {gen:?}");
+    fs::set_permissions(&enc_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    assert!(matches!(
+        CaSigner::from_file(&enc_path, true),
+        Err(SignerError::Config(_))
+    ));
+
+    // 8. Symlinked state.lock is rejected via O_NOFOLLOW.
+    let lock_dir = h._tmp.path().join("lock-sym-state");
+    fs::create_dir(&lock_dir).expect("mkdir lock_dir");
+    fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let lock_target = h._tmp.path().join("lock-target");
+    fs::write(&lock_target, b"").expect("write lock target");
+    symlink(&lock_target, lock_dir.join("state.lock")).expect("symlink state.lock");
+    let cfg_lock = SignerConfig::new(
+        "test-cluster",
+        &lock_dir,
+        h.issuer_ring.clone(),
+        h.node_ring.clone(),
+    );
+    let ca2 = CaSigner::from_openssh(&h.ca_pem).expect("ca2");
+    assert!(matches!(
+        SignerService::new(cfg_lock, ca2),
+        Err(SignerError::StateIo(_))
+    ));
+
+    // 9. CA key file with 0644 is rejected in strict mode, 0400 (including via K8s-style symlink) succeeds.
+    let key_file = h._tmp.path().join("ca_ed25519");
+    fs::write(&key_file, &h.ca_pem).expect("write ca key");
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    assert!(matches!(
+        CaSigner::from_file(&key_file, true),
+        Err(SignerError::Permission(_))
+    ));
+    assert!(CaSigner::from_file(&key_file, false).is_ok());
+
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o400)).expect("chmod 0400");
+    assert!(CaSigner::from_file(&key_file, true).is_ok());
+    let k8s_link = h._tmp.path().join("ca_ed25519_k8s_link");
+    symlink(&key_file, &k8s_link).expect("symlink ca key");
+    assert!(CaSigner::from_file(&k8s_link, true).is_ok());
+}

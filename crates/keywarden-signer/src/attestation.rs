@@ -9,7 +9,7 @@ use keywarden_token::{parse_utc_rfc3339, TokenFooter, PASETO_V4_PUBLIC_HEADER};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-use crate::error::SignerError;
+use crate::error::{ensure, SignerError};
 
 pub const DEFAULT_ATTESTATION_MAX_AGE_SECONDS: i64 = 120;
 pub const DEFAULT_ATTESTATION_SKEW_SECONDS: i64 = 30;
@@ -107,12 +107,12 @@ pub fn sign_attestation(sk: &SigningKey, att: &NodeAttestation) -> Result<String
         return Err(SignerError::InvalidRequest("empty attestation node".into()));
     }
     let _ = parse_utc_rfc3339(&att.timestamp, "timestamp")?;
-    let payload =
-        serde_json::to_vec(att).map_err(|e| SignerError::InvalidRequest(e.to_string()))?;
+    let ie = |e: serde_json::Error| SignerError::InvalidRequest(e.to_string());
+    let payload = serde_json::to_vec(att).map_err(ie)?;
     let footer = serde_json::to_vec(&TokenFooter {
         kid: att.node.clone(),
     })
-    .map_err(|e| SignerError::InvalidRequest(e.to_string()))?;
+    .map_err(ie)?;
     let sig = sk.sign(&pae(&[
         PASETO_V4_PUBLIC_HEADER.as_bytes(),
         &payload,
@@ -138,53 +138,48 @@ pub fn verify_attestation(
     max_age_secs: i64,
     skew_secs: i64,
 ) -> Result<VerifiedAttestation, SignerError> {
+    let u = |r: &str| att_err("unknown", r);
     let rest = token
         .strip_prefix(PASETO_V4_PUBLIC_HEADER)
-        .ok_or_else(|| att_err("unknown", "must use v4.public."))?;
+        .ok_or_else(|| u("must use v4.public."))?;
     let (b_str, f_str) = rest
         .split_once('.')
         .filter(|(b, f)| !b.is_empty() && !f.is_empty() && !f.contains('.'))
-        .ok_or_else(|| att_err("unknown", "malformed v4.public segments"))?;
+        .ok_or_else(|| u("malformed v4.public segments"))?;
     let raw_body = URL_SAFE_NO_PAD
         .decode(b_str)
-        .map_err(|_| att_err("unknown", "bad payload b64"))?;
+        .map_err(|_| u("bad payload b64"))?;
     if raw_body.len() < SIGNATURE_LENGTH {
-        return Err(att_err("unknown", "payload shorter than signature"));
+        return Err(u("payload shorter than signature"));
     }
     let f_bytes = URL_SAFE_NO_PAD
         .decode(f_str)
-        .map_err(|_| att_err("unknown", "bad footer b64"))?;
+        .map_err(|_| u("bad footer b64"))?;
     let footer =
-        TokenFooter::parse_json(&f_bytes).map_err(|e| att_err("unknown", format!("{e}")))?;
+        TokenFooter::parse_json(&f_bytes).map_err(|e| att_err("unknown", e.to_string()))?;
+    let k = |r: &str| att_err(&footer.kid, r);
     let vk = node_keys
         .get(&footer.kid)
-        .ok_or_else(|| att_err(&footer.kid, "untrusted node key"))?;
+        .ok_or_else(|| k("untrusted node key"))?;
     let (p_bytes, s_bytes) = raw_body.split_at(raw_body.len() - SIGNATURE_LENGTH);
-    let sig: [u8; SIGNATURE_LENGTH] = s_bytes
-        .try_into()
-        .map_err(|_| att_err(&footer.kid, "bad sig"))?;
+    let sig: [u8; SIGNATURE_LENGTH] = s_bytes.try_into().map_err(|_| k("bad sig"))?;
     let m2 = pae(&[PASETO_V4_PUBLIC_HEADER.as_bytes(), p_bytes, &f_bytes, b""]);
     vk.verify_strict(&m2, &Signature::from_bytes(&sig))
-        .map_err(|_| att_err(&footer.kid, "invalid signature"))?;
+        .map_err(|_| k("invalid signature"))?;
     let p: NodeAttestation =
-        serde_json::from_slice(p_bytes).map_err(|e| att_err(&footer.kid, format!("{e}")))?;
-    if p.node != footer.kid {
-        return Err(att_err(&p.node, "node does not match footer kid"));
-    }
-    let ts = parse_utc_rfc3339(&p.timestamp, "timestamp")
-        .map_err(|_| att_err(&p.node, "bad timestamp"))?;
-    if ts > now + Duration::seconds(skew_secs) {
-        return Err(att_err(&p.node, "timestamp in future"));
-    }
-    if now > ts + Duration::seconds(max_age_secs) {
-        return Err(att_err(&p.node, "attestation expired"));
-    }
-    if p.ca_fingerprint != expected_ca {
-        return Err(att_err(&p.node, "CA fingerprint mismatch"));
-    }
-    if !p.sshd_config_ok || !p.revoked_keys_readable || !p.loopback_test_ok {
-        return Err(att_err(&p.node, "readiness check is false"));
-    }
+        serde_json::from_slice(p_bytes).map_err(|e| att_err(&footer.kid, e.to_string()))?;
+    let pe = |r: &str| att_err(&p.node, r);
+    ensure(p.node == footer.kid, pe("node != footer kid"))?;
+    let ts = parse_utc_rfc3339(&p.timestamp, "timestamp").map_err(|_| pe("bad timestamp"))?;
+    let (skew, age) = (
+        Duration::seconds(skew_secs),
+        Duration::seconds(max_age_secs),
+    );
+    ensure(ts <= now + skew, pe("timestamp in future"))?;
+    ensure(now <= ts + age, pe("attestation expired"))?;
+    ensure(p.ca_fingerprint == expected_ca, pe("CA mismatch"))?;
+    let ok = p.sshd_config_ok && p.revoked_keys_readable && p.loopback_test_ok;
+    ensure(ok, pe("readiness check is false"))?;
     Ok(VerifiedAttestation {
         payload: p,
         timestamp: ts,

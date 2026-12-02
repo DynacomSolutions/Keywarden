@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{flock, openat, FlockOperation, Mode, OFlags, CWD};
 use rustix::process::getuid;
 use serde::{Deserialize, Serialize};
 
@@ -57,18 +57,18 @@ pub(crate) fn check_dir_perms(
     expected_mode: u32,
     strict: bool,
 ) -> Result<(), SignerError> {
-    let meta = fs::metadata(dir).map_err(|e| SignerError::Permission(e.to_string()))?;
-    if !meta.is_dir() {
-        return Err(SignerError::Permission("not a directory".into()));
+    let meta = fs::symlink_metadata(dir).map_err(|e| SignerError::Permission(e.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SignerError::Permission("not a real directory".into()));
     }
     if strict {
-        let uid = getuid().as_raw();
-        let mode = meta.mode() & 0o7777;
+        let (uid, mode) = (getuid().as_raw(), meta.mode() & 0o7777);
         if meta.uid() != uid || mode != expected_mode {
-            return Err(SignerError::Permission(format!(
+            let msg = format!(
                 "uid {} mode {mode:04o} != uid {uid} mode {expected_mode:04o}",
                 meta.uid()
-            )));
+            );
+            return Err(SignerError::Permission(msg));
         }
     }
     Ok(())
@@ -94,18 +94,16 @@ impl StateStore {
         })
     }
 
-    #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    pub fn transact<T, F>(&self, f: F) -> Result<T, SignerError>
-    where
-        F: FnOnce(&mut SignerState) -> Result<T, SignerError>,
-    {
+    pub fn transact<T, F: FnOnce(&mut SignerState) -> Result<T, SignerError>>(
+        &self,
+        f: F,
+    ) -> Result<T, SignerError> {
         let lock = open_lock(&self.lock_path)?;
-        flock(&lock, FlockOperation::LockExclusive)
-            .map_err(|e| SignerError::StateIo(e.to_string()))?;
+        flock(&lock, FlockOperation::LockExclusive).map_err(sio)?;
         let res = (|| {
             let mut state = self.read_state()?;
             let out = f(&mut state)?;
@@ -119,39 +117,37 @@ impl StateStore {
     fn read_state(&self) -> Result<SignerState, SignerError> {
         match fs::read(&self.state_path) {
             Ok(bytes) => {
-                let s: SignerState = serde_json::from_slice(&bytes)
-                    .map_err(|e| SignerError::StateIo(e.to_string()))?;
+                let s: SignerState = serde_json::from_slice(&bytes).map_err(sio)?;
                 if s.version != STATE_SCHEMA_VERSION {
-                    return Err(SignerError::StateIo("bad state version".into()));
+                    return Err(sio("bad state version"));
                 }
                 Ok(s)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SignerState::default()),
-            Err(e) => Err(SignerError::StateIo(e.to_string())),
+            Err(e) => Err(sio(e)),
         }
     }
 
     fn write_atomic(&self, state: &SignerState) -> Result<(), SignerError> {
-        let bytes =
-            serde_json::to_vec_pretty(state).map_err(|e| SignerError::StateIo(e.to_string()))?;
+        let bytes = serde_json::to_vec_pretty(state).map_err(sio)?;
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .dir
             .join(format!("state.json.tmp.{}.{seq}", std::process::id()));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| SignerError::StateIo(e.to_string()))?;
-        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+        let res = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &self.state_path)
+        })();
+        if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
-            return Err(SignerError::StateIo(e.to_string()));
-        }
-        drop(f);
-        if let Err(e) = fs::rename(&tmp, &self.state_path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(SignerError::StateIo(e.to_string()));
+            return Err(sio(e));
         }
         if let Ok(d) = File::open(&self.dir) {
             let _ = d.sync_all();
@@ -160,13 +156,12 @@ impl StateStore {
     }
 }
 
+fn sio(e: impl std::fmt::Display) -> SignerError {
+    SignerError::StateIo(e.to_string())
+}
+
 fn open_lock(path: &Path) -> Result<File, SignerError> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| SignerError::StateIo(e.to_string()))
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW;
+    let fd = openat(CWD, path, flags, Mode::from_raw_mode(0o600)).map_err(sio)?;
+    Ok(File::from(fd))
 }

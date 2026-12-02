@@ -31,13 +31,16 @@ pub struct SignerMetrics {
 }
 
 impl SignerMetrics {
-    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn observe_request(&self, op: &str, ok: bool, secs: f64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
         let h = g.durations.entry(op.to_owned()).or_default();
         h.total += 1;
         h.sum += secs;
@@ -51,26 +54,24 @@ impl SignerMetrics {
     }
 
     pub fn record_token(&self, issuer: &str, valid: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let res = if valid { "valid" } else { "invalid" };
-        *g.tokens.entry((issuer.to_owned(), res.into())).or_insert(0) += 1;
+        let mut g = self.lock();
+        let k = (
+            issuer.to_owned(),
+            if valid { "valid" } else { "invalid" }.into(),
+        );
+        *g.tokens.entry(k).or_insert(0) += 1;
     }
 
     pub fn record_refused(&self, reason: &str) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        *g.refused.entry(reason.to_owned()).or_insert(0) += 1;
+        *self.lock().refused.entry(reason.to_owned()).or_insert(0) += 1;
     }
 
     pub fn record_cert_signed(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .certs_signed += 1;
+        self.lock().certs_signed += 1;
     }
 
-    #[must_use]
     pub fn render_prometheus(&self) -> String {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.lock();
         let mut o = String::with_capacity(2048);
         let m = "keywarden_signer_request_duration_seconds";
         let _ = writeln!(o, "# HELP {m} Signer RPC latency.\n# TYPE {m} histogram");
@@ -79,9 +80,8 @@ impl SignerMetrics {
             for (i, b) in BUCKETS.iter().enumerate() {
                 let _ = writeln!(o, "{m}_bucket{{op=\"{op}\",le=\"{b}\"}} {}", h.counts[i]);
             }
-            let _ = writeln!(o, "{m}_bucket{{op=\"{op}\",le=\"+Inf\"}} {}", h.total);
-            let _ = writeln!(o, "{m}_sum{{op=\"{op}\"}} {:.9}", h.sum);
-            let _ = writeln!(o, "{m}_count{{op=\"{op}\"}} {}", h.total);
+            let (t, s) = (h.total, h.sum);
+            let _ = writeln!(o, "{m}_bucket{{op=\"{op}\",le=\"+Inf\"}} {t}\n{m}_sum{{op=\"{op}\"}} {s:.9}\n{m}_count{{op=\"{op}\"}} {t}");
         }
         let m = "keywarden_signer_requests_total";
         let _ = writeln!(o, "# HELP {m} Signer RPC requests.\n# TYPE {m} counter");
@@ -99,8 +99,11 @@ impl SignerMetrics {
             let _ = writeln!(o, "{m}{{reason=\"{}\"}} {c}", esc(r));
         }
         let m = "keywarden_signer_certs_signed_total";
-        let _ = writeln!(o, "# HELP {m} Signed certificates.\n# TYPE {m} counter");
-        let _ = writeln!(o, "{m} {}", g.certs_signed);
+        let c = g.certs_signed;
+        let _ = writeln!(
+            o,
+            "# HELP {m} Signed certificates.\n# TYPE {m} counter\n{m} {c}"
+        );
         o
     }
 }

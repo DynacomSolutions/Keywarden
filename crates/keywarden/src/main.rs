@@ -149,7 +149,7 @@ where
 
     let issuer_keys = load_issuer_keys_file(&issuer_keys_path)?;
     let node_keys = load_node_keys_file(&node_keys_path)?;
-    let ca = CaSigner::from_file(&ca_key_path).map_err(|e| e.to_string())?;
+    let ca = CaSigner::from_file(&ca_key_path, strict_perms).map_err(|e| e.to_string())?;
 
     let mut svc_cfg = SignerConfig::new(deployment_id, state_dir, issuer_keys, node_keys);
     svc_cfg.max_grant_minutes = max_grant_minutes;
