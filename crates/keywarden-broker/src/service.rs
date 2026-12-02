@@ -609,16 +609,16 @@ impl BrokerService {
 
             let approved_set: BTreeSet<String> = match (&existing, claims.kind) {
                 (Some(g), TokenKind::SshAmend) => {
-                    g.nodes.iter().chain(req.nodes.iter()).cloned().collect()
+                    let added = claims.nodes.iter().flatten();
+                    g.nodes.iter().chain(added).cloned().collect()
                 }
+                (Some(g), TokenKind::SshExtend) => g.nodes.iter().cloned().collect(),
                 _ => req_set.clone(),
             };
-            let existing_nodes: Option<BTreeSet<String>> =
-                existing.as_ref().map(|g| g.nodes.iter().cloned().collect());
             // Refuse before the nonce is spent, so a refused request does not burn the token.
             self.cfg
                 .static_targets
-                .check_token(&approved_set, claims, existing_nodes.as_ref())
+                .check_token(&approved_set, claims)
                 .map_err(|e| BrokerError::TargetPolicy(e.to_string()))?;
 
             let grant_id = match claims.kind {

@@ -301,10 +301,7 @@ impl SignerService {
                 other => return Err(E::InvalidTokenKind(other.as_str())),
             };
 
-            let existing = state.grants.get(&key).map(|g| &g.approved_nodes);
-            self.cfg
-                .static_targets
-                .check_token(&approved, &claims, existing)?;
+            self.cfg.static_targets.check_token(&approved, &claims)?;
             let resp = self.issue_cert(req, user_key, &claims.jti, now, valid_before, &approved)?;
             let end_str = format_utc_rfc3339(valid_before)?;
             state.spent_jti.insert(claims.jti.clone(), now_str.clone());
@@ -375,10 +372,6 @@ impl SignerService {
                     .min(win_end),
                 None => win_end,
             };
-            let valid_before = match self.cfg.static_targets.life_cap(&g.approved_nodes) {
-                Some(cap) => valid_before.min(now + Duration::minutes(i64::from(cap))),
-                None => valid_before,
-            };
             let resp = self.issue_cert(
                 req,
                 user_key,
@@ -402,6 +395,11 @@ impl SignerService {
         approved: &BTreeSet<String>,
     ) -> Result<SignResponse, E> {
         let bt = |_| E::InvalidRequest("bad time".into());
+        // No certificate for a static target outlives `max_minutes` from now.
+        let before = match self.cfg.static_targets.life_cap(approved) {
+            Some(cap) => before.min(after + Duration::minutes(i64::from(cap))),
+            None => before,
+        };
         let a = u64::try_from(after.unix_timestamp()).map_err(bt)?;
         let b = u64::try_from(before.unix_timestamp()).map_err(bt)?;
         let kid = CertKeyId {

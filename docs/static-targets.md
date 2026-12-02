@@ -34,8 +34,8 @@ The file is an object keyed by target name. Names use lower-case letters, digits
 | `exclusive` | `false` | The target must be the only target of its grant. It cannot be combined or amended in. |
 | `max_minutes` | none | The longest life of a grant and of every certificate for the target. |
 | `allow_extension` | `true` | When `false`, an `ssh-extend` token for the target is refused. |
-| `require_owner_approval` | `false` | The token must name an approver. |
-| `owner_issuers` | any | Issuer IDs that count as owner approval. Needs `require_owner_approval`. |
+| `require_owner_approval` | `false` | The token must name an approver. Needs a non-empty `owner_issuers`. |
+| `owner_issuers` | none | Issuer IDs that count as owner approval. Required when `require_owner_approval` is `true`; start-up fails when the list is empty. |
 
 Unknown fields and invalid values stop start-up. An extra principal must not match the agent
 principal pattern.
@@ -48,7 +48,8 @@ principal pattern.
   pod and session binding, the window cap and the single-use nonce still apply.
 - A node that is not declared always needs an attestation. An empty file changes nothing.
 - A mixed grant of a node and a static target needs the attestation of the node.
-- A re-sign never lives longer than `max_minutes` of any static target in the grant.
+- Every certificate (new grant, extend, amend and re-sign) ends at most `max_minutes` from now, for the shortest `max_minutes` of any static target in the grant.
+- An exclusive target never shares a grant: every token kind is refused when the resulting set has more than one node.
 - A refusal returns the stable error code `target_policy`. An exclusive target in a set returns
   `node_set_mismatch` from the signer.
 

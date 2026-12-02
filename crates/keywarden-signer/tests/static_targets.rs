@@ -454,6 +454,20 @@ fn configuration_is_validated() {
         ..StaticTarget::default()
     })
     .is_err());
+    assert!(
+        bad(StaticTarget {
+            require_owner_approval: true,
+            ..StaticTarget::default()
+        })
+        .is_err(),
+        "owner approval without owner_issuers must fail closed"
+    );
+    assert!(bad(StaticTarget {
+        require_owner_approval: true,
+        owner_issuers: vec!["a".into()],
+        ..StaticTarget::default()
+    })
+    .is_ok());
     assert!(StaticTargets::new(BTreeMap::from([(
         "Bad Target".to_owned(),
         StaticTarget::default()
@@ -476,4 +490,78 @@ fn json_file_loads_and_rejects_unknown_fields() {
     let bad = tmp.path().join("bad.json");
     fs::write(&bad, r#"{"ops":{"unknown":1}}"#).expect("write");
     assert!(StaticTargets::from_json_file(&bad).is_err());
+}
+
+#[test]
+fn normal_node_cannot_be_amended_onto_an_exclusive_grant() {
+    let h = H::new();
+    let svc = h.service(targets());
+    let tok = h.token(TokenKind::Ssh, &[OPS], 10, "jti_rev_amend_base_001", false);
+    svc.sign(&h.req(&[OPS], &[], Some(10), Some(tok)))
+        .expect("exclusive grant");
+    let amend = h.token(
+        TokenKind::SshAmend,
+        &["node-a"],
+        0,
+        "jti_rev_amend_node_001",
+        false,
+    );
+    let err = svc
+        .sign(&h.req(&[OPS, "node-a"], &["node-a"], None, Some(amend)))
+        .expect_err("amend onto an exclusive grant refused");
+    assert!(matches!(err, SignerError::NodeSetMismatch(_)));
+}
+
+fn capped_only() -> StaticTargets {
+    StaticTargets::new(BTreeMap::from([(
+        DBG.to_owned(),
+        StaticTarget {
+            max_minutes: Some(15),
+            ..StaticTarget::default()
+        },
+    )]))
+    .expect("capped")
+}
+
+#[test]
+fn max_minutes_binds_extend_and_amend_certificates() {
+    let h = H::new();
+    let svc = h.service(capped_only());
+    let tok = h.token(TokenKind::Ssh, &[DBG], 10, "jti_cap_ext_base_0001", false);
+    svc.sign(&h.req(&[DBG], &[], Some(10), Some(tok)))
+        .expect("grant");
+    let ext = h.token(
+        TokenKind::SshExtend,
+        &[DBG],
+        60,
+        "jti_cap_ext_ext_00001",
+        false,
+    );
+    let r = svc
+        .sign(&h.req(&[DBG], &[], Some(60), Some(ext)))
+        .expect("extend");
+    assert!(r.valid_before - r.valid_after <= 900, "extend over cap");
+
+    let h = H::new();
+    let svc = h.service(capped_only());
+    let tok = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        60,
+        "jti_cap_amd_base_0001",
+        false,
+    );
+    svc.sign(&h.req(&["node-a"], &["node-a"], Some(60), Some(tok)))
+        .expect("grant");
+    let amend = h.token(
+        TokenKind::SshAmend,
+        &[DBG],
+        0,
+        "jti_cap_amd_amd_00001",
+        false,
+    );
+    let r = svc
+        .sign(&h.req(&["node-a", DBG], &["node-a"], None, Some(amend)))
+        .expect("amend");
+    assert!(r.valid_before - r.valid_after <= 900, "amend over cap");
 }

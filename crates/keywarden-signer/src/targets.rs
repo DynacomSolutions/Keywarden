@@ -95,6 +95,11 @@ impl StaticTargets {
             }
             let owner_ok = t.require_owner_approval || t.owner_issuers.is_empty();
             ensure(owner_ok, bad("owner_issuers needs require_owner_approval"))?;
+            let listed = !t.require_owner_approval || !t.owner_issuers.is_empty();
+            ensure(
+                listed,
+                bad("require_owner_approval needs a non-empty owner_issuers"),
+            )?;
         }
         Ok(())
     }
@@ -153,40 +158,27 @@ impl StaticTargets {
 
     /// Checks a token against the rules of the static targets in `nodes` (the full grant set
     /// after the token applies).
-    pub fn check_token(
-        &self,
-        nodes: &BTreeSet<String>,
-        claims: &TokenClaims,
-        existing: Option<&BTreeSet<String>>,
-    ) -> Result<(), E> {
+    pub fn check_token(&self, nodes: &BTreeSet<String>, claims: &TokenClaims) -> Result<(), E> {
         for n in nodes {
             let Some(t) = self.get(n) else { continue };
-            match claims.kind {
-                TokenKind::SshExtend => ensure(
+            if claims.kind == TokenKind::SshExtend {
+                ensure(
                     t.allow_extension,
                     E::TargetPolicy(format!("target '{n}' allows no extension")),
-                )?,
-                TokenKind::SshAmend => {
-                    let added = existing.is_none_or(|g| !g.contains(n));
-                    ensure(
-                        !(t.exclusive && added),
-                        E::NodeSetMismatch(format!("target '{n}' must be requested alone")),
-                    )?;
-                }
-                _ => {}
+                )?;
             }
             if t.require_owner_approval {
                 let named = !claims.approver.trim().is_empty();
-                let issuer_ok = t.owner_issuers.is_empty() || t.owner_issuers.contains(&claims.iss);
+                let issuer_ok = t.owner_issuers.contains(&claims.iss);
                 ensure(
                     named && issuer_ok,
                     E::TargetPolicy(format!("target '{n}' needs owner approval")),
                 )?;
             }
         }
-        if claims.kind == TokenKind::Ssh {
-            self.check_grant(nodes, Some(claims.minutes))?;
-        }
+        // An exclusive target never shares a grant, whatever the token kind.
+        let minutes = (claims.kind == TokenKind::Ssh).then_some(claims.minutes);
+        self.check_grant(nodes, minutes)?;
         Ok(())
     }
 

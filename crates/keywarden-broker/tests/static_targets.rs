@@ -391,3 +391,41 @@ async fn broker_bypass_alone_does_not_make_the_signer_sign() {
         .expect_err("signer demands attestation");
     assert_eq!(err.code(), "attestation_failed");
 }
+
+#[tokio::test]
+async fn refused_amend_and_extend_leave_the_token_unspent() {
+    let env = Env::start(targets());
+    let (svc, store) = env.broker(targets());
+    env.attest_node_a(&store).await;
+    let key = user_key();
+    let tok = env.token(TokenKind::Ssh, &[OPS], 10, "jti-unspent-base");
+    svc.request_ssh(peer(), request(&key, &[OPS], Some(10), Some(tok)))
+        .await
+        .expect("exclusive grant");
+
+    // Amending a normal node onto an exclusive grant is refused.
+    let amend = env.token(TokenKind::SshAmend, &["node-a"], 0, "jti-unspent-amend");
+    let err = svc
+        .request_ssh(peer(), request(&key, &[OPS, "node-a"], None, Some(amend)))
+        .await
+        .expect_err("amend refused");
+    assert_eq!(err.code(), "target_policy");
+    // Extending a grant whose target forbids it is refused.
+    let ext = env.token(TokenKind::SshExtend, &[OPS], 5, "jti-unspent-extend");
+    let err = svc
+        .request_ssh(peer(), request(&key, &[OPS], Some(5), Some(ext)))
+        .await
+        .expect_err("extend refused");
+    assert_eq!(err.code(), "target_policy");
+
+    for jti in ["jti-unspent-amend", "jti-unspent-extend"] {
+        let outcome = store
+            .spend_nonce(&format!("{jti:_<24}"), "probe", OffsetDateTime::now_utc())
+            .await
+            .expect("spend");
+        assert!(
+            matches!(outcome, SpendOutcome::Spent),
+            "{jti} stays unspent"
+        );
+    }
+}
