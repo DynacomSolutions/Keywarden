@@ -1,0 +1,684 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
+use ed25519_dalek::SigningKey;
+use keywarden_signer::{
+    sign_attestation, verify_attestation, CaSigner, NodeAttestation, NodeKeyRing, RpcRequest,
+    RpcResponse, ServerConfig, SignRequest, SignerConfig, SignerError, SignerServer, SignerService,
+    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+};
+use keywarden_token::{
+    format_utc_rfc3339, sign_token, TokenClaims, TokenKind, TrustedKey, TrustedKeyRing,
+    SUPPORTED_VERSION,
+};
+use rand_core::OsRng;
+use rustix::process::getuid;
+use ssh_key::certificate::CertType;
+use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey};
+use tempfile::TempDir;
+use time::{Duration, OffsetDateTime};
+
+struct TestHarness {
+    _tmp: TempDir,
+    state_dir: std::path::PathBuf,
+    ca_pem: String,
+    ca_fingerprint: String,
+    issuer_sk: SigningKey,
+    break_glass_sk: SigningKey,
+    node_keys_sk: Vec<(String, SigningKey)>,
+    issuer_ring: TrustedKeyRing,
+    node_ring: NodeKeyRing,
+    user_pub: String,
+    user_pub_other: String,
+    clock: Arc<Mutex<OffsetDateTime>>,
+}
+
+impl TestHarness {
+    fn new() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir(&state_dir).expect("mkdir state");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("ca key");
+        let ca_fingerprint = ca_priv
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        let ca_pem = ca_priv
+            .to_openssh(ssh_key::LineEnding::LF)
+            .expect("ca pem")
+            .to_string();
+
+        let user_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("user key");
+        let user_pub = user_priv.public_key().to_openssh().expect("user pub");
+        let user_priv_other =
+            PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("other user key");
+        let user_pub_other = user_priv_other
+            .public_key()
+            .to_openssh()
+            .expect("other user pub");
+
+        let issuer_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let break_glass_sk = SigningKey::from_bytes(&[22u8; 32]);
+        let mut issuer_ring = TrustedKeyRing::new();
+        issuer_ring
+            .insert(
+                TrustedKey::from_bytes(
+                    "issuer-k1",
+                    "approval-service",
+                    issuer_sk.verifying_key().to_bytes(),
+                )
+                .expect("issuer key"),
+            )
+            .expect("insert issuer");
+        issuer_ring
+            .insert(
+                TrustedKey::from_bytes(
+                    "bg-k1",
+                    "break-glass",
+                    break_glass_sk.verifying_key().to_bytes(),
+                )
+                .expect("bg key"),
+            )
+            .expect("insert bg");
+
+        let node_a_sk = SigningKey::from_bytes(&[31u8; 32]);
+        let node_b_sk = SigningKey::from_bytes(&[32u8; 32]);
+        let node_c_sk = SigningKey::from_bytes(&[33u8; 32]);
+        let mut node_ring = NodeKeyRing::new();
+        node_ring
+            .insert_bytes("node-a", node_a_sk.verifying_key().to_bytes())
+            .expect("node-a");
+        node_ring
+            .insert_bytes("node-b", node_b_sk.verifying_key().to_bytes())
+            .expect("node-b");
+        node_ring
+            .insert_bytes("node-c", node_c_sk.verifying_key().to_bytes())
+            .expect("node-c");
+
+        let base_time = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid ts");
+        Self {
+            _tmp: tmp,
+            state_dir,
+            ca_pem,
+            ca_fingerprint,
+            issuer_sk,
+            break_glass_sk,
+            node_keys_sk: vec![
+                ("node-a".into(), node_a_sk),
+                ("node-b".into(), node_b_sk),
+                ("node-c".into(), node_c_sk),
+            ],
+            issuer_ring,
+            node_ring,
+            user_pub,
+            user_pub_other,
+            clock: Arc::new(Mutex::new(base_time)),
+        }
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        *self.clock.lock().expect("clock lock")
+    }
+
+    fn advance(&self, dur: Duration) {
+        let mut g = self.clock.lock().expect("clock lock");
+        *g += dur;
+    }
+
+    fn service(&self) -> SignerService {
+        let cfg = SignerConfig::new(
+            "test-cluster",
+            &self.state_dir,
+            self.issuer_ring.clone(),
+            self.node_ring.clone(),
+        );
+        let ca = CaSigner::from_openssh(&self.ca_pem).expect("ca");
+        let clk = Arc::clone(&self.clock);
+        SignerService::with_clock(cfg, ca, Arc::new(move || *clk.lock().expect("clock")))
+            .expect("service")
+    }
+
+    fn attest(&self, node: &str, at: OffsetDateTime) -> String {
+        let (_, sk) = self
+            .node_keys_sk
+            .iter()
+            .find(|(n, _)| n == node)
+            .expect("node sk");
+        sign_attestation(
+            sk,
+            &NodeAttestation {
+                node: node.into(),
+                ca_fingerprint: self.ca_fingerprint.clone(),
+                timestamp: format_utc_rfc3339(at).expect("ts"),
+                sshd_config_ok: true,
+                revoked_keys_readable: true,
+                loopback_test_ok: true,
+            },
+        )
+        .expect("sign att")
+    }
+
+    fn token(
+        &self,
+        kind: TokenKind,
+        nodes: &[&str],
+        minutes: u32,
+        jti: &str,
+        break_glass: bool,
+    ) -> String {
+        let now = self.now();
+        let (sk, kid, iss) = if break_glass {
+            (&self.break_glass_sk, "bg-k1", "break-glass")
+        } else {
+            (&self.issuer_sk, "issuer-k1", "approval-service")
+        };
+        let claims = TokenClaims {
+            iss: iss.into(),
+            aud: "keywarden:test-cluster".into(),
+            kind,
+            pod: "pod-123".into(),
+            session: "sess-abc".into(),
+            nodes: Some(nodes.iter().map(|s| (*s).to_owned()).collect()),
+            minutes,
+            jti: jti.into(),
+            iat: format_utc_rfc3339(now).expect("iat"),
+            exp: format_utc_rfc3339(now + Duration::minutes(10)).expect("exp"),
+            approver: "owner-1".into(),
+            version: SUPPORTED_VERSION,
+            key: None,
+            tenant: None,
+            secret: None,
+            account: None,
+            scope: None,
+        };
+        sign_token(sk, kid, &claims).expect("sign token")
+    }
+
+    fn base_req(&self, nodes: &[&str], minutes: Option<u32>, token: Option<String>) -> SignRequest {
+        let now = self.now();
+        let attestations = nodes.iter().map(|n| self.attest(n, now)).collect();
+        SignRequest {
+            pod: "pod-123".into(),
+            session: "sess-abc".into(),
+            user: "alice".into(),
+            thread: "thr-1".into(),
+            principal: "agent-0123456789".into(),
+            public_key: self.user_pub.clone(),
+            nodes: nodes.iter().map(|s| (*s).to_owned()).collect(),
+            minutes,
+            token,
+            attestations,
+        }
+    }
+}
+
+#[test]
+fn first_sign_extend_amend_resign_and_cert_validation() {
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    // 1. First sign (60m on node-a)
+    let jti1 = "jti_first_sign_00000001";
+    let tok1 = h.token(TokenKind::Ssh, &["node-a"], 60, jti1, false);
+    let req1 = h.base_req(&["node-a"], Some(60), Some(tok1));
+    let resp1 = svc.sign(&req1).expect("first sign succeeds");
+
+    assert_eq!(resp1.principal, "agent-0123456789");
+    assert_eq!(resp1.approved_nodes, vec!["node-a"]);
+    assert_eq!(resp1.valid_before - resp1.valid_after, 3600);
+    assert_eq!(
+        resp1.key_id,
+        format!(
+            "v1,u=alice,t=thr-1,p=pod-123,s=sess-abc,a={jti1},e={},n=node-a",
+            resp1.valid_before
+        )
+    );
+
+    // Parse certificate with ssh-key and verify fields.
+    let parsed = Certificate::from_openssh(&resp1.certificate).expect("parse openssh cert");
+    assert_eq!(parsed.cert_type(), CertType::User);
+    assert_eq!(parsed.serial(), resp1.serial);
+    assert_eq!(parsed.key_id(), resp1.key_id);
+    assert_eq!(parsed.valid_principals(), &["agent-0123456789"]);
+    assert_eq!(parsed.valid_after(), resp1.valid_after);
+    assert_eq!(parsed.valid_before(), resp1.valid_before);
+    assert_eq!(parsed.extensions().len(), 1);
+    assert!(parsed.extensions().contains_key("permit-pty"));
+    assert_eq!(
+        parsed
+            .signature_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string(),
+        h.ca_fingerprint
+    );
+
+    // Also verify with `ssh-keygen -L` when available on PATH.
+    if Command::new("ssh-keygen").arg("-V").output().is_ok() {
+        let cert_path = h._tmp.path().join("id_ed25519-cert.pub");
+        fs::write(&cert_path, format!("{}\n", resp1.certificate)).expect("write cert");
+        let out = Command::new("ssh-keygen")
+            .args(["-L", "-f"])
+            .arg(&cert_path)
+            .output()
+            .expect("ssh-keygen -L");
+        assert!(out.status.success(), "ssh-keygen -L failed: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Type: ssh-ed25519-cert-v01@openssh.com user certificate"));
+        assert!(stdout.contains(&resp1.key_id));
+        assert!(stdout.contains("agent-0123456789"));
+        assert!(stdout.contains("permit-pty"));
+        assert!(!stdout.contains("permit-agent-forwarding"));
+    }
+
+    // 2. Duplicate jti rejection
+    let dup_err = svc.sign(&req1).expect_err("duplicate jti refused");
+    assert!(matches!(dup_err, SignerError::DuplicateJti));
+
+    // 3. Amend sign: add node-b (minutes == 0, keeps window_end)
+    let jti_amend = "jti_amend_node_00000002";
+    let tok_amend = h.token(TokenKind::SshAmend, &["node-b"], 0, jti_amend, false);
+    let req_amend = h.base_req(&["node-b", "node-a"], None, Some(tok_amend));
+    let resp_amend = svc.sign(&req_amend).expect("amend succeeds");
+    assert_eq!(resp_amend.valid_before, resp1.valid_before);
+    assert_eq!(resp_amend.approved_nodes, vec!["node-a", "node-b"]);
+    assert!(resp_amend.key_id.ends_with(",n=node-a+node-b"));
+
+    // Amending a node already in the approved set must fail.
+    let tok_amend_dup = h.token(
+        TokenKind::SshAmend,
+        &["node-a"],
+        0,
+        "jti_amend_dup_00000003",
+        false,
+    );
+    let err = svc
+        .sign(&h.base_req(&["node-a"], None, Some(tok_amend_dup)))
+        .expect_err("already approved node rejected");
+    assert!(matches!(err, SignerError::NodeSetMismatch(_)));
+
+    // 4. Extend: must match full approved node set (node-a + node-b).
+    let tok_ext_wrong = h.token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        60,
+        "jti_ext_wrong_00000004",
+        false,
+    );
+    let err = svc
+        .sign(&h.base_req(&["node-a"], Some(60), Some(tok_ext_wrong)))
+        .expect_err("extend with partial node set rejected");
+    assert!(matches!(err, SignerError::NodeSetMismatch(_)));
+
+    // Valid extensions up to 240m cap (60 + 60 + 60 + 60 = 240m).
+    for (idx, jti) in [
+        "jti_extend_ok_00000005",
+        "jti_extend_ok_00000006",
+        "jti_extend_ok_00000007",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tok_ext = h.token(TokenKind::SshExtend, &["node-a", "node-b"], 60, jti, false);
+        let resp = svc
+            .sign(&h.base_req(&["node-a", "node-b"], Some(60), Some(tok_ext)))
+            .expect("extend within 240m succeeds");
+        assert_eq!(
+            resp.valid_before,
+            resp1.valid_after + ((idx as u64 + 2) * 3600)
+        );
+    }
+
+    // Extending beyond 240m from first grant must be rejected.
+    let tok_over = h.token(
+        TokenKind::SshExtend,
+        &["node-a", "node-b"],
+        60,
+        "jti_extend_cap_0000008",
+        false,
+    );
+    let err = svc
+        .sign(&h.base_req(&["node-a", "node-b"], Some(60), Some(tok_over)))
+        .expect_err("240m cap enforced");
+    assert!(matches!(err, SignerError::WindowCapExceeded));
+
+    // 5. Re-sign after 15 minutes (stored tokens expired > 10m ago, but grant window still open).
+    h.advance(Duration::minutes(15));
+    let resign_req = h.base_req(&["node-b"], None, None);
+    let resign_resp = svc
+        .sign(&resign_req)
+        .expect("re-sign succeeds after token expiry");
+    assert_eq!(resign_resp.valid_before, resp1.valid_after + 4 * 3600);
+    assert_ne!(resign_resp.serial, resp1.serial);
+
+    // Wrong key fingerprint on re-sign must fail.
+    let mut bad_key_req = h.base_req(&["node-b"], None, None);
+    bad_key_req.public_key = h.user_pub_other.clone();
+    let err = svc
+        .sign(&bad_key_req)
+        .expect_err("wrong key fingerprint rejected");
+    assert!(matches!(err, SignerError::KeyFingerprintMismatch));
+
+    // Unapproved node on re-sign must fail.
+    let err = svc
+        .sign(&h.base_req(&["node-c"], None, None))
+        .expect_err("unapproved node rejected on re-sign");
+    assert!(matches!(err, SignerError::NodeSetMismatch(_)));
+}
+
+#[test]
+fn attestation_rejects_expired_forged_wrong_ca_and_failed_checks() {
+    let h = TestHarness::new();
+    let now = h.now();
+    let (_, sk_a) = &h.node_keys_sk[0];
+
+    // Expired (> 120s old).
+    let expired = h.attest("node-a", now - Duration::seconds(121));
+    assert!(verify_attestation(
+        &expired,
+        &h.node_ring,
+        &h.ca_fingerprint,
+        now,
+        DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+        DEFAULT_ATTESTATION_SKEW_SECONDS,
+    )
+    .is_err());
+
+    // Forged signature (signed with node-b's key claiming node-a).
+    let (_, sk_b) = &h.node_keys_sk[1];
+    let forged = sign_attestation(
+        sk_b,
+        &NodeAttestation {
+            node: "node-a".into(),
+            ca_fingerprint: h.ca_fingerprint.clone(),
+            timestamp: format_utc_rfc3339(now).expect("ts"),
+            sshd_config_ok: true,
+            revoked_keys_readable: true,
+            loopback_test_ok: true,
+        },
+    )
+    .expect("sign forged");
+    assert!(verify_attestation(
+        &forged,
+        &h.node_ring,
+        &h.ca_fingerprint,
+        now,
+        DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+        DEFAULT_ATTESTATION_SKEW_SECONDS,
+    )
+    .is_err());
+
+    // Wrong CA fingerprint.
+    let wrong_ca = sign_attestation(
+        sk_a,
+        &NodeAttestation {
+            node: "node-a".into(),
+            ca_fingerprint: "SHA256:wrongca".into(),
+            timestamp: format_utc_rfc3339(now).expect("ts"),
+            sshd_config_ok: true,
+            revoked_keys_readable: true,
+            loopback_test_ok: true,
+        },
+    )
+    .expect("sign wrong ca");
+    let svc = h.service();
+    let tok = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        30,
+        "jti_att_wrong_ca_00001",
+        false,
+    );
+    let mut req = h.base_req(&["node-a"], Some(30), Some(tok));
+    req.attestations = vec![wrong_ca];
+    assert!(matches!(
+        svc.sign(&req),
+        Err(SignerError::Attestation { .. })
+    ));
+
+    // Failed readiness boolean check.
+    let bad_check = sign_attestation(
+        sk_a,
+        &NodeAttestation {
+            node: "node-a".into(),
+            ca_fingerprint: h.ca_fingerprint.clone(),
+            timestamp: format_utc_rfc3339(now).expect("ts"),
+            sshd_config_ok: true,
+            revoked_keys_readable: false,
+            loopback_test_ok: true,
+        },
+    )
+    .expect("sign bad check");
+    req.attestations = vec![bad_check];
+    assert!(matches!(
+        svc.sign(&req),
+        Err(SignerError::Attestation { .. })
+    ));
+}
+
+#[test]
+fn rollout_state_persistence_and_concurrent_flock_race() {
+    let h = TestHarness::new();
+
+    // Sign with instance 1, drop it, then re-sign with instance 2 after token expires.
+    let jti = "jti_rollout_persist_01";
+    let tok = h.token(TokenKind::Ssh, &["node-a"], 60, jti, false);
+    {
+        let svc1 = h.service();
+        svc1.sign(&h.base_req(&["node-a"], Some(60), Some(tok.clone())))
+            .expect("instance 1 sign");
+    }
+    h.advance(Duration::minutes(15));
+    let svc2 = h.service();
+    svc2.sign(&h.base_req(&["node-a"], None, None))
+        .expect("instance 2 re-sign across restart");
+
+    // Concurrent flock single-use race across two service instances sharing state_dir.
+    let race_jti = "jti_concurrent_race_01";
+    let race_tok = h.token(TokenKind::Ssh, &["node-b"], 30, race_jti, false);
+    let mut race_req = h.base_req(&["node-b"], Some(30), Some(race_tok));
+    race_req.session = "sess-race".into();
+    // Recreate token with matching session.
+    let race_tok = {
+        let now = h.now();
+        sign_token(
+            &h.issuer_sk,
+            "issuer-k1",
+            &TokenClaims {
+                iss: "approval-service".into(),
+                aud: "keywarden:test-cluster".into(),
+                kind: TokenKind::Ssh,
+                pod: "pod-123".into(),
+                session: "sess-race".into(),
+                nodes: Some(vec!["node-b".into()]),
+                minutes: 30,
+                jti: race_jti.into(),
+                iat: format_utc_rfc3339(now).expect("iat"),
+                exp: format_utc_rfc3339(now + Duration::minutes(10)).expect("exp"),
+                approver: "owner-1".into(),
+                version: SUPPORTED_VERSION,
+                key: None,
+                tenant: None,
+                secret: None,
+                account: None,
+                scope: None,
+            },
+        )
+        .expect("race token")
+    };
+    race_req.token = Some(race_tok);
+
+    let threads = 12;
+    let barrier = Arc::new(Barrier::new(threads));
+    let svc_a = Arc::new(h.service());
+    let svc_b = Arc::new(h.service());
+    let mut handles = Vec::with_capacity(threads);
+    for i in 0..threads {
+        let b = Arc::clone(&barrier);
+        let svc = if i % 2 == 0 {
+            Arc::clone(&svc_a)
+        } else {
+            Arc::clone(&svc_b)
+        };
+        let req = race_req.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            svc.sign(&req)
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut dup_count = 0usize;
+    for handle in handles {
+        match handle.join().expect("thread join") {
+            Ok(_) => ok_count += 1,
+            Err(SignerError::DuplicateJti) => dup_count += 1,
+            Err(other) => panic!("unexpected error in flock race: {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "exactly one concurrent request may spend jti");
+    assert_eq!(dup_count, threads - 1);
+}
+
+fn rpc_call(sock: &Path, req: &RpcRequest) -> RpcResponse {
+    let mut stream = UnixStream::connect(sock).expect("connect unix socket");
+    let mut bytes = serde_json::to_vec(req).expect("serialize rpc");
+    bytes.push(b'\n');
+    stream.write_all(&bytes).expect("write rpc");
+    stream.flush().expect("flush rpc");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read rpc");
+    serde_json::from_str(&line).expect("parse rpc response")
+}
+
+#[test]
+fn unix_socket_rpc_peercred_permissions_and_metrics() {
+    let h = TestHarness::new();
+    let sock_dir = h._tmp.path().join("run");
+    fs::create_dir(&sock_dir).expect("mkdir sock_dir");
+
+    // Strict mode must refuse wrong socket directory permissions (0755 instead of 0750).
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    let sock_path = sock_dir.join("signer.sock");
+    let svc = Arc::new(h.service());
+    let bad_bind = SignerServer::bind(
+        ServerConfig {
+            socket_path: sock_path.clone(),
+            allowed_broker_uid: getuid().as_raw(),
+            strict_perms: true,
+            enable_seccomp: false,
+        },
+        Arc::clone(&svc),
+    );
+    assert!(matches!(bad_bind, Err(SignerError::Permission(_))));
+
+    // Fix socket directory to 0750 and bind with matching UID.
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o750)).expect("chmod 0750");
+    let server = Arc::new(
+        SignerServer::bind(
+            ServerConfig {
+                socket_path: sock_path.clone(),
+                allowed_broker_uid: getuid().as_raw(),
+                strict_perms: true,
+                enable_seccomp: false,
+            },
+            Arc::clone(&svc),
+        )
+        .expect("bind 0750 succeeds"),
+    );
+    let shutdown = server.shutdown_handle();
+    let srv_thread = {
+        let srv = Arc::clone(&server);
+        thread::spawn(move || srv.serve())
+    };
+
+    // healthz
+    match rpc_call(&sock_path, &RpcRequest::Healthz) {
+        RpcResponse::Healthz { ok, healthz } => {
+            assert!(ok);
+            assert_eq!(healthz.status, "ok");
+            assert_eq!(healthz.ca_fingerprint, h.ca_fingerprint);
+        }
+        other => panic!("unexpected healthz: {other:?}"),
+    }
+
+    // sign with break-glass issuer token
+    let bg_tok = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        30,
+        "jti_break_glass_000001",
+        true,
+    );
+    let sign_req = h.base_req(&["node-a"], Some(30), Some(bg_tok));
+    match rpc_call(&sock_path, &RpcRequest::Sign(Box::new(sign_req))) {
+        RpcResponse::Sign { ok, sign } => {
+            assert!(ok);
+            assert!(sign
+                .certificate
+                .starts_with("ssh-ed25519-cert-v01@openssh.com "));
+        }
+        other => panic!("unexpected sign response: {other:?}"),
+    }
+
+    // metrics RPC returns Prometheus text with break-glass counter & latency histogram
+    match rpc_call(&sock_path, &RpcRequest::Metrics) {
+        RpcResponse::Metrics { ok, metrics } => {
+            assert!(ok);
+            assert!(
+                metrics.contains("keywarden_signer_request_duration_seconds_bucket{op=\"sign\"")
+            );
+            assert!(
+                metrics.contains("keywarden_signer_requests_total{op=\"sign\",result=\"ok\"} 1")
+            );
+            assert!(metrics.contains(
+                "keywarden_approval_tokens_total{issuer=\"break-glass\",result=\"valid\"} 1"
+            ));
+            assert!(metrics.contains("keywarden_signer_certs_signed_total 1"));
+        }
+        other => panic!("unexpected metrics: {other:?}"),
+    }
+
+    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    srv_thread.join().expect("join").expect("serve ok");
+
+    // Now test SO_PEERCRED refusal when allowed_broker_uid does not match caller UID.
+    let sock_denied = sock_dir.join("signer-denied.sock");
+    let denied_uid = getuid().as_raw().wrapping_add(1);
+    let srv_denied = Arc::new(
+        SignerServer::bind(
+            ServerConfig {
+                socket_path: sock_denied.clone(),
+                allowed_broker_uid: denied_uid,
+                strict_perms: true,
+                enable_seccomp: false,
+            },
+            Arc::clone(&svc),
+        )
+        .expect("bind denied server"),
+    );
+    let shutdown2 = srv_denied.shutdown_handle();
+    let srv_thread2 = {
+        let srv = Arc::clone(&srv_denied);
+        thread::spawn(move || srv.serve())
+    };
+
+    match rpc_call(&sock_denied, &RpcRequest::Healthz) {
+        RpcResponse::Error { ok, code, .. } => {
+            assert!(!ok);
+            assert_eq!(code, "unauthorized_peer");
+        }
+        other => panic!("expected unauthorized_peer, got {other:?}"),
+    }
+
+    shutdown2.store(true, std::sync::atomic::Ordering::Release);
+    srv_thread2.join().expect("join2").expect("serve2 ok");
+}
