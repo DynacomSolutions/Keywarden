@@ -6,11 +6,12 @@
 //! Section 10). On shutdown (`SIGTERM`), both servers stop accepting new
 //! connections, drain in-flight RPCs, and exit cleanly.
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -29,8 +30,73 @@ use crate::store::RevocationRecord;
 
 const MAX_REQ_BYTES: u64 = 256 * 1024;
 const MAX_CONNS: usize = 128;
+/// Maximum concurrent agent connections per pod UID, inside the global limit.
+pub const MAX_CONNS_PER_POD: usize = 8;
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 static LINK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Counts active agent connections per pod UID.
+#[derive(Debug, Default)]
+pub struct PodConnLimiter {
+    max: usize,
+    active: Mutex<HashMap<String, usize>>,
+}
+
+/// Releases one per-pod connection slot on drop.
+#[derive(Debug)]
+pub struct PodConnGuard {
+    limiter: Arc<PodConnLimiter>,
+    pod_uid: String,
+}
+
+impl PodConnLimiter {
+    /// Creates a limiter that allows `max` concurrent connections per pod UID.
+    #[must_use]
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            active: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Takes one slot for `pod_uid`, or returns `None` when the pod is at its cap.
+    #[must_use]
+    pub fn try_acquire(self: &Arc<Self>, pod_uid: &str) -> Option<PodConnGuard> {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry(pod_uid.to_owned()).or_insert(0);
+        if *n >= self.max {
+            return None;
+        }
+        *n += 1;
+        Some(PodConnGuard {
+            limiter: Arc::clone(self),
+            pod_uid: pod_uid.to_owned(),
+        })
+    }
+
+    /// Returns the number of active connections of `pod_uid`.
+    #[must_use]
+    pub fn active(&self, pod_uid: &str) -> usize {
+        let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(pod_uid).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for PodConnGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.pod_uid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.pod_uid);
+            }
+        }
+    }
+}
 
 /// Request envelope on the agent-facing Unix socket (`keywarden.sock`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +286,7 @@ impl AgentServer {
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let mut tasks = JoinSet::new();
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+        let pod_limiter = PodConnLimiter::new(MAX_CONNS_PER_POD);
 
         loop {
             tokio::select! {
@@ -247,9 +314,10 @@ impl AgentServer {
                             };
                             let svc = Arc::clone(&self.service);
                             let resolver = Arc::clone(&self.resolver);
+                            let limiter = Arc::clone(&pod_limiter);
                             tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_agent_conn(stream, svc, resolver).await;
+                                handle_agent_conn(stream, svc, resolver, limiter).await;
                             });
                         }
                         Err(e) => return Err(BrokerError::Io(format!("agent accept error: {e}"))),
@@ -393,6 +461,7 @@ async fn handle_agent_conn(
     mut stream: UnixStream,
     service: Arc<BrokerService>,
     resolver: Arc<dyn PeerIdentityResolver>,
+    limiter: Arc<PodConnLimiter>,
 ) {
     let peer = match resolver.resolve(&stream) {
         Ok(p) => p,
@@ -405,11 +474,28 @@ async fn handle_agent_conn(
             return;
         }
     };
+    let Some(_pod_slot) = limiter.try_acquire(&peer.pod_uid) else {
+        let _ = tokio::time::timeout(
+            BUSY_WRITE_TIMEOUT,
+            write_json_line(
+                &mut stream,
+                &agent_err(
+                    "too_many_connections",
+                    true,
+                    "per-pod connection limit reached",
+                ),
+            ),
+        )
+        .await;
+        return;
+    };
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    loop {
+    // One request per connection: the broker closes the socket after the reply, so a
+    // connection (and any descriptor passed over it) is never reused.
+    {
         let mut line = String::new();
         let read_res = tokio::time::timeout(
             Duration::from_secs(15),
@@ -417,20 +503,17 @@ async fn handle_agent_conn(
         )
         .await;
         match read_res {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {}
             Ok(Ok(n)) if (n as u64) > MAX_REQ_BYTES => {
                 let _ = write_json_line(
                     &mut write_half,
                     &agent_err("invalid_request", false, "request exceeds maximum size"),
                 )
                 .await;
-                break;
             }
             Ok(Ok(_)) => {
                 let resp = dispatch_agent(line.trim(), peer.clone(), &service).await;
-                if write_json_line(&mut write_half, &resp).await.is_err() {
-                    break;
-                }
+                let _ = write_json_line(&mut write_half, &resp).await;
             }
         }
     }
@@ -580,4 +663,32 @@ where
     buf.push(b'\n');
     writer.write_all(&buf).await?;
     writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_pod_cap_is_enforced_per_uid_and_released_on_drop() {
+        let limiter = PodConnLimiter::new(MAX_CONNS_PER_POD);
+        let guards: Vec<_> = (0..MAX_CONNS_PER_POD)
+            .map(|_| limiter.try_acquire("pod-a").expect("within cap"))
+            .collect();
+        assert_eq!(limiter.active("pod-a"), MAX_CONNS_PER_POD);
+        assert!(limiter.try_acquire("pod-a").is_none(), "cap reached");
+        // Another pod keeps its own budget.
+        let other = limiter.try_acquire("pod-b").expect("other pod unaffected");
+        assert_eq!(limiter.active("pod-b"), 1);
+        drop(other);
+        assert_eq!(limiter.active("pod-b"), 0);
+        drop(guards);
+        assert_eq!(limiter.active("pod-a"), 0);
+        assert!(limiter.try_acquire("pod-a").is_some(), "slot released");
+    }
+
+    #[test]
+    fn global_limit_holds_more_than_one_pod_cap() {
+        const { assert!(MAX_CONNS_PER_POD < MAX_CONNS) };
+    }
 }

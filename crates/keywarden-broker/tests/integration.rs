@@ -405,7 +405,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: pod_principal().to_owned(),
+            user: pod_principal(),
             thread: "thread-1".to_owned(),
             principal: pod_principal(),
             public_key: user_pubkey.clone(),
@@ -446,7 +446,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: pod_principal().to_owned(),
+            user: pod_principal(),
             thread: "thread-1".to_owned(),
             principal: pod_principal(),
             public_key: user_pubkey.clone(),
@@ -483,7 +483,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: pod_principal().to_owned(),
+            user: pod_principal(),
             thread: "thread-1".to_owned(),
             principal: pod_principal(),
             public_key: user_pubkey.clone(),
@@ -506,7 +506,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
             session: "sess-1".to_owned(),
-            user: pod_principal().to_owned(),
+            user: pod_principal(),
             thread: "thread-1".to_owned(),
             principal: pod_principal(),
             public_key: user_pubkey.clone(),
@@ -1503,4 +1503,132 @@ async fn request_ssh_rejects_another_pods_principal_or_user() {
         .request_ssh(peer_for(pod_a), ssh_req_for(&key, &own, &own, None))
         .await
         .expect("own principal re-sign succeeds");
+}
+
+#[derive(Debug)]
+struct ClaimsVerifier(ServiceAccountClaims);
+
+impl ServiceAccountVerifier for ClaimsVerifier {
+    fn verify(&self, token: &str) -> Result<ServiceAccountClaims, BrokerError> {
+        if token == "good" {
+            Ok(self.0.clone())
+        } else {
+            Err(BrokerError::UnauthorizedPeer("bad token".to_owned()))
+        }
+    }
+}
+
+async fn sa_service(
+    claims: ServiceAccountClaims,
+    allowed_ns: &str,
+) -> (BrokerService, TestSignerHarness, TempDir) {
+    let signer = TestSignerHarness::start("sa-ns-deploy", &["node-a"]);
+    let work = TempDir::new().expect("sa tempdir");
+    let spool = RevokeSpool::open(work.path().join("spool")).expect("spool");
+    let mut cfg = BrokerConfig::new(
+        "sa-ns-deploy",
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let inner: Arc<dyn ServiceAccountVerifier> = Arc::new(ClaimsVerifier(claims));
+    cfg.sa_verifier = Some(Arc::new(
+        keywarden_broker::NamespaceRestrictedVerifier::new(inner, [allowed_ns.to_owned()])
+            .expect("restricted"),
+    ));
+    let svc = BrokerService::new(
+        cfg,
+        Arc::new(InMemoryStore::new()),
+        SignerClient::new(&signer.socket_path, current_uid()),
+        spool,
+    )
+    .expect("service");
+    (svc, signer, work)
+}
+
+#[tokio::test]
+async fn sa_token_required_and_checked_for_uid_and_namespace() {
+    let claims = ServiceAccountClaims {
+        pod_uid: "pod-sa".to_owned(),
+        namespace: "agents".to_owned(),
+        pod_name: Some("agent-0".to_owned()),
+    };
+    let (svc, _signer, _work) = sa_service(claims.clone(), "agents").await;
+
+    // Missing token.
+    let err = svc
+        .status(peer_for("pod-sa"), None)
+        .await
+        .expect_err("missing sa_token");
+    assert_eq!(err.code(), "unauthorized_peer");
+    // Invalid token.
+    let err = svc
+        .status(peer_for("pod-sa"), Some("forged"))
+        .await
+        .expect_err("invalid sa_token");
+    assert_eq!(err.code(), "unauthorized_peer");
+    // Mismatched pod UID.
+    let err = svc
+        .status(peer_for("other-pod"), Some("good"))
+        .await
+        .expect_err("uid mismatch");
+    assert_eq!(err.code(), "unauthorized_peer");
+    // Matching UID and allowed namespace.
+    svc.status(peer_for("pod-sa"), Some("good"))
+        .await
+        .expect("valid sa_token");
+
+    // Wrong namespace.
+    let (svc, _signer, _work) = sa_service(claims, "other-ns").await;
+    let err = svc
+        .status(peer_for("pod-sa"), Some("good"))
+        .await
+        .expect_err("namespace not allowed");
+    assert_eq!(err.code(), "unauthorized_peer");
+}
+
+#[tokio::test]
+async fn agent_socket_serves_one_request_per_connection() {
+    let work = TempDir::new().expect("tempdir");
+    let signer = TestSignerHarness::start("one-req", &["node-a"]);
+    let spool = RevokeSpool::open(work.path().join("spool")).expect("spool");
+    let cfg = BrokerConfig::new(
+        "one-req",
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let svc = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::new(InMemoryStore::new()),
+            SignerClient::new(&signer.socket_path, current_uid()),
+            spool,
+        )
+        .expect("service"),
+    );
+    let server = AgentServer::bind(
+        &AgentServerConfig::new(work.path().join("sock"), "pod-one"),
+        svc,
+        StaticPeerIdentityResolver::new("caller").into_arc(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("bind");
+    let path = server.pod_socket_path().to_path_buf();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+
+    let mut stream = UnixStream::connect(&path).await.expect("connect");
+    let mut req = serde_json::to_vec(&AgentRequest::Healthz).expect("encode");
+    req.push(b'\n');
+    stream.write_all(&req).await.expect("first");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.expect("first reply");
+    assert!(line.contains("\"ok\":true"));
+    // The broker closes the connection after the first reply.
+    line.clear();
+    let n = reader.read_line(&mut line).await.expect("eof read");
+    assert_eq!(n, 0, "connection must be closed after one request");
+
+    let _ = tx.send(true);
+    task.await.expect("join").expect("clean");
 }
