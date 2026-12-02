@@ -1,0 +1,794 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use ed25519_dalek::SigningKey;
+use keywarden_node::{
+    attest_once, ensure_home_dir, is_accepted_agent_login_line, is_valid_user,
+    load_node_signing_key, parse_key_id, read_counters, read_revocation_state, read_user_record,
+    rebuild_and_install_krl, run_principals, run_reap, sync_revocations_once, uid_for,
+    ActiveSession, HomeProvisioner, KrlRunner, NodeConfig, NodeError, NodeProber, ProbeResult,
+    RevocationEntry, SessionRuntime, SystemKrlRunner, UnixBrokerClient, UserDbServer,
+};
+use keywarden_signer::attestation::{
+    verify_attestation, NodeKeyRing, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+    DEFAULT_ATTESTATION_SKEW_SECONDS,
+};
+use keywarden_signer::cert::{CaSigner, CertKeyId};
+use rand_core::OsRng;
+use serde_json::{json, Value};
+use ssh_key::{Algorithm, HashAlg, PrivateKey};
+use tempfile::TempDir;
+use time::OffsetDateTime;
+
+struct TestHomeProvisioner;
+
+impl HomeProvisioner for TestHomeProvisioner {
+    fn ensure_home(&self, path: &Path, uid: u32, gid: u32) -> Result<(), NodeError> {
+        ensure_home_dir(path, uid, gid, false)
+    }
+}
+
+fn test_config(tmp: &TempDir) -> NodeConfig {
+    NodeConfig {
+        node: "node-alpha".to_owned(),
+        home_root: tmp.path().join("homes"),
+        state_dir: tmp.path().join("state"),
+        textfile_dir: tmp.path().join("textfile"),
+        ca_public_key_file: tmp.path().join("ca.pub"),
+        revoked_keys_file: tmp.path().join("revoked.krl"),
+        broker_node_socket: tmp.path().join("broker.sock"),
+        node_signing_key_file: tmp.path().join("node.key"),
+        ..NodeConfig::default()
+    }
+}
+
+#[test]
+fn uid_for_matches_python_golden_vectors() {
+    let cfg = NodeConfig {
+        node: "node-alpha".to_owned(),
+        ..NodeConfig::default()
+    };
+    let vectors = [
+        ("agent-0123456789", 340_402u32),
+        ("agent-abcdef0123", 230_757u32),
+        ("agent-0000000000", 366_783u32),
+        ("agent-fffffffffe", 292_508u32),
+    ];
+    for (name, expected) in vectors {
+        assert!(is_valid_user(name));
+        assert_eq!(uid_for(name, &cfg), expected, "mismatch for {name}");
+    }
+    assert!(!is_valid_user("root"));
+    assert!(!is_valid_user("agent-012345678"));
+    assert!(!is_valid_user("agent-0123456789a"));
+    assert!(!is_valid_user("agent-ABCDEF0123"));
+}
+
+#[test]
+fn key_id_grammar_valid_and_invalid() {
+    let valid =
+        "v1,u=agent-0123456789,t=thr-1,p=pod-1,s=ses-1,a=app-1,e=1800000000,n=node-alpha+node-beta";
+    let parsed = parse_key_id(valid).expect("valid v1 key ID");
+    assert_eq!(parsed.user, "agent-0123456789");
+    assert_eq!(parsed.thread, "thr-1");
+    assert_eq!(parsed.pod, "pod-1");
+    assert_eq!(parsed.session, "ses-1");
+    assert_eq!(parsed.approval, "app-1");
+    assert_eq!(parsed.expiry_epoch, 1_800_000_000);
+    assert_eq!(parsed.nodes, vec!["node-alpha", "node-beta"]);
+
+    let bad_cases = [
+        "v2,u=agent-0123456789,t=t,p=p,s=s,a=a,e=100,n=node-alpha",
+        "v1,u=agent-0123456789,t=t,p=p,s=s,a=a,e=notdigits,n=node-alpha",
+        "v1,u=agent-0123456789,t=t,p=p,s=s,a=a,e=100,n=node-alpha++node-beta",
+        "v1,u=agent-0123456789,t=t,p=p,s=s,a=a,e=100",
+        "v1,u=agent-0123456789,u=agent-0123456789,t=t,p=p,s=s,a=a,e=100,n=node-alpha",
+        "v1,u=agent-0123456789,t=bad space,p=p,s=s,a=a,e=100,n=node-alpha",
+    ];
+    for raw in bad_cases {
+        assert!(parse_key_id(raw).is_err(), "expected failure for {raw}");
+    }
+}
+
+#[test]
+fn principals_acceptance_rejection_persistence_and_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    let now = 1_750_000_000u64;
+    let user = "agent-0123456789";
+
+    // Non-agent user is ignored silently with zero counter bump.
+    let ignored = run_principals(&cfg, "alice", "anything", "1", now, &TestHomeProvisioner)
+        .expect("non-agent user succeeds silently");
+    assert_eq!(ignored, None);
+    assert_eq!(read_counters(&cfg.state_dir).unwrap().rejected, 0);
+
+    // Valid acceptance creates home dir and persists user record.
+    let exp1 = now + 1800;
+    let key_id1 =
+        format!("v1,u={user},t=thr-1,p=pod-1,s=ses-1,a=apr-1,e={exp1},n=node-alpha+node-beta");
+    let accepted = run_principals(&cfg, user, &key_id1, "99", now, &TestHomeProvisioner)
+        .expect("valid principals call");
+    assert_eq!(accepted.as_deref(), Some(user));
+    let home = cfg.home_dir_for(user);
+    assert!(home.is_dir());
+    let mode = fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+
+    let rec1 = read_user_record(&cfg, user)
+        .unwrap()
+        .expect("user record written");
+    assert_eq!(rec1.uid, uid_for(user, &cfg));
+    assert_eq!(rec1.first_seen, now);
+    assert_eq!(rec1.last_login, now);
+    assert_eq!(rec1.expires, exp1);
+    assert_eq!(rec1.serial, "99");
+
+    // Second acceptance with shorter expiry keeps max(old.expires, e) and preserves firstSeen.
+    let now2 = now + 60;
+    let key_id2 = format!(
+        "v1,u={user},t=thr-1,p=pod-1,s=ses-1,a=apr-2,e={},n=node-alpha",
+        now + 900
+    );
+    let accepted2 = run_principals(&cfg, user, &key_id2, "100", now2, &TestHomeProvisioner)
+        .expect("second acceptance");
+    assert_eq!(accepted2.as_deref(), Some(user));
+    let rec2 = read_user_record(&cfg, user).unwrap().unwrap();
+    assert_eq!(rec2.first_seen, now);
+    assert_eq!(rec2.last_login, now2);
+    assert_eq!(rec2.expires, exp1);
+
+    // Refusal cases bump rejected counter each time.
+    let wrong_node = format!("v1,u={user},t=t,p=p,s=s,a=a,e={},n=node-other", now + 600);
+    assert_eq!(
+        run_principals(&cfg, user, &wrong_node, "101", now, &TestHomeProvisioner).unwrap(),
+        None
+    );
+
+    let expired = format!("v1,u={user},t=t,p=p,s=s,a=a,e={},n=node-alpha", now - 1);
+    assert_eq!(
+        run_principals(&cfg, user, &expired, "102", now, &TestHomeProvisioner).unwrap(),
+        None
+    );
+
+    let too_long = format!(
+        "v1,u={user},t=t,p=p,s=s,a=a,e={},n=node-alpha",
+        now + cfg.max_minutes * 60 + 121
+    );
+    assert_eq!(
+        run_principals(&cfg, user, &too_long, "103", now, &TestHomeProvisioner).unwrap(),
+        None
+    );
+
+    let bad_kid = "v1,u=agent-0123456789,broken";
+    assert_eq!(
+        run_principals(&cfg, user, bad_kid, "104", now, &TestHomeProvisioner).unwrap(),
+        None
+    );
+
+    // Symlinked home directory must be refused.
+    let symlink_user = "agent-abcdef0123";
+    let target_dir = tmp.path().join("elsewhere");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&cfg.home_root).unwrap();
+    symlink(&target_dir, cfg.home_dir_for(symlink_user)).unwrap();
+    let symlink_kid = format!(
+        "v1,u={symlink_user},t=t,p=p,s=s,a=a,e={},n=node-alpha",
+        now + 600
+    );
+    assert_eq!(
+        run_principals(
+            &cfg,
+            symlink_user,
+            &symlink_kid,
+            "105",
+            now,
+            &TestHomeProvisioner
+        )
+        .unwrap(),
+        None
+    );
+
+    assert_eq!(read_counters(&cfg.state_dir).unwrap().rejected, 5);
+}
+
+fn varlink_call(socket: &Path, request: &Value) -> Value {
+    let mut stream = UnixStream::connect(socket).expect("connect varlink socket");
+    let mut bytes = serde_json::to_vec(request).unwrap();
+    bytes.push(0);
+    stream.write_all(&bytes).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut resp = Vec::new();
+    reader.read_until(0, &mut resp).unwrap();
+    assert_eq!(resp.pop(), Some(0));
+    serde_json::from_slice(&resp).expect("valid varlink JSON response")
+}
+
+#[test]
+fn userdb_varlink_over_unix_socket() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    let now = 1_750_000_000u64;
+    let user = "agent-0123456789";
+    let key_id = format!(
+        "v1,u={user},t=thr-9,p=pod-9,s=ses-9,a=apr-9,e={},n=node-alpha",
+        now + 600
+    );
+    assert_eq!(
+        run_principals(&cfg, user, &key_id, "77", now, &TestHomeProvisioner).unwrap(),
+        Some(user.to_owned())
+    );
+
+    let sock_path = tmp.path().join("userdb.sock");
+    let server = UserDbServer::bind(cfg.clone(), &sock_path).expect("bind userdb");
+    let shutdown = server.shutdown_handle();
+    let handle = thread::spawn(move || server.serve().expect("serve userdb"));
+
+    // Lookup by userName enriches realName from state file.
+    let by_name = varlink_call(
+        &sock_path,
+        &json!({
+            "method": "io.systemd.UserDatabase.GetUserRecord",
+            "parameters": {
+                "userName": user,
+                "service": cfg.service_name
+            }
+        }),
+    );
+    let rec = &by_name["parameters"]["record"];
+    assert_eq!(rec["userName"], user);
+    assert_eq!(rec["uid"], uid_for(user, &cfg));
+    assert_eq!(rec["gid"], cfg.gid);
+    assert_eq!(rec["disposition"], "regular");
+    assert_eq!(rec["service"], "io.dynacom.AgentUsers");
+    assert_eq!(rec["incomplete"], false);
+    assert!(rec["realName"].as_str().unwrap().contains("pod-9"));
+
+    // Lookup by UID scans state files.
+    let by_uid = varlink_call(
+        &sock_path,
+        &json!({
+            "method": "io.systemd.UserDatabase.GetUserRecord",
+            "parameters": {
+                "uid": uid_for(user, &cfg),
+                "service": cfg.service_name
+            }
+        }),
+    );
+    assert_eq!(by_uid["parameters"]["record"]["userName"], user);
+
+    // Wrong service returns BadService.
+    let bad_svc = varlink_call(
+        &sock_path,
+        &json!({
+            "method": "io.systemd.UserDatabase.GetUserRecord",
+            "parameters": {
+                "userName": user,
+                "service": "io.other.Service"
+            }
+        }),
+    );
+    assert_eq!(bad_svc["error"], "io.systemd.UserDatabase.BadService");
+
+    // GetGroupRecord, GetMemberships, and unknown UID return NoRecordFound.
+    for req in [
+        json!({"method": "io.systemd.UserDatabase.GetGroupRecord", "parameters": {"groupName": "agents"}}),
+        json!({"method": "io.systemd.UserDatabase.GetMemberships", "parameters": {"userName": user}}),
+        json!({"method": "io.systemd.UserDatabase.GetUserRecord", "parameters": {"userName": "alice"}}),
+        json!({"method": "io.systemd.UserDatabase.GetUserRecord", "parameters": {"uid": 999_999}}),
+    ] {
+        let resp = varlink_call(&sock_path, &req);
+        assert_eq!(resp["error"], "io.systemd.UserDatabase.NoRecordFound");
+    }
+
+    // Unknown method returns MethodNotFound.
+    let unknown = varlink_call(
+        &sock_path,
+        &json!({"method": "io.systemd.UserDatabase.UnknownMethod", "parameters": {}}),
+    );
+    assert_eq!(unknown["error"], "org.varlink.service.MethodNotFound");
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("userdb thread joined");
+}
+
+struct MockSessionRuntime {
+    active: Mutex<BTreeMap<String, Vec<ActiveSession>>>,
+    terminated: Mutex<Vec<String>>,
+    killed_uids: Mutex<Vec<u32>>,
+    accepted_delta: u64,
+}
+
+impl SessionRuntime for MockSessionRuntime {
+    fn list_active_sessions(&self) -> Result<BTreeMap<String, Vec<ActiveSession>>, NodeError> {
+        Ok(self.active.lock().unwrap().clone())
+    }
+
+    fn terminate_user_sessions(&self, user: &str) -> Result<u64, NodeError> {
+        self.terminated.lock().unwrap().push(user.to_owned());
+        let removed = self
+            .active
+            .lock()
+            .unwrap()
+            .remove(user)
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        Ok(removed)
+    }
+
+    fn kill_leftover_pids(&self, uid: u32) -> Result<u64, NodeError> {
+        self.killed_uids.lock().unwrap().push(uid);
+        Ok(1)
+    }
+
+    fn count_accepted_logins(&self, _cfg: &NodeConfig) -> Result<u64, NodeError> {
+        Ok(self.accepted_delta)
+    }
+}
+
+#[test]
+fn reap_expires_sessions_kills_leftovers_and_writes_prometheus() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    fs::write(&cfg.ca_public_key_file, "ssh-ed25519 AAAA test-ca\n").unwrap();
+
+    let t0 = 1_750_000_000u64;
+    let active_user = "agent-0123456789";
+    let expired_user = "agent-abcdef0123";
+
+    let kid_active = format!(
+        "v1,u={active_user},t=t1,p=p1,s=s1,a=a1,e={},n=node-alpha",
+        t0 + 1800
+    );
+    run_principals(
+        &cfg,
+        active_user,
+        &kid_active,
+        "10",
+        t0,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+
+    let kid_expired = format!(
+        "v1,u={expired_user},t=t2,p=p2,s=s2,a=a2,e={},n=node-alpha",
+        t0 + 300
+    );
+    run_principals(
+        &cfg,
+        expired_user,
+        &kid_expired,
+        "11",
+        t0,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+
+    let mut sessions = BTreeMap::new();
+    sessions.insert(
+        active_user.to_owned(),
+        vec![ActiveSession {
+            session_id: "1".to_owned(),
+            user: active_user.to_owned(),
+            uid: uid_for(active_user, &cfg),
+        }],
+    );
+    sessions.insert(
+        expired_user.to_owned(),
+        vec![ActiveSession {
+            session_id: "2".to_owned(),
+            user: expired_user.to_owned(),
+            uid: uid_for(expired_user, &cfg),
+        }],
+    );
+
+    let rt = MockSessionRuntime {
+        active: Mutex::new(sessions),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 3,
+    };
+
+    // Run 70 seconds after expired_user's expiry so leftover kill triggers.
+    let now = t0 + 370;
+    let summary = run_reap(&cfg, now, &rt).expect("reap succeeds");
+    assert_eq!(summary.active_sessions, 1);
+    assert_eq!(summary.oldest_session_seconds, 370);
+    assert_eq!(summary.ended_sessions, 1);
+    assert_eq!(summary.accepted_logins_delta, 3);
+    assert_eq!(summary.leftovers_killed, 1);
+    assert_eq!(rt.terminated.lock().unwrap().as_slice(), &[expired_user]);
+    assert_eq!(
+        rt.killed_uids.lock().unwrap().as_slice(),
+        &[uid_for(expired_user, &cfg)]
+    );
+
+    let prom = fs::read_to_string(cfg.textfile_dir.join("agent_ssh.prom")).unwrap();
+    for expected in [
+        "agent_ssh_ca_installed{node=\"node-alpha\"} 1",
+        "agent_ssh_sessions_active{node=\"node-alpha\"} 1",
+        "agent_ssh_session_oldest_seconds{node=\"node-alpha\"} 370",
+        "agent_ssh_logins_total{node=\"node-alpha\",result=\"accepted\"} 3",
+        "agent_ssh_logins_total{node=\"node-alpha\",result=\"rejected\"} 0",
+        "agent_ssh_sessions_ended_total{node=\"node-alpha\"} 1",
+        "keywarden_node_revocation_last_id{node=\"node-alpha\"} 0",
+        "keywarden_node_attestation_last_ok_timestamp_seconds{node=\"node-alpha\"} 0",
+        "keywarden_node_krl_serials{node=\"node-alpha\"} 0",
+    ] {
+        assert!(
+            prom.contains(expected),
+            "missing metric line: {expected}\n{prom}"
+        );
+    }
+
+    assert!(is_accepted_agent_login_line(
+        "Accepted publickey for agent-0123456789 from 10.0.0.1 port 55555 ssh2"
+    ));
+    assert!(!is_accepted_agent_login_line(
+        "Accepted publickey for root from 10.0.0.1 port 55555 ssh2"
+    ));
+}
+
+struct RealKrlMockSshd {
+    sshd_ok: bool,
+}
+
+impl KrlRunner for RealKrlMockSshd {
+    fn build_krl(
+        &self,
+        out_path: &Path,
+        ca_public_key: &Path,
+        serials: &BTreeSet<u64>,
+    ) -> Result<(), NodeError> {
+        SystemKrlRunner.build_krl(out_path, ca_public_key, serials)
+    }
+
+    fn validate_sshd(&self, _sshd_bin: &Path) -> Result<(), NodeError> {
+        if self.sshd_ok {
+            Ok(())
+        } else {
+            Err(NodeError::Krl("simulated sshd -t failure".into()))
+        }
+    }
+}
+
+#[test]
+fn krl_builder_atomic_rename_and_real_ssh_keygen_verify() {
+    if Command::new("ssh-keygen").arg("-?").output().is_err() {
+        return;
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+
+    let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca_pub_str = ca_priv.public_key().to_openssh().unwrap();
+    fs::write(&cfg.ca_public_key_file, format!("{ca_pub_str}\n")).unwrap();
+    let ca = CaSigner::from_private_key(ca_priv).unwrap();
+
+    let user1_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let user2_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let nodes = vec!["node-alpha".to_owned()];
+
+    let cert1 = ca
+        .sign_user_cert(
+            user1_priv.public_key(),
+            "agent-0123456789",
+            &CertKeyId {
+                user: "agent-0123456789",
+                thread: "t1",
+                pod: "p1",
+                session: "s1",
+                approval: "a1",
+                expiry_epoch: 1_800_000_000,
+                nodes: &nodes,
+            },
+            1_700_000_000,
+            1_800_000_000,
+        )
+        .unwrap();
+    let cert2 = ca
+        .sign_user_cert(
+            user2_priv.public_key(),
+            "agent-abcdef0123",
+            &CertKeyId {
+                user: "agent-abcdef0123",
+                thread: "t2",
+                pod: "p2",
+                session: "s2",
+                approval: "a2",
+                expiry_epoch: 1_800_000_000,
+                nodes: &nodes,
+            },
+            1_700_000_000,
+            1_800_000_000,
+        )
+        .unwrap();
+
+    let cert1_path = tmp.path().join("cert1-cert.pub");
+    let cert2_path = tmp.path().join("cert2-cert.pub");
+    fs::write(&cert1_path, format!("{}\n", cert1.certificate)).unwrap();
+    fs::write(&cert2_path, format!("{}\n", cert2.certificate)).unwrap();
+
+    // Build KRL revoking only cert1's serial.
+    let mut serials = BTreeSet::new();
+    serials.insert(cert1.serial);
+    rebuild_and_install_krl(&cfg, &serials, &RealKrlMockSshd { sshd_ok: true })
+        .expect("build and install KRL");
+    assert!(cfg.revoked_keys_file.exists());
+
+    // Verify with real `ssh-keygen -Q`: cert1 is REVOKED (exit 1), cert2 is allowed (exit 0).
+    let q1 = Command::new("ssh-keygen")
+        .args(["-Q", "-f"])
+        .arg(&cfg.revoked_keys_file)
+        .arg(&cert1_path)
+        .output()
+        .expect("run ssh-keygen -Q for cert1");
+    assert!(!q1.status.success(), "expected cert1 to be revoked");
+    assert!(String::from_utf8_lossy(&q1.stdout).contains("REVOKED"));
+
+    let q2 = Command::new("ssh-keygen")
+        .args(["-Q", "-f"])
+        .arg(&cfg.revoked_keys_file)
+        .arg(&cert2_path)
+        .output()
+        .expect("run ssh-keygen -Q for cert2");
+    assert!(q2.status.success(), "expected cert2 to remain valid");
+
+    // If `sshd -t` fails, the existing KRL file must remain untouched.
+    let before = fs::read(&cfg.revoked_keys_file).unwrap();
+    serials.insert(cert2.serial);
+    assert!(rebuild_and_install_krl(&cfg, &serials, &RealKrlMockSshd { sshd_ok: false }).is_err());
+    let after = fs::read(&cfg.revoked_keys_file).unwrap();
+    assert_eq!(before, after);
+}
+
+struct MockBrokerState {
+    revocations: Vec<RevocationEntry>,
+    seen_after_ids: Vec<u64>,
+    submitted_attestations: Vec<String>,
+}
+
+fn spawn_mock_broker(
+    socket_path: &Path,
+    state: Arc<Mutex<MockBrokerState>>,
+) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let listener = UnixListener::bind(socket_path).expect("bind mock broker");
+    listener.set_nonblocking(true).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+
+    let handle = thread::spawn(move || {
+        while !shutdown_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let resp = match req["op"].as_str() {
+                        Some("list_revocations") => {
+                            let after_id = req["after_id"].as_u64().unwrap_or(0);
+                            let mut st = state.lock().unwrap();
+                            st.seen_after_ids.push(after_id);
+                            let items: Vec<RevocationEntry> = st
+                                .revocations
+                                .iter()
+                                .filter(|r| r.id > after_id)
+                                .cloned()
+                                .collect();
+                            json!({ "ok": true, "revocations": items })
+                        }
+                        Some("submit_attestation") => {
+                            let token = req["attestation"].as_str().unwrap().to_owned();
+                            state.lock().unwrap().submitted_attestations.push(token);
+                            json!({ "ok": true })
+                        }
+                        _ => json!({ "ok": false, "error": "unknown op" }),
+                    };
+                    let mut out = serde_json::to_vec(&resp).unwrap();
+                    out.push(b'\n');
+                    let _ = writer.write_all(&out);
+                    let _ = writer.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (shutdown, handle)
+}
+
+struct StubProber {
+    ca_fingerprint: String,
+}
+
+impl NodeProber for StubProber {
+    fn probe(&self, _cfg: &NodeConfig) -> Result<ProbeResult, NodeError> {
+        Ok(ProbeResult {
+            ca_fingerprint: self.ca_fingerprint.clone(),
+            sshd_config_ok: true,
+            revoked_keys_readable: true,
+            loopback_test_ok: true,
+        })
+    }
+}
+
+#[test]
+fn attestation_signing_and_verification_round_trip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
+    let key_hex = hex::encode(sk.to_bytes());
+    fs::write(&cfg.node_signing_key_file, format!("{key_hex}\n")).unwrap();
+
+    // Strict mode rejects 0644 permissions.
+    fs::set_permissions(
+        &cfg.node_signing_key_file,
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(load_node_signing_key(&cfg.node_signing_key_file, true).is_err());
+
+    // Strict mode accepts 0600 permissions.
+    fs::set_permissions(
+        &cfg.node_signing_key_file,
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let loaded = load_node_signing_key(&cfg.node_signing_key_file, true).expect("load 0600 key");
+
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: Vec::new(),
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+
+    let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca_fp = ca_priv
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+
+    let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let res = attest_once(
+        &cfg,
+        &loaded,
+        &StubProber {
+            ca_fingerprint: ca_fp.clone(),
+        },
+        &broker,
+        now,
+    )
+    .expect("attest_once succeeds");
+
+    let mut ring = NodeKeyRing::new();
+    ring.insert_bytes(&cfg.node, sk.verifying_key().to_bytes())
+        .unwrap();
+    let verified = verify_attestation(
+        &res.token,
+        &ring,
+        &ca_fp,
+        now,
+        DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+        DEFAULT_ATTESTATION_SKEW_SECONDS,
+    )
+    .expect("attestation verifies with keywarden-signer");
+    assert_eq!(verified.payload.node, "node-alpha");
+    assert!(verified.payload.sshd_config_ok);
+    assert!(verified.payload.revoked_keys_readable);
+    assert!(verified.payload.loopback_test_ok);
+
+    assert_eq!(broker_state.lock().unwrap().submitted_attestations.len(), 1);
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+
+    let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca_pub_str = ca_priv.public_key().to_openssh().unwrap();
+    fs::write(&cfg.ca_public_key_file, format!("{ca_pub_str}\n")).unwrap();
+
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![
+            RevocationEntry {
+                id: 2,
+                serial: 2002,
+                user: Some("agent-0123456789".to_owned()),
+            },
+            RevocationEntry {
+                id: 1,
+                serial: 1001,
+                user: None,
+            },
+        ],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd { sshd_ok: true };
+    let mut active = BTreeMap::new();
+    active.insert(
+        "agent-0123456789".to_owned(),
+        vec![ActiveSession {
+            session_id: "s1".to_owned(),
+            user: "agent-0123456789".to_owned(),
+            uid: uid_for("agent-0123456789", &cfg),
+        }],
+    );
+    let rt = MockSessionRuntime {
+        active: Mutex::new(active),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 0,
+    };
+
+    // First sync replays IDs 1 and 2 in order from after_id=0.
+    let first = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("first sync");
+    assert_eq!(first.applied_count, 2);
+    assert_eq!(first.last_revocation_id, 2);
+    assert_eq!(first.total_serials, 2);
+    assert_eq!(first.terminated_users, vec!["agent-0123456789"]);
+
+    // Add tombstone ID 3 and verify monotonic after_id=2 query.
+    broker_state
+        .lock()
+        .unwrap()
+        .revocations
+        .push(RevocationEntry {
+            id: 3,
+            serial: 3003,
+            user: Some("agent-abcdef0123".to_owned()),
+        });
+    let second = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("second sync");
+    assert_eq!(second.applied_count, 1);
+    assert_eq!(second.last_revocation_id, 3);
+    assert_eq!(second.total_serials, 3);
+
+    // Third sync requests after_id=3 and applies zero new entries.
+    let third = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("third sync");
+    assert_eq!(third.applied_count, 0);
+    assert_eq!(third.last_revocation_id, 3);
+
+    assert_eq!(broker_state.lock().unwrap().seen_after_ids, vec![0, 2, 3]);
+
+    let persisted = read_revocation_state(&cfg.state_dir).unwrap();
+    assert_eq!(persisted.last_revocation_id, 3);
+    assert_eq!(persisted.revoked_serials.len(), 3);
+
+    // Verify reap exports updated Keywarden node metrics.
+    run_reap(&cfg, 1_750_000_000, &rt).expect("reap after sync");
+    let prom = fs::read_to_string(cfg.textfile_dir.join("agent_ssh.prom")).unwrap();
+    assert!(prom.contains("keywarden_node_revocation_last_id{node=\"node-alpha\"} 3"));
+    assert!(prom.contains("keywarden_node_krl_serials{node=\"node-alpha\"} 3"));
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}

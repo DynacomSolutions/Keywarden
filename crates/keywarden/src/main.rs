@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use keywarden_node::{
+    run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
+};
 use keywarden_signer::{
     CaSigner, NodeKeyRing, ServerConfig, SignerConfig, SignerServer, SignerService,
 };
@@ -80,6 +83,126 @@ fn signer_usage() -> &'static str {
     "Usage: keywarden signer --socket <path> --state-dir <dir> --ca-key <path> \
      --deployment-id <id> --allowed-uid <uid> --issuer-keys <json> --node-keys <json> \
      [--max-grant-minutes <n>] [--max-window-minutes <n>] [--no-strict-perms] [--no-seccomp]"
+}
+
+fn node_usage() -> &'static str {
+    "Usage: keywarden node [--config <path>] <userdb|principals|reap|daemon> [args]\n\
+     Subcommands:\n\
+       userdb [--socket <path>]                Serve systemd io.systemd.UserDatabase Varlink\n\
+       principals <user> <key_id> <serial>     Run sshd AuthorizedPrincipalsCommand\n\
+       reap                                    End expired sessions and write Prometheus metrics\n\
+       daemon [--no-strict-perms]              Sync KRL revocations and submit signed attestations"
+}
+
+fn run_node<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw_args: Vec<String> = args.map(|a| a.as_ref().to_owned()).collect();
+    if raw_args.is_empty() {
+        return Err(node_usage().to_owned());
+    }
+
+    let mut config_path: Option<PathBuf> = None;
+    let mut subcommand: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < raw_args.len() {
+        let arg = &raw_args[idx];
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(node_usage().to_owned()),
+            "--config" => {
+                idx += 1;
+                let val = raw_args
+                    .get(idx)
+                    .ok_or_else(|| "missing value for --config".to_owned())?;
+                config_path = Some(PathBuf::from(val));
+            }
+            _ => {
+                if subcommand.is_none() {
+                    subcommand = Some(arg.clone());
+                } else {
+                    rest.push(arg.clone());
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(subcmd) = subcommand else {
+        return Err(node_usage().to_owned());
+    };
+
+    let cfg_path = NodeConfig::resolve_path(config_path.as_deref());
+    let cfg = NodeConfig::load_from_file(&cfg_path).map_err(|e| e.to_string())?;
+
+    match subcmd.as_str() {
+        "principals" => {
+            if rest.len() != 3 {
+                return Err(
+                    "Usage: keywarden node [--config <path>] principals <user> <key_id> <serial>"
+                        .to_owned(),
+                );
+            }
+            match run_principals_live(&cfg, &rest[0], &rest[1], &rest[2]) {
+                Ok(Some(principal)) => Ok(principal),
+                Ok(None) => Ok(String::new()),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "userdb" => {
+            let mut socket_path: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--socket" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --socket".to_owned())?;
+                        socket_path = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        return Err(format!("unknown userdb flag '{other}'\n{}", node_usage()));
+                    }
+                }
+                i += 1;
+            }
+            let server = match socket_path {
+                Some(path) => UserDbServer::bind(cfg, &path),
+                None => UserDbServer::from_systemd_activation(cfg),
+            }
+            .map_err(|e| e.to_string())?;
+            server.serve().map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        "reap" => {
+            if !rest.is_empty() {
+                return Err(format!("unexpected arguments for reap\n{}", node_usage()));
+            }
+            run_reap_live(&cfg).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        "daemon" => {
+            let mut strict_perms = true;
+            for arg in &rest {
+                match arg.as_str() {
+                    "--no-strict-perms" => strict_perms = false,
+                    other => {
+                        return Err(format!("unknown daemon flag '{other}'\n{}", node_usage()));
+                    }
+                }
+            }
+            run_daemon_live(&cfg, strict_perms).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        other => Err(format!(
+            "unknown node subcommand '{other}'\n{}",
+            node_usage()
+        )),
+    }
 }
 
 fn run_signer<I, S>(args: I) -> Result<String, String>
@@ -185,6 +308,7 @@ where
         "--version" | "-V" => Ok(format!("keywarden {}", env!("CARGO_PKG_VERSION"))),
         other => match Role::parse(other) {
             Some(Role::Signer) => run_signer(args),
+            Some(Role::Node) => run_node(args),
             Some(role) => Err(format!(
                 "role '{}' is not yet implemented in this scaffold (token crate version {})",
                 role.as_str(),
@@ -233,6 +357,9 @@ mod tests {
         assert!(run(["keywarden", "signer", "--help"].into_iter())
             .expect("signer help succeeds")
             .contains("--socket"));
+        assert!(run(["keywarden", "node", "--help"].into_iter())
+            .expect("node help succeeds")
+            .contains("principals"));
     }
 
     #[test]
