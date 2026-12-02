@@ -1,0 +1,551 @@
+//! Node daemon for revocation KRL sync and signed node attestation (`keywarden node daemon`).
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ed25519_dalek::SigningKey;
+use keywarden_signer::attestation::{sign_attestation, NodeAttestation};
+use keywarden_token::format_utc_rfc3339;
+use rustix::fs::{openat, Mode, OFlags, CWD};
+use serde::{Deserialize, Serialize};
+use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
+use time::OffsetDateTime;
+use zeroize::Zeroizing;
+
+use crate::config::NodeConfig;
+use crate::error::NodeError;
+use crate::identity::is_valid_user;
+use crate::krl::{rebuild_and_install_krl, KrlRunner, SystemKrlRunner};
+use crate::reap::{SessionRuntime, SystemSessionRuntime};
+use crate::state::{
+    bump_counter, list_user_records, read_revocation_state, with_lock, write_attestation_state,
+    write_revocation_state, AttestationState, CounterKind,
+};
+
+/// Default daemon tick interval (60 seconds).
+pub const DEFAULT_DAEMON_INTERVAL: Duration = Duration::from_secs(60);
+
+const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BROKER_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// A single revocation tombstone returned by the local broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationEntry {
+    pub id: u64,
+    pub serial: u64,
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+/// Summary of one revocation sync pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationSyncResult {
+    pub applied_count: usize,
+    pub last_revocation_id: u64,
+    pub total_serials: usize,
+    pub terminated_users: Vec<String>,
+}
+
+/// Summary of one attestation pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestResult {
+    pub token: String,
+    pub attestation: NodeAttestation,
+}
+
+/// Results of local node readiness probes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeResult {
+    pub ca_fingerprint: String,
+    pub sshd_config_ok: bool,
+    pub revoked_keys_readable: bool,
+    pub loopback_test_ok: bool,
+}
+
+/// Client interface to the local broker root-only Unix socket.
+pub trait BrokerClient {
+    /// Lists revocation tombstones with `id > after_id`.
+    fn list_revocations(&self, after_id: u64) -> Result<Vec<RevocationEntry>, NodeError>;
+
+    /// Submits a signed PASETO v4.public node attestation token.
+    fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError>;
+}
+
+/// Pluggable node readiness prober for deterministic unit testing.
+pub trait NodeProber {
+    /// Checks `sshd -T`, live `TrustedUserCAKeys`, `revokedKeysFile` readability, and loopback reachability.
+    fn probe(&self, cfg: &NodeConfig) -> Result<ProbeResult, NodeError>;
+}
+
+/// Unix socket client for the local Keywarden broker root socket.
+#[derive(Debug, Clone)]
+pub struct UnixBrokerClient {
+    socket_path: std::path::PathBuf,
+}
+
+impl UnixBrokerClient {
+    /// Creates a client targeting `socket_path`.
+    #[must_use]
+    pub fn new(socket_path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+        }
+    }
+
+    fn send_request<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        req: &Req,
+    ) -> Result<Resp, NodeError> {
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+            NodeError::Broker(format!(
+                "failed to connect to {}: {e}",
+                self.socket_path.display()
+            ))
+        })?;
+        stream
+            .set_read_timeout(Some(BROKER_IO_TIMEOUT))
+            .map_err(|e| NodeError::Broker(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(BROKER_IO_TIMEOUT))
+            .map_err(|e| NodeError::Broker(e.to_string()))?;
+
+        let mut payload = serde_json::to_vec(req).map_err(|e| NodeError::Broker(e.to_string()))?;
+        payload.push(b'\n');
+        stream
+            .write_all(&payload)
+            .map_err(|e| NodeError::Broker(e.to_string()))?;
+        stream
+            .flush()
+            .map_err(|e| NodeError::Broker(e.to_string()))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader
+            .by_ref()
+            .take(MAX_BROKER_RESPONSE_BYTES)
+            .read_line(&mut line)
+            .map_err(|e| NodeError::Broker(e.to_string()))?;
+        if line.is_empty() {
+            return Err(NodeError::Broker("empty response from broker".into()));
+        }
+        serde_json::from_str(&line).map_err(|e| NodeError::Broker(format!("invalid JSON: {e}")))
+    }
+}
+
+#[derive(Serialize)]
+struct ListRevocationsReq {
+    op: &'static str,
+    after_id: u64,
+}
+
+#[derive(Deserialize)]
+struct ListRevocationsResp {
+    ok: bool,
+    #[serde(default)]
+    revocations: Vec<RevocationEntry>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SubmitAttestationReq<'a> {
+    op: &'static str,
+    attestation: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SubmitAttestationResp {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl BrokerClient for UnixBrokerClient {
+    fn list_revocations(&self, after_id: u64) -> Result<Vec<RevocationEntry>, NodeError> {
+        let req = ListRevocationsReq {
+            op: "list_revocations",
+            after_id,
+        };
+        let resp: ListRevocationsResp = self.send_request(&req)?;
+        if !resp.ok {
+            return Err(NodeError::Broker(
+                resp.error
+                    .unwrap_or_else(|| "list_revocations failed".into()),
+            ));
+        }
+        Ok(resp.revocations)
+    }
+
+    fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError> {
+        let req = SubmitAttestationReq {
+            op: "submit_attestation",
+            attestation,
+        };
+        let resp: SubmitAttestationResp = self.send_request(&req)?;
+        if !resp.ok {
+            return Err(NodeError::Broker(
+                resp.error
+                    .unwrap_or_else(|| "submit_attestation failed".into()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Production node readiness prober backed by `sshd -T`, CA fingerprint checks, and loopback probe.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemNodeProber;
+
+impl NodeProber for SystemNodeProber {
+    fn probe(&self, cfg: &NodeConfig) -> Result<ProbeResult, NodeError> {
+        let expected_fp = read_openssh_pubkey_fingerprint(&cfg.ca_public_key_file)?;
+        let revoked_keys_readable = File::open(&cfg.revoked_keys_file)
+            .and_then(|mut f| {
+                let mut buf = [0u8; 8];
+                let n = f.read(&mut buf)?;
+                Ok(n > 0)
+            })
+            .unwrap_or(false);
+
+        let output = Command::new(&cfg.sshd_bin).arg("-T").output();
+        let (sshd_config_ok, sshd_port) = match output {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let live_ca = parse_sshd_t_value(&text, "trustedusercakeys");
+                let ca_matches = live_ca
+                    .and_then(|p| read_openssh_pubkey_fingerprint(Path::new(&p)).ok())
+                    .is_some_and(|fp| fp == expected_fp);
+                let port = parse_sshd_t_value(&text, "port")
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(22);
+                (ca_matches, port)
+            }
+            _ => (false, 22),
+        };
+
+        let loopback_test_ok = sshd_config_ok && check_sshd_loopback_banner(sshd_port);
+
+        Ok(ProbeResult {
+            ca_fingerprint: expected_fp,
+            sshd_config_ok,
+            revoked_keys_readable,
+            loopback_test_ok,
+        })
+    }
+}
+
+/// Parses a single key from `sshd -T` output.
+#[must_use]
+pub fn parse_sshd_t_value(sshd_t_stdout: &str, key: &str) -> Option<String> {
+    for line in sshd_t_stdout.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case(key) {
+            let val = v.trim();
+            if !val.is_empty() && !val.eq_ignore_ascii_case("none") {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn check_sshd_loopback_banner(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 32];
+    match stream.read(&mut buf) {
+        Ok(n) if n >= 4 => buf[..n].starts_with(b"SSH-"),
+        _ => false,
+    }
+}
+
+/// Reads an OpenSSH public key file and returns its `SHA256:...` fingerprint.
+pub fn read_openssh_pubkey_fingerprint(path: &Path) -> Result<String, NodeError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        NodeError::Attestation(format!(
+            "failed to read CA public key {}: {e}",
+            path.display()
+        ))
+    })?;
+    let pk = PublicKey::from_openssh(raw.trim())
+        .map_err(|e| NodeError::Attestation(format!("invalid CA public key: {e}")))?;
+    Ok(pk.fingerprint(HashAlg::Sha256).to_string())
+}
+
+/// Loads the node's Ed25519 signing key from disk with symlink rejection, strict `0600`/`0400`
+/// permission check, and zeroizing buffers.
+///
+/// Accepts 64-character hex, 43-character URL-safe base64 (no padding), or OpenSSH Ed25519
+/// private key format.
+pub fn load_node_signing_key(path: &Path, strict_perms: bool) -> Result<SigningKey, NodeError> {
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        NodeError::Permission(format!(
+            "failed to open node signing key {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut f = File::from(fd);
+    let meta = f
+        .metadata()
+        .map_err(|e| NodeError::Permission(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(NodeError::Permission(
+            "node signing key path is not a regular file".into(),
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if strict_perms && mode != 0o600 && mode != 0o400 {
+        return Err(NodeError::Permission(format!(
+            "node signing key mode {mode:04o} is not allowed; expected 0600 or 0400"
+        )));
+    }
+
+    let mut raw = Zeroizing::new(String::new());
+    f.read_to_string(&mut raw)
+        .map_err(|e| NodeError::Permission(e.to_string()))?;
+    let trimmed = raw.trim();
+
+    if trimmed.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
+        let pk = PrivateKey::from_openssh(trimmed)
+            .map_err(|e| NodeError::Config(format!("invalid OpenSSH node signing key: {e}")))?;
+        if pk.is_encrypted() {
+            return Err(NodeError::Config(
+                "node signing key must not be encrypted".into(),
+            ));
+        }
+        if pk.algorithm() != Algorithm::Ed25519 {
+            return Err(NodeError::Config("node signing key must be Ed25519".into()));
+        }
+        let ed = pk
+            .key_data()
+            .ed25519()
+            .ok_or_else(|| NodeError::Config("missing Ed25519 key data".into()))?;
+        let seed = Zeroizing::new(ed.private.to_bytes());
+        return Ok(SigningKey::from_bytes(&seed));
+    }
+
+    let decoded = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Zeroizing::new(
+            hex::decode(trimmed)
+                .map_err(|_| NodeError::Config("invalid hex node signing key".into()))?,
+        )
+    } else {
+        Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(trimmed)
+                .map_err(|_| NodeError::Config("invalid base64url node signing key".into()))?,
+        )
+    };
+
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+        decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| NodeError::Config("node signing key seed must be 32 bytes".into()))?,
+    );
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Runs one revocation sync cycle: fetches tombstones after `last_revocation_id`, updates the KRL
+/// atomically after `sshd -t`, persists `revocations.json`, and ends sessions of revoked users.
+pub fn sync_revocations_once(
+    cfg: &NodeConfig,
+    broker: &dyn BrokerClient,
+    krl_runner: &dyn KrlRunner,
+    session_runtime: &dyn SessionRuntime,
+) -> Result<RevocationSyncResult, NodeError> {
+    let lock_path = cfg.state_dir.join("revocations.lock");
+    let (applied_count, last_revocation_id, total_serials, affected_users) =
+        with_lock(&lock_path, || {
+            let mut state = read_revocation_state(&cfg.state_dir)?;
+            let mut entries = broker.list_revocations(state.last_revocation_id)?;
+            entries.sort_by_key(|e| e.id);
+
+            let mut applied_count = 0usize;
+            let mut newly_revoked_serials = BTreeSet::new();
+            let mut affected_users = BTreeSet::new();
+
+            for entry in entries {
+                if entry.id <= state.last_revocation_id {
+                    continue;
+                }
+                state.last_revocation_id = entry.id;
+                state.revoked_serials.insert(entry.serial);
+                newly_revoked_serials.insert(entry.serial);
+                if let Some(user) = entry.user {
+                    if is_valid_user(&user) {
+                        affected_users.insert(user);
+                    } else if !user.is_empty() {
+                        eprintln!(
+                            "keywarden-node: ignoring non-agent username '{user}' in revocation {}",
+                            entry.id
+                        );
+                    }
+                }
+                applied_count += 1;
+            }
+
+            if !newly_revoked_serials.is_empty() {
+                if let Ok(records) = list_user_records(cfg) {
+                    for rec in records {
+                        if !is_valid_user(&rec.user) {
+                            continue;
+                        }
+                        if let Ok(serial) = rec.serial.parse::<u64>() {
+                            if newly_revoked_serials.contains(&serial) {
+                                affected_users.insert(rec.user);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if applied_count > 0 || !cfg.revoked_keys_file.exists() {
+                rebuild_and_install_krl(cfg, &state.revoked_serials, krl_runner)?;
+                write_revocation_state(&cfg.state_dir, &state)?;
+            }
+
+            Ok((
+                applied_count,
+                state.last_revocation_id,
+                state.revoked_serials.len(),
+                affected_users,
+            ))
+        })?;
+
+    let mut terminated_users = Vec::new();
+    let mut total_ended = 0u64;
+    for user in affected_users {
+        if !is_valid_user(&user) {
+            continue;
+        }
+        match session_runtime.terminate_user_sessions(&user) {
+            Ok(ended) => {
+                total_ended = total_ended.saturating_add(ended);
+                terminated_users.push(user);
+            }
+            Err(err) => {
+                eprintln!("keywarden-node: failed to terminate revoked user {user}: {err}");
+            }
+        }
+    }
+    if total_ended > 0 {
+        let _ = bump_counter(&cfg.state_dir, CounterKind::Ended, total_ended);
+    }
+
+    Ok(RevocationSyncResult {
+        applied_count,
+        last_revocation_id,
+        total_serials,
+        terminated_users,
+    })
+}
+
+/// Runs one signed node attestation pass and submits it to the local broker.
+pub fn attest_once(
+    cfg: &NodeConfig,
+    signing_key: &SigningKey,
+    prober: &dyn NodeProber,
+    broker: &dyn BrokerClient,
+    now: OffsetDateTime,
+) -> Result<AttestResult, NodeError> {
+    let probe = prober.probe(cfg)?;
+    let timestamp = format_utc_rfc3339(now).map_err(|e| NodeError::Attestation(e.to_string()))?;
+    let attestation = NodeAttestation {
+        node: cfg.node.clone(),
+        ca_fingerprint: probe.ca_fingerprint,
+        timestamp,
+        sshd_config_ok: probe.sshd_config_ok,
+        revoked_keys_readable: probe.revoked_keys_readable,
+        loopback_test_ok: probe.loopback_test_ok,
+    };
+    let token = sign_attestation(signing_key, &attestation)
+        .map_err(|e| NodeError::Attestation(e.to_string()))?;
+    broker.submit_attestation(&token)?;
+
+    if attestation.sshd_config_ok
+        && attestation.revoked_keys_readable
+        && attestation.loopback_test_ok
+    {
+        let ts = u64::try_from(now.unix_timestamp()).unwrap_or(0);
+        write_attestation_state(
+            &cfg.state_dir,
+            &AttestationState {
+                last_ok_timestamp: ts,
+            },
+        )?;
+    }
+
+    Ok(AttestResult { token, attestation })
+}
+
+/// Runs the production daemon loop (`keywarden node daemon`).
+pub fn run_daemon_live(cfg: &NodeConfig, strict_perms: bool) -> Result<(), NodeError> {
+    let signing_key = load_node_signing_key(&cfg.node_signing_key_file, strict_perms)?;
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    run_daemon_loop(
+        cfg,
+        &signing_key,
+        &SystemNodeProber,
+        &broker,
+        &SystemKrlRunner,
+        &SystemSessionRuntime,
+        DEFAULT_DAEMON_INTERVAL,
+        &shutdown,
+    );
+    Ok(())
+}
+
+/// Runs the periodic revocation sync and attestation loop until `shutdown` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn run_daemon_loop(
+    cfg: &NodeConfig,
+    signing_key: &SigningKey,
+    prober: &dyn NodeProber,
+    broker: &dyn BrokerClient,
+    krl_runner: &dyn KrlRunner,
+    session_runtime: &dyn SessionRuntime,
+    interval: Duration,
+    shutdown: &AtomicBool,
+) {
+    while !shutdown.load(Ordering::Relaxed) {
+        if let Err(err) = sync_revocations_once(cfg, broker, krl_runner, session_runtime) {
+            eprintln!("keywarden-node: revocation sync failed: {err}");
+        }
+        if let Err(err) = attest_once(cfg, signing_key, prober, broker, OffsetDateTime::now_utc()) {
+            eprintln!("keywarden-node: attestation failed: {err}");
+        }
+
+        let mut remaining = interval;
+        let step = Duration::from_millis(250);
+        while !remaining.is_zero() && !shutdown.load(Ordering::Relaxed) {
+            let sleep_for = remaining.min(step);
+            std::thread::sleep(sleep_for);
+            remaining = remaining.saturating_sub(sleep_for);
+        }
+    }
+}

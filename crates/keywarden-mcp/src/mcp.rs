@@ -1,0 +1,827 @@
+//! MCP JSON-RPC 2.0 stdio server and ACP tool descriptor manifest.
+
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::time::Instant;
+
+use keywarden_token::{GwsScope, DEFAULT_MAX_GRANT_MINUTES};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::broker::{
+    AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, BrokerClient, RevokeRequest,
+};
+use crate::cards::{ApprovalCard, RequestCard, RevokeCard, StatusCard, CARD_VERSION};
+use crate::metrics::Metrics;
+
+/// MCP protocol version advertised during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// ACP manifest schema version.
+pub const ACP_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum JSON-RPC line size (in bytes) accepted over stdio.
+pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+
+const JSONRPC_VERSION: &str = "2.0";
+const ERR_PARSE: i32 = -32700;
+const ERR_INVALID_REQUEST: i32 = -32600;
+const ERR_METHOD_NOT_FOUND: i32 = -32601;
+const ERR_INVALID_PARAMS: i32 = -32602;
+
+/// Configuration for [`McpServer`].
+#[derive(Debug, Clone, Default)]
+pub struct McpConfig {
+    /// Optional base URL of the private approval web UI for deep links in cards.
+    pub base_url: Option<String>,
+}
+
+/// MCP JSON-RPC 2.0 server backed by a [`BrokerClient`] and [`Metrics`].
+#[derive(Debug)]
+pub struct McpServer {
+    broker: Arc<dyn BrokerClient>,
+    metrics: Arc<Metrics>,
+    config: McpConfig,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcError {
+    code: i32,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCallParams {
+    name: String,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeywardenRequestArgs {
+    kind: AccessKind,
+    #[serde(default)]
+    pod: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    nodes: Option<Vec<String>>,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    scope: Option<GwsScope>,
+    minutes: u32,
+    reason: String,
+    #[serde(default)]
+    approval_token: Option<String>,
+    #[serde(default)]
+    ssh_public_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeywardenStatusArgs {
+    #[serde(default)]
+    session: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeywardenRevokeArgs {
+    #[serde(default)]
+    grant_id: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeywardenApprovalCardArgs {
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+impl McpServer {
+    /// Creates a new MCP server using the provided broker client, metrics and config.
+    #[must_use]
+    pub fn new(broker: Arc<dyn BrokerClient>, metrics: Arc<Metrics>, config: McpConfig) -> Self {
+        Self {
+            broker,
+            metrics,
+            config,
+        }
+    }
+
+    /// Runs the line-delimited JSON-RPC 2.0 loop over `reader` and `writer` until EOF.
+    pub fn serve_io<R: BufRead, W: Write>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+    ) -> std::io::Result<()> {
+        let mut buf = Vec::new();
+        loop {
+            match read_bounded_rpc_line(&mut reader, &mut buf, MAX_RPC_LINE_BYTES)? {
+                RpcLine::Eof => break,
+                RpcLine::TooLarge => {
+                    let resp = error_value(
+                        Value::Null,
+                        ERR_INVALID_REQUEST,
+                        format!("JSON-RPC line exceeded {MAX_RPC_LINE_BYTES} bytes"),
+                    );
+                    let encoded =
+                        serde_json::to_string(&resp).expect("JSON-RPC response serializes cleanly");
+                    writeln!(writer, "{encoded}")?;
+                    writer.flush()?;
+                    break;
+                }
+                RpcLine::Line => {
+                    let Ok(line) = std::str::from_utf8(&buf) else {
+                        let resp = error_value(
+                            Value::Null,
+                            ERR_PARSE,
+                            "invalid UTF-8 in JSON-RPC payload",
+                        );
+                        let encoded = serde_json::to_string(&resp)
+                            .expect("JSON-RPC response serializes cleanly");
+                        writeln!(writer, "{encoded}")?;
+                        writer.flush()?;
+                        continue;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(resp) = self.handle_line(trimmed) {
+                        let encoded = serde_json::to_string(&resp)
+                            .expect("JSON-RPC response serializes cleanly");
+                        writeln!(writer, "{encoded}")?;
+                        writer.flush()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Processes a single JSON-RPC request line and returns an optional response JSON value.
+    ///
+    /// Notifications (requests without an `id` key) return `None`. Requests with an explicit
+    /// `"id": null` receive a response with `"id": null`.
+    #[must_use]
+    pub fn handle_line(&self, line: &str) -> Option<Value> {
+        let raw: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(error_value(
+                    Value::Null,
+                    ERR_PARSE,
+                    format!("invalid JSON payload: {e}"),
+                ));
+            }
+        };
+
+        let Some(obj) = raw.as_object() else {
+            return Some(error_value(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC request must be a JSON object",
+            ));
+        };
+
+        let id_entry = obj.get("id");
+        let preserved_id = id_entry
+            .filter(|v| is_valid_jsonrpc_id(v))
+            .cloned()
+            .unwrap_or(Value::Null);
+
+        match obj.get("jsonrpc").and_then(Value::as_str) {
+            Some(JSONRPC_VERSION) => {}
+            Some(other) => {
+                return Some(error_value(
+                    preserved_id,
+                    ERR_INVALID_REQUEST,
+                    format!("unsupported jsonrpc version '{other}'"),
+                ));
+            }
+            None => {
+                return Some(error_value(
+                    preserved_id,
+                    ERR_INVALID_REQUEST,
+                    "missing or non-string jsonrpc field",
+                ));
+            }
+        }
+
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(error_value(
+                preserved_id,
+                ERR_INVALID_REQUEST,
+                "missing or non-string method field",
+            ));
+        };
+
+        let Some(raw_id) = id_entry else {
+            // Absent `id` key: JSON-RPC notification, do not send a response.
+            return None;
+        };
+        if !is_valid_jsonrpc_id(raw_id) {
+            return Some(error_value(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC id must be a string, number or null",
+            ));
+        }
+
+        let id = raw_id.clone();
+        let params = obj.get("params").filter(|v| !v.is_null()).cloned();
+
+        let response = match method {
+            "initialize" => ok_value(
+                id,
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "keywarden-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            ),
+            "ping" => ok_value(id, json!({})),
+            "tools/list" => ok_value(id, json!({ "tools": tool_definitions() })),
+            "tools/call" => self.handle_tools_call(id, params),
+            other => error_value(
+                id,
+                ERR_METHOD_NOT_FOUND,
+                format!("unknown method '{other}'"),
+            ),
+        };
+        Some(response)
+    }
+
+    fn handle_tools_call(&self, id: Value, params: Option<Value>) -> Value {
+        let Some(raw_params) = params else {
+            return error_value(id, ERR_INVALID_PARAMS, "missing params for tools/call");
+        };
+        let call: ToolCallParams = match serde_json::from_value(raw_params) {
+            Ok(c) => c,
+            Err(e) => {
+                return error_value(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    format!("invalid tools/call params: {e}"),
+                );
+            }
+        };
+        let args = call.arguments.unwrap_or_else(|| json!({}));
+
+        let started = Instant::now();
+        match call.name.as_str() {
+            "keywarden_request" => self.call_keywarden_request(id, args, started),
+            "keywarden_status" => self.call_keywarden_status(id, args, started),
+            "keywarden_revoke" => self.call_keywarden_revoke(id, args, started),
+            "keywarden_approval_card" => self.call_keywarden_approval_card(id, args, started),
+            other => {
+                self.metrics.record_mcp_tool_call(
+                    "unknown",
+                    "none",
+                    "unknown_tool",
+                    started.elapsed(),
+                );
+                error_value(id, ERR_INVALID_PARAMS, format!("unknown tool '{other}'"))
+            }
+        }
+    }
+
+    fn call_keywarden_request(&self, id: Value, args: Value, started: Instant) -> Value {
+        let kind_label = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|raw| {
+                AccessKind::ALL
+                    .iter()
+                    .map(|k| k.as_str())
+                    .find(|&known| known == raw)
+            })
+            .unwrap_or("invalid");
+
+        let parsed: KeywardenRequestArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request",
+                    kind_label,
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(id, format!("invalid arguments for keywarden_request: {e}"));
+            }
+        };
+
+        let request = AccessRequest {
+            kind: parsed.kind,
+            pod: parsed.pod,
+            session: parsed.session,
+            target: AccessTarget {
+                nodes: parsed.nodes,
+                namespace: parsed.namespace,
+                tenant: parsed.tenant,
+                secret: parsed.secret,
+                account: parsed.account,
+                scope: parsed.scope,
+            },
+            minutes: parsed.minutes,
+            reason: parsed.reason,
+            approval_token: parsed.approval_token,
+            ssh_public_key: parsed.ssh_public_key,
+        };
+
+        match self.broker.request_access(&request) {
+            Ok(AccessRequestOutcome::Pending { request: pending }) => {
+                let card = RequestCard::from_pending(&pending, self.config.base_url.as_deref());
+                let md = card.render_markdown();
+                let card_json = serde_json::to_value(&card).expect("RequestCard serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request",
+                    parsed.kind.as_str(),
+                    "pending",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, card_json)
+            }
+            Ok(AccessRequestOutcome::Granted { status, .. }) => {
+                let card = StatusCard::from_broker_status(&status);
+                let md = card.render_markdown();
+                let card_json = serde_json::to_value(&card).expect("StatusCard serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request",
+                    parsed.kind.as_str(),
+                    "granted",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, card_json)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request",
+                    parsed.kind.as_str(),
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
+
+    fn call_keywarden_status(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: KeywardenStatusArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_status",
+                    "none",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(id, format!("invalid arguments for keywarden_status: {e}"));
+            }
+        };
+
+        match self.broker.status(parsed.session.as_deref()) {
+            Ok(status) => {
+                let card = StatusCard::from_broker_status(&status);
+                let md = card.render_markdown();
+                let card_json = serde_json::to_value(&card).expect("StatusCard serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_status",
+                    "none",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, card_json)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_status",
+                    "none",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
+
+    fn call_keywarden_revoke(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: KeywardenRevokeArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_revoke",
+                    "none",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(id, format!("invalid arguments for keywarden_revoke: {e}"));
+            }
+        };
+
+        let req = RevokeRequest {
+            grant_id: parsed.grant_id,
+            session: parsed.session,
+            reason: parsed.reason,
+        };
+        match self.broker.revoke(&req) {
+            Ok(result) => {
+                let card = RevokeCard::from_revoke_result(&result);
+                let md = card.render_markdown();
+                let card_json = serde_json::to_value(&card).expect("RevokeCard serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_revoke",
+                    "none",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, card_json)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_revoke",
+                    "none",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
+
+    fn call_keywarden_approval_card(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: KeywardenApprovalCardArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_approval_card",
+                    "none",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_approval_card: {e}"),
+                );
+            }
+        };
+
+        if let Some(ref request_id) = parsed.request_id {
+            match self.broker.get_pending(request_id) {
+                Ok(Some(pending)) => {
+                    let card =
+                        ApprovalCard::from_pending(&pending, self.config.base_url.as_deref());
+                    let md = card.render_markdown();
+                    let card_json = serde_json::to_value(&card).expect("ApprovalCard serializes");
+                    self.metrics.record_mcp_tool_call(
+                        "keywarden_approval_card",
+                        pending.kind.as_str(),
+                        "ok",
+                        started.elapsed(),
+                    );
+                    tool_success(id, &md, card_json)
+                }
+                Ok(None) => {
+                    self.metrics.record_mcp_tool_call(
+                        "keywarden_approval_card",
+                        "none",
+                        "not_found",
+                        started.elapsed(),
+                    );
+                    tool_error(id, format!("pending request '{request_id}' not found"))
+                }
+                Err(e) => {
+                    self.metrics.record_mcp_tool_call(
+                        "keywarden_approval_card",
+                        "none",
+                        "error",
+                        started.elapsed(),
+                    );
+                    tool_error(id, e.to_string())
+                }
+            }
+        } else {
+            match self.broker.list_pending() {
+                Ok(pending_list) => {
+                    let cards: Vec<ApprovalCard> = pending_list
+                        .iter()
+                        .map(|p| ApprovalCard::from_pending(p, self.config.base_url.as_deref()))
+                        .collect();
+                    let md = if cards.is_empty() {
+                        "### Keywarden Approval Queue\n- No pending approval requests.\n".to_owned()
+                    } else {
+                        cards
+                            .iter()
+                            .map(ApprovalCard::render_markdown)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let payload = json!({
+                        "card_version": CARD_VERSION,
+                        "card_type": "keywarden.approval_list",
+                        "approvals": cards
+                    });
+                    self.metrics.record_mcp_tool_call(
+                        "keywarden_approval_card",
+                        "none",
+                        "ok",
+                        started.elapsed(),
+                    );
+                    tool_success(id, &md, payload)
+                }
+                Err(e) => {
+                    self.metrics.record_mcp_tool_call(
+                        "keywarden_approval_card",
+                        "none",
+                        "error",
+                        started.elapsed(),
+                    );
+                    tool_error(id, e.to_string())
+                }
+            }
+        }
+    }
+}
+
+/// Returns the strict JSON Schema definitions for all 4 Keywarden MCP tools.
+#[must_use]
+pub fn tool_definitions() -> Vec<Value> {
+    let kinds: Vec<&str> = AccessKind::ALL.iter().map(|k| k.as_str()).collect();
+    vec![
+        json!({
+            "name": "keywarden_request",
+            "description": "Request short-lived access (ssh, metrics-scrape, db-read, cloudwarden-secret or gws-token). Returns a RequestCard when owner approval is required, or a StatusCard when minted.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "minutes", "reason"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": kinds,
+                        "description": "Access kind to request."
+                    },
+                    "pod": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional calling pod identifier."
+                    },
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional calling session identifier."
+                    },
+                    "nodes": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "description": "Target nodes (required for ssh; optional for metrics-scrape)."
+                    },
+                    "namespace": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target namespace (required for metrics-scrape)."
+                    },
+                    "tenant": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target PostgreSQL tenant (required for db-read)."
+                    },
+                    "secret": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target secret reference (required for cloudwarden-secret)."
+                    },
+                    "account": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target Google Workspace account (required for gws-token)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["readonly", "readwrite"],
+                        "description": "Target Google Workspace scope (required for gws-token)."
+                    },
+                    "minutes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": DEFAULT_MAX_GRANT_MINUTES,
+                        "description": "Requested grant duration in minutes."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Short reason shown to the owner on the approval card."
+                    },
+                    "approval_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional signed PASETO v4.public approval token."
+                    },
+                    "ssh_public_key": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional OpenSSH Ed25519 public key for ssh requests."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_status",
+            "description": "Return a live StatusCard showing active grants, broker and signer health, and attested nodes.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional session filter."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_revoke",
+            "description": "Revoke one grant or all active grants immediately. Needs no owner approval and works offline.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "grant_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Specific grant ID to revoke, or 'all' (or omit) to revoke all active grants."
+                    },
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional session scope."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional reason recorded in the audit log."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_approval_card",
+            "description": "Inspect or render an ApprovalCard (with Allow and Deny action descriptors) for a pending request, or list all pending approval cards.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "request_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Pending request ID. Omit to list all pending approval cards."
+                    }
+                }
+            }
+        }),
+    ]
+}
+
+/// Builds the ACP tool descriptor manifest printed by `keywarden-mcp acp-manifest`.
+#[must_use]
+pub fn acp_manifest() -> Value {
+    let kinds: Vec<&str> = AccessKind::ALL.iter().map(|k| k.as_str()).collect();
+    json!({
+        "acp_schema_version": ACP_SCHEMA_VERSION,
+        "card_version": CARD_VERSION,
+        "name": "keywarden-mcp",
+        "version": env!("CARGO_PKG_VERSION"),
+        "transport": "stdio",
+        "protocol_version": MCP_PROTOCOL_VERSION,
+        "access_kinds": kinds,
+        "card_types": [
+            "keywarden.request",
+            "keywarden.approval",
+            "keywarden.status",
+            "keywarden.revoke"
+        ],
+        "tools": tool_definitions()
+    })
+}
+
+enum RpcLine {
+    Eof,
+    Line,
+    TooLarge,
+}
+
+fn read_bounded_rpc_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<RpcLine> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if total == 0 {
+                Ok(RpcLine::Eof)
+            } else {
+                Ok(RpcLine::Line)
+            };
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |idx| idx + 1);
+        if total + take > max_bytes {
+            return Ok(RpcLine::TooLarge);
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if newline_pos.is_some() {
+            return Ok(RpcLine::Line);
+        }
+    }
+}
+
+const fn is_valid_jsonrpc_id(v: &Value) -> bool {
+    matches!(v, Value::Null | Value::Number(_) | Value::String(_))
+}
+
+fn ok_value(id: Value, result: Value) -> Value {
+    serde_json::to_value(JsonRpcResponse {
+        jsonrpc: JSONRPC_VERSION,
+        id,
+        result: Some(result),
+        error: None,
+    })
+    .expect("JSON-RPC ok response serializes")
+}
+
+fn error_value(id: Value, code: i32, message: impl Into<String>) -> Value {
+    serde_json::to_value(JsonRpcResponse {
+        jsonrpc: JSONRPC_VERSION,
+        id,
+        result: None,
+        error: Some(JsonRpcError {
+            code,
+            message: message.into(),
+        }),
+    })
+    .expect("JSON-RPC error response serializes")
+}
+
+fn tool_success(id: Value, markdown: &str, card_json: Value) -> Value {
+    let pretty_json = serde_json::to_string_pretty(&card_json).expect("card JSON serializes");
+    ok_value(
+        id,
+        json!({
+            "content": [
+                { "type": "text", "text": markdown },
+                { "type": "text", "text": pretty_json }
+            ],
+            "structuredContent": card_json,
+            "isError": false
+        }),
+    )
+}
+
+fn tool_error(id: Value, message: String) -> Value {
+    ok_value(
+        id,
+        json!({
+            "content": [
+                { "type": "text", "text": message }
+            ],
+            "isError": true
+        }),
+    )
+}

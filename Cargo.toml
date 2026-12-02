@@ -4,6 +4,7 @@ members = [
     "crates/keywarden-token",
     "crates/keywarden-signer",
     "crates/keywarden-broker",
+    "crates/keywarden-node",
     "crates/keywarden",
     "crates/keywarden-mcp",
     "crates/keywarden-issuer",
@@ -25,7 +26,7 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 base64 = "0.22"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
