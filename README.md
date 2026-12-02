@@ -11,6 +11,7 @@ Status: Phase 1 workspace scaffold and `keywarden-token` v1 crate implemented. T
 | `keywarden` | One static Rust binary | Runs in one of three roles: `broker`, `signer` or `node`. |
 | `keywarden-mcp` | MCP (stdio) server and ACP tool | Lets a chat client request access, show approval and status cards, and revoke a grant. |
 | `keywarden-token` | Rust crate | Defines the approval token, checks it, and holds the shared test vectors. |
+| `keywarden-issuer` | Owner CLI binary and crate | Encrypts a break-glass signing key at rest, mints audited approval tokens, checks tokens offline, and builds cancel records. |
 
 The three roles of `keywarden`:
 
