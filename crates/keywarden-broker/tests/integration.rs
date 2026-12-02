@@ -1,0 +1,896 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use ed25519_dalek::SigningKey;
+use keywarden_broker::store::contract::run_store_contract_suite;
+use keywarden_broker::{
+    retry_on_unavailable, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
+    BrokerConfig, BrokerError, BrokerService, InMemoryStore, MetricsHttpServer, NodeRequest,
+    NodeResponse, NodeServer, PostgresConfig, PostgresStore, RevokeRequest, RevokeSpool,
+    ServiceAccountClaims, ServiceAccountVerifier, ShadowCompareRequest, SignerClient,
+    SshAccessRequest, StaticPeerIdentityResolver, Store,
+};
+use keywarden_signer::{
+    sign_attestation, CaSigner, NodeAttestation, NodeKeyRing, ServerConfig, SignerConfig,
+    SignerServer, SignerService,
+};
+use keywarden_token::{
+    format_utc_rfc3339, sign_token, SpendOutcome, TokenClaims, TokenKind, TrustedKey,
+    TrustedKeyRing, SUPPORTED_VERSION, TOKEN_LIFETIME_SECONDS,
+};
+use ssh_key::{Algorithm, PrivateKey};
+use tempfile::TempDir;
+use time::{Duration, OffsetDateTime};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::watch;
+
+fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+fn make_user_ed25519_pubkey() -> String {
+    let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).expect("gen ed25519");
+    key.public_key().to_openssh().expect("openssh pubkey")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_token(
+    issuer_sk: &SigningKey,
+    kid: &str,
+    iss: &str,
+    deployment_id: &str,
+    kind: TokenKind,
+    pod: &str,
+    session: &str,
+    nodes: Vec<String>,
+    minutes: u32,
+    jti: &str,
+    now: OffsetDateTime,
+) -> String {
+    let claims = TokenClaims {
+        iss: iss.to_owned(),
+        aud: format!("keywarden:{deployment_id}"),
+        kind,
+        pod: pod.to_owned(),
+        session: session.to_owned(),
+        nodes: Some(nodes),
+        minutes,
+        jti: jti.to_owned(),
+        iat: format_utc_rfc3339(now).expect("fmt iat"),
+        exp: format_utc_rfc3339(now + Duration::seconds(TOKEN_LIFETIME_SECONDS)).expect("fmt exp"),
+        approver: "owner-test".to_owned(),
+        version: SUPPORTED_VERSION,
+        key: None,
+        tenant: None,
+        secret: None,
+        account: None,
+        scope: None,
+    };
+    sign_token(issuer_sk, kid, &claims).expect("sign approval token")
+}
+
+async fn agent_rpc(sock: &std::path::Path, req: &AgentRequest) -> AgentResponse {
+    let mut stream = UnixStream::connect(sock).await.expect("connect agent sock");
+    let mut bytes = serde_json::to_vec(req).expect("encode agent req");
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await.expect("write agent req");
+    stream.flush().await.expect("flush agent req");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.expect("read agent resp");
+    serde_json::from_str(line.trim()).expect("decode agent resp")
+}
+
+async fn node_rpc(sock: &std::path::Path, req: &NodeRequest) -> NodeResponse {
+    let mut stream = UnixStream::connect(sock).await.expect("connect node sock");
+    let mut bytes = serde_json::to_vec(req).expect("encode node req");
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await.expect("write node req");
+    stream.flush().await.expect("flush node req");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.expect("read node resp");
+    serde_json::from_str(line.trim()).expect("decode node resp")
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect http");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write http");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.expect("read http");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("http response framing");
+    let status_line = head.lines().next().expect("status line");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("parse status code");
+    (code, body.to_owned())
+}
+
+struct TestSignerHarness {
+    _dir: TempDir,
+    socket_path: std::path::PathBuf,
+    ca_fingerprint: String,
+    issuer_sk: SigningKey,
+    issuer_keys: TrustedKeyRing,
+    node_keys_sk: BTreeMap<String, SigningKey>,
+    node_keys: NodeKeyRing,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TestSignerHarness {
+    fn start(deployment_id: &str, nodes: &[&str]) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let state_dir = dir.path().join("signer-state");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+        let socket_path = dir.path().join("signer.sock");
+
+        let issuer_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let mut issuer_keys = TrustedKeyRing::new();
+        issuer_keys
+            .insert(
+                TrustedKey::from_bytes(
+                    "issuer-1",
+                    "approval-service",
+                    issuer_sk.verifying_key().to_bytes(),
+                )
+                .expect("trusted key"),
+            )
+            .expect("insert issuer key");
+
+        let mut node_keys_sk = BTreeMap::new();
+        let mut node_keys = NodeKeyRing::new();
+        for (i, &node) in nodes.iter().enumerate() {
+            let sk = SigningKey::from_bytes(&[(i as u8) + 21; 32]);
+            node_keys
+                .insert_bytes(node, sk.verifying_key().to_bytes())
+                .expect("insert node key");
+            node_keys_sk.insert(node.to_owned(), sk);
+        }
+
+        let ca_private =
+            PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).expect("gen ca");
+        let ca_key_path = dir.path().join("ca_ed25519");
+        std::fs::write(
+            &ca_key_path,
+            ca_private
+                .to_openssh(ssh_key::LineEnding::LF)
+                .expect("ca pem")
+                .as_bytes(),
+        )
+        .expect("write ca key");
+        let ca = CaSigner::from_file(&ca_key_path, false).expect("load ca");
+        let ca_fingerprint = ca.fingerprint().to_owned();
+
+        let mut cfg = SignerConfig::new(
+            deployment_id,
+            state_dir,
+            issuer_keys.clone(),
+            node_keys.clone(),
+        );
+        cfg.strict_perms = false;
+        let service = Arc::new(SignerService::new(cfg, ca).expect("signer service"));
+        let server = SignerServer::bind(
+            ServerConfig {
+                socket_path: socket_path.clone(),
+                allowed_broker_uid: current_uid(),
+                strict_perms: false,
+                enable_seccomp: false,
+            },
+            service,
+        )
+        .expect("bind signer");
+        let shutdown = server.shutdown_handle();
+        let handle = std::thread::spawn(move || {
+            let _ = server.serve();
+        });
+
+        Self {
+            _dir: dir,
+            socket_path,
+            ca_fingerprint,
+            issuer_sk,
+            issuer_keys,
+            node_keys_sk,
+            node_keys,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn sign_node_attestation(&self, node: &str, now: OffsetDateTime) -> String {
+        let sk = self.node_keys_sk.get(node).expect("node sk");
+        let att = NodeAttestation {
+            node: node.to_owned(),
+            ca_fingerprint: self.ca_fingerprint.clone(),
+            timestamp: format_utc_rfc3339(now).expect("fmt ts"),
+            sshd_config_ok: true,
+            revoked_keys_readable: true,
+            loopback_test_ok: true,
+        };
+        sign_attestation(sk, &att).expect("sign attestation")
+    }
+}
+
+impl Drop for TestSignerHarness {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[tokio::test]
+async fn in_memory_store_passes_contract_suite_and_transient_retry() {
+    let store = Arc::new(InMemoryStore::new());
+    let store_for_reopen = Arc::clone(&store);
+    run_store_contract_suite(
+        Arc::clone(&store),
+        move || {
+            let snap = store_for_reopen.snapshot();
+            async move { Arc::new(InMemoryStore::from_snapshot(snap)) }
+        },
+        "mem",
+    )
+    .await;
+
+    // Transient failover retry semantics: fail twice, succeed on third attempt.
+    store.fail_next(2);
+    retry_on_unavailable(4, StdDuration::from_millis(5), || store.ping())
+        .await
+        .expect("retry succeeds after transient failures");
+
+    // Exhausted retry budget returns StoreUnavailable.
+    store.fail_next(5);
+    let err = retry_on_unavailable(2, StdDuration::from_millis(2), || store.ping())
+        .await
+        .expect_err("retry budget exhausted");
+    assert!(err.is_retryable());
+    assert_eq!(err.code(), "store_unavailable");
+}
+
+#[tokio::test]
+async fn postgres_store_contract_suite_when_env_configured() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        return;
+    };
+    let pg = Arc::new(
+        PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn.clone()))
+            .await
+            .expect("connect and migrate postgres"),
+    );
+    let dsn_reopen = dsn.clone();
+    let prefix = format!("pg-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    run_store_contract_suite(
+        pg,
+        move || {
+            let d = dsn_reopen.clone();
+            async move {
+                Arc::new(PostgresStore::new(PostgresConfig::without_tls(d)).expect("reopen pg"))
+            }
+        },
+        &prefix,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
+    let deployment_id = "test-deploy";
+    let signer = TestSignerHarness::start(deployment_id, &["node-a", "node-b"]);
+    let work = TempDir::new().expect("work tempdir");
+    let sock_dir = work.path().join("s");
+    let node_sock = work.path().join("n.sock");
+    let spool_dir = work.path().join("sp");
+
+    let store = Arc::new(InMemoryStore::new());
+    let spool = RevokeSpool::open(&spool_dir).expect("open spool");
+    let signer_client = SignerClient::new(&signer.socket_path, current_uid());
+    let cfg = BrokerConfig::new(
+        deployment_id,
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let service = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::clone(&store) as Arc<dyn Store>,
+            signer_client,
+            spool,
+        )
+        .expect("broker service"),
+    );
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let agent_cfg = AgentServerConfig::new(&sock_dir, "p1");
+    let agent_server = AgentServer::bind(
+        &agent_cfg,
+        Arc::clone(&service),
+        StaticPeerIdentityResolver::new("agent-pod-uid-1").into_arc(),
+        Arc::clone(&ready),
+    )
+    .expect("bind agent server");
+    let stable_sock = agent_server.stable_link_path().to_path_buf();
+
+    let node_server = NodeServer::bind(&node_sock, current_uid(), Arc::clone(&service))
+        .expect("bind node server");
+    let http_server = MetricsHttpServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&service),
+        Arc::clone(&ready),
+    )
+    .await
+    .expect("bind http");
+    let http_addr = http_server.local_addr();
+
+    // Before warm readiness, /readyz must return 503.
+    let agent_task = tokio::spawn(agent_server.publish_and_serve_for_test(shutdown_rx.clone()));
+    let node_task = tokio::spawn(node_server.serve(shutdown_rx.clone()));
+    let http_task = tokio::spawn(http_server.serve(shutdown_rx.clone()));
+
+    // Wait for stable symlink to be published.
+    for _ in 0..50 {
+        if stable_sock.exists() && ready.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    assert!(stable_sock.exists(), "keywarden.sock symlink published");
+
+    let (code, body) = http_get(http_addr, "/readyz").await;
+    assert_eq!(code, 200, "/readyz body: {body}");
+    let (code, _) = http_get(http_addr, "/healthz").await;
+    assert_eq!(code, 200);
+
+    let now = OffsetDateTime::now_utc();
+
+    // 1. Node submits signed attestations for node-a and node-b.
+    for node in ["node-a", "node-b"] {
+        let att_token = signer.sign_node_attestation(node, now);
+        let resp = node_rpc(
+            &node_sock,
+            &NodeRequest::SubmitAttestation { token: att_token },
+        )
+        .await;
+        match resp {
+            NodeResponse::SubmitAttestation {
+                ok: true,
+                attestation,
+            } => {
+                assert_eq!(attestation.node, node);
+            }
+            other => panic!("unexpected submit_attestation response: {other:?}"),
+        }
+    }
+
+    // 2. Agent calls status.
+    match agent_rpc(&stable_sock, &AgentRequest::Status { sa_token: None }).await {
+        AgentResponse::Status { ok: true, status } => {
+            assert_eq!(status.pod_uid, "agent-pod-uid-1");
+            assert_eq!(status.ca_fingerprint, signer.ca_fingerprint);
+            assert_eq!(status.attested_nodes.len(), 2);
+            assert!(status.attested_nodes.iter().all(|n| n.fresh));
+        }
+        other => panic!("unexpected status response: {other:?}"),
+    }
+
+    let user_pubkey = make_user_ed25519_pubkey();
+
+    // 3. First sign (ssh token for node-a, 20 minutes).
+    let tok_ssh = make_token(
+        &signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        deployment_id,
+        TokenKind::Ssh,
+        "agent-pod-uid-1",
+        "sess-1",
+        vec!["node-a".to_owned()],
+        20,
+        "jti-first-sign-0123456789abcdef",
+        now,
+    );
+    let first_grant = match agent_rpc(
+        &stable_sock,
+        &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            session: "sess-1".to_owned(),
+            user: "alice".to_owned(),
+            thread: "thread-1".to_owned(),
+            principal: "agent-0123456789".to_owned(),
+            public_key: user_pubkey.clone(),
+            nodes: vec!["node-a".to_owned()],
+            minutes: Some(20),
+            token: Some(tok_ssh),
+            sa_token: None,
+        })),
+    )
+    .await
+    {
+        AgentResponse::RequestSsh { ok: true, ssh } => {
+            assert!(ssh
+                .sign
+                .certificate
+                .contains("ssh-ed25519-cert-v01@openssh.com"));
+            assert_eq!(ssh.sign.approved_nodes, vec!["node-a"]);
+            ssh
+        }
+        other => panic!("unexpected first sign response: {other:?}"),
+    };
+
+    // 4. Amend sign (ssh-amend adding node-b).
+    let tok_amend = make_token(
+        &signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        deployment_id,
+        TokenKind::SshAmend,
+        "agent-pod-uid-1",
+        "sess-1",
+        vec!["node-b".to_owned()],
+        0,
+        "jti-amend-sign-0123456789abcdef",
+        now,
+    );
+    match agent_rpc(
+        &stable_sock,
+        &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            session: "sess-1".to_owned(),
+            user: "alice".to_owned(),
+            thread: "thread-1".to_owned(),
+            principal: "agent-0123456789".to_owned(),
+            public_key: user_pubkey.clone(),
+            nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
+            minutes: Some(0),
+            token: Some(tok_amend),
+            sa_token: None,
+        })),
+    )
+    .await
+    {
+        AgentResponse::RequestSsh { ok: true, ssh } => {
+            assert_eq!(ssh.grant_id, first_grant.grant_id);
+            assert_eq!(ssh.sign.approved_nodes, vec!["node-a", "node-b"]);
+        }
+        other => panic!("unexpected amend sign response: {other:?}"),
+    }
+
+    // 5. Extend sign (ssh-extend for node-a + node-b, +15 minutes).
+    let tok_extend = make_token(
+        &signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        deployment_id,
+        TokenKind::SshExtend,
+        "agent-pod-uid-1",
+        "sess-1",
+        vec!["node-a".to_owned(), "node-b".to_owned()],
+        15,
+        "jti-extend-sign-0123456789abcde",
+        now,
+    );
+    match agent_rpc(
+        &stable_sock,
+        &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            session: "sess-1".to_owned(),
+            user: "alice".to_owned(),
+            thread: "thread-1".to_owned(),
+            principal: "agent-0123456789".to_owned(),
+            public_key: user_pubkey.clone(),
+            nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
+            minutes: Some(15),
+            token: Some(tok_extend),
+            sa_token: None,
+        })),
+    )
+    .await
+    {
+        AgentResponse::RequestSsh { ok: true, ssh } => {
+            assert!(ssh.sign.valid_before > first_grant.sign.valid_before);
+        }
+        other => panic!("unexpected extend sign response: {other:?}"),
+    }
+
+    // 6. Re-sign without a new approval token (subset node-b inside approved window).
+    match agent_rpc(
+        &stable_sock,
+        &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            session: "sess-1".to_owned(),
+            user: "alice".to_owned(),
+            thread: "thread-1".to_owned(),
+            principal: "agent-0123456789".to_owned(),
+            public_key: user_pubkey.clone(),
+            nodes: vec!["node-b".to_owned()],
+            minutes: None,
+            token: None,
+            sa_token: None,
+        })),
+    )
+    .await
+    {
+        AgentResponse::RequestSsh { ok: true, ssh } => {
+            assert_eq!(ssh.grant_id, first_grant.grant_id);
+        }
+        other => panic!("unexpected re-sign response: {other:?}"),
+    }
+
+    // 7. Simulate PostgreSQL DOWN -> revoke MUST succeed locally and spool tombstone.
+    store.set_offline(true);
+    let mut rx = service.subscribe_revocations();
+    let rev_resp = match agent_rpc(
+        &stable_sock,
+        &AgentRequest::Revoke(RevokeRequest {
+            session: Some("sess-1".to_owned()),
+            grant_id: Some(first_grant.grant_id.clone()),
+            serial: Some(first_grant.sign.serial),
+            nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
+            reason: Some("emergency revoke while DB down".to_owned()),
+            sa_token: None,
+        }),
+    )
+    .await
+    {
+        AgentResponse::Revoke { ok: true, revoke } => revoke,
+        other => panic!("revoke must succeed while store is offline: {other:?}"),
+    };
+    assert!(!rev_resp.flushed);
+    assert_eq!(rev_resp.spool_depth, 1);
+
+    // Local subscriber received immediate notification.
+    let notified = rx.try_recv().expect("local revoke listener notified");
+    assert_eq!(notified.tombstone_id, rev_resp.tombstone_id);
+
+    // Node socket sees spooled revocation even while store is offline.
+    match node_rpc(
+        &node_sock,
+        &NodeRequest::ListRevocations {
+            after_id: 0,
+            node: Some("node-a".to_owned()),
+        },
+    )
+    .await
+    {
+        NodeResponse::ListRevocations {
+            ok: true,
+            revocations,
+        } => {
+            assert!(revocations
+                .iter()
+                .any(|r| r.tombstone_id.as_deref() == Some(&rev_resp.tombstone_id)));
+        }
+        other => panic!("unexpected offline list_revocations: {other:?}"),
+    }
+
+    // 8. Bring store back online and flush spool -> tombstones land in store.
+    store.set_offline(false);
+    let (flushed, remaining) = service.flush_spool().await.expect("flush spool");
+    assert_eq!(flushed, 1);
+    assert_eq!(remaining, 0);
+
+    match node_rpc(
+        &node_sock,
+        &NodeRequest::ListRevocations {
+            after_id: 0,
+            node: Some("node-a".to_owned()),
+        },
+    )
+    .await
+    {
+        NodeResponse::ListRevocations {
+            ok: true,
+            revocations,
+        } => {
+            assert_eq!(revocations.len(), 1);
+            assert!(revocations[0].id > 0);
+            assert_eq!(
+                revocations[0].tombstone_id.as_deref(),
+                Some(rev_resp.tombstone_id.as_str())
+            );
+        }
+        other => panic!("unexpected flushed list_revocations: {other:?}"),
+    }
+
+    // 9. Verify Prometheus /metrics output includes broker and scraped signer metrics.
+    let (code, metrics) = http_get(http_addr, "/metrics").await;
+    assert_eq!(code, 200);
+    for expected in [
+        "keywarden_request_duration_seconds",
+        "keywarden_approval_tokens_total",
+        "keywarden_grants_total",
+        "keywarden_grants_active",
+        "keywarden_revokes_total",
+        "keywarden_revoke_spool_depth 0",
+        "keywarden_node_attestation_age_seconds",
+        "keywarden_tombstone_lag_seconds",
+        "keywarden_store_errors_total",
+        "keywarden_signer_calls_total",
+        "keywarden_shadow_mismatch_total",
+        "keywarden_process_resident_memory_bytes",
+        "keywarden_signer_certs_signed_total 4",
+    ] {
+        assert!(
+            metrics.contains(expected),
+            "missing metric '{expected}' in:\n{metrics}"
+        );
+    }
+
+    // 10. Graceful shutdown fails readiness immediately and drains servers cleanly.
+    ready.store(false, Ordering::Release);
+    let (code, _) = http_get(http_addr, "/readyz").await;
+    assert_eq!(code, 503);
+
+    let _ = shutdown_tx.send(true);
+    agent_task.await.expect("agent join").expect("agent clean");
+    node_task.await.expect("node join").expect("node clean");
+    http_task.await.expect("http join").expect("http clean");
+}
+
+#[tokio::test]
+async fn atomic_symlink_rollout_has_zero_connect_errors() {
+    let deployment_id = "rollout-deploy";
+    let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+    let work = TempDir::new().expect("rollout tempdir");
+    let sock_dir = work.path().join("s");
+    let spool_a = RevokeSpool::open(work.path().join("sa")).expect("spool a");
+    let spool_b = RevokeSpool::open(work.path().join("sb")).expect("spool b");
+
+    let store = Arc::new(InMemoryStore::new());
+    let cfg = BrokerConfig::new(
+        deployment_id,
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let svc_old = Arc::new(
+        BrokerService::new(
+            cfg.clone(),
+            Arc::clone(&store) as Arc<dyn Store>,
+            SignerClient::new(&signer.socket_path, current_uid()),
+            spool_a,
+        )
+        .expect("svc old"),
+    );
+    let svc_new = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::clone(&store) as Arc<dyn Store>,
+            SignerClient::new(&signer.socket_path, current_uid()),
+            spool_b,
+        )
+        .expect("svc new"),
+    );
+
+    let (old_tx, old_rx) = watch::channel(false);
+    let (new_tx, new_rx) = watch::channel(false);
+
+    let old_server = AgentServer::bind(
+        &AgentServerConfig::new(&sock_dir, "pod-old"),
+        svc_old,
+        StaticPeerIdentityResolver::new("caller-pod").into_arc(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("bind old");
+    let stable_link = old_server.stable_link_path().to_path_buf();
+    old_server
+        .publish_after_warm_readiness()
+        .await
+        .expect("publish old");
+    let old_task = tokio::spawn(old_server.serve(old_rx));
+
+    // Client loop hammering keywarden.sock while we swap symlink from pod-old to pod-new.
+    let client_sock = stable_link.clone();
+    let client_task = tokio::spawn(async move {
+        for i in 0..60 {
+            let resp = agent_rpc(&client_sock, &AgentRequest::Healthz).await;
+            match resp {
+                AgentResponse::Healthz { ok: true, .. } => {}
+                other => panic!("unexpected healthz at iter {i}: {other:?}"),
+            }
+            tokio::time::sleep(StdDuration::from_millis(2)).await;
+        }
+    });
+
+    tokio::time::sleep(StdDuration::from_millis(20)).await;
+
+    // Start pod-new, warm-check and atomically rename keywarden.sock -> pod-new.
+    let new_server = AgentServer::bind(
+        &AgentServerConfig::new(&sock_dir, "pod-new"),
+        svc_new,
+        StaticPeerIdentityResolver::new("caller-pod").into_arc(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("bind new");
+    new_server
+        .publish_after_warm_readiness()
+        .await
+        .expect("publish new");
+    let new_task = tokio::spawn(new_server.serve(new_rx));
+
+    // Drain old pod while client loop keeps running.
+    let _ = old_tx.send(true);
+    old_task.await.expect("old join").expect("old clean");
+
+    client_task.await.expect("client loop zero errors");
+
+    let _ = new_tx.send(true);
+    new_task.await.expect("new join").expect("new clean");
+}
+
+#[tokio::test]
+async fn shadow_compare_detects_mismatches_without_signing_or_spending_real_nonce() {
+    let deployment_id = "shadow-deploy";
+    let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+    let work = TempDir::new().expect("shadow tempdir");
+    let store = Arc::new(InMemoryStore::new());
+    let spool = RevokeSpool::open(work.path().join("spool")).expect("spool");
+    let cfg = BrokerConfig::new(
+        deployment_id,
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let service = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::clone(&store) as Arc<dyn Store>,
+            SignerClient::new(&signer.socket_path, current_uid()),
+            spool,
+        )
+        .expect("broker service"),
+    );
+
+    let now = OffsetDateTime::now_utc();
+    let jti = "jti-shadow-only-0123456789abcdef";
+    let tok = make_token(
+        &signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        deployment_id,
+        TokenKind::Ssh,
+        "real-pod-uid",
+        "sess-shadow",
+        vec!["node-a".to_owned()],
+        30,
+        jti,
+        now,
+    );
+
+    let peer = keywarden_broker::PeerIdentity {
+        pid: 1234,
+        uid: 1000,
+        gid: 1000,
+        pod_uid: "real-pod-uid".to_owned(),
+        namespace: None,
+        pod_name: None,
+    };
+
+    let resp = service
+        .shadow_compare(
+            peer,
+            ShadowCompareRequest {
+                observed_pod: "wrong-pod-uid".to_owned(),
+                observed_nodes: vec!["node-unattested".to_owned()],
+                observed_minutes: 90, // exceeds default 60 min limit
+                observed_first_grant_epoch: Some((now - Duration::minutes(220)).unix_timestamp()),
+                observed_allowed: true,
+                observed_revoke_ok: Some(false),
+                token: Some(tok),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("shadow_compare succeeds");
+
+    assert!(!resp.matched);
+    assert!(resp.shadow_token_spent);
+    for field in [
+        "pod",
+        "limits",
+        "extension_cap",
+        "attestation",
+        "nodes",
+        "revoke",
+    ] {
+        assert!(
+            resp.mismatches.iter().any(|m| m == field),
+            "expected mismatch '{field}', got {:?}",
+            resp.mismatches
+        );
+        assert_eq!(service.metrics().shadow_mismatch_count(field), 1);
+    }
+
+    // Verify no cert was signed by the signer.
+    let metrics = service.render_metrics().await;
+    assert!(metrics.contains("keywarden_signer_certs_signed_total 0"));
+
+    // Verify the real approval_spent table was NOT touched (jti can still be spent for real).
+    assert_eq!(
+        store
+            .spend_nonce(jti, "real-grant-after-shadow", now)
+            .await
+            .expect("real spend"),
+        SpendOutcome::Spent
+    );
+}
+
+#[derive(Debug)]
+struct MockSaVerifier {
+    expected_pod_uid: String,
+}
+
+impl ServiceAccountVerifier for MockSaVerifier {
+    fn verify(&self, token: &str) -> Result<ServiceAccountClaims, BrokerError> {
+        if token != "valid-sa-jwt" {
+            return Err(BrokerError::UnauthorizedPeer("bad sa jwt".to_owned()));
+        }
+        Ok(ServiceAccountClaims {
+            pod_uid: self.expected_pod_uid.clone(),
+            namespace: "agents".to_owned(),
+            pod_name: Some("agent-0".to_owned()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn secondary_sa_token_verifier_rejects_mismatched_pod() {
+    let deployment_id = "sa-deploy";
+    let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+    let work = TempDir::new().expect("sa tempdir");
+    let store = Arc::new(InMemoryStore::new());
+    let spool = RevokeSpool::open(work.path().join("spool")).expect("spool");
+    let mut cfg = BrokerConfig::new(
+        deployment_id,
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    cfg.sa_verifier = Some(Arc::new(MockSaVerifier {
+        expected_pod_uid: "sa-pod-uid".to_owned(),
+    }));
+    let service = BrokerService::new(
+        cfg,
+        store,
+        SignerClient::new(&signer.socket_path, current_uid()),
+        spool,
+    )
+    .expect("broker service");
+
+    let peer = keywarden_broker::PeerIdentity {
+        pid: 1234,
+        uid: 1000,
+        gid: 1000,
+        pod_uid: "cgroup-pod-uid".to_owned(),
+        namespace: None,
+        pod_name: None,
+    };
+
+    let err = service
+        .status(peer, Some("valid-sa-jwt"))
+        .await
+        .expect_err("mismatched SA pod UID must fail");
+    assert_eq!(err.code(), "unauthorized_peer");
+}
+
+trait AgentServerTestExt {
+    fn publish_and_serve_for_test(
+        self,
+        shutdown: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = Result<(), BrokerError>> + Send;
+}
+
+impl AgentServerTestExt for AgentServer {
+    async fn publish_and_serve_for_test(
+        self,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), BrokerError> {
+        self.publish_after_warm_readiness().await?;
+        self.serve(shutdown).await
+    }
+}
