@@ -1,0 +1,31 @@
+[package]
+name = "keywarden-node"
+description = "Keywarden node role: userdb Varlink service, sshd principals, session reaper, KRL sync and signed node attestation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+keywarden-signer = { path = "../keywarden-signer" }
+keywarden-token = { path = "../keywarden-token" }
+listenfd = "1"
+rustix = { version = "0.38", features = ["event", "fs", "net", "process", "system"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+ssh-key = { version = "0.6", features = ["ed25519", "std"] }
+thiserror.workspace = true
+time.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+tempfile = "3"

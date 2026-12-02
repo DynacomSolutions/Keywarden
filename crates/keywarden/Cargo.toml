@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+keywarden-node = { path = "../keywarden-node" }
 keywarden-signer = { path = "../keywarden-signer" }
 keywarden-token = { path = "../keywarden-token" }
 serde.workspace = true
