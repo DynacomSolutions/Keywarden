@@ -5,6 +5,7 @@ pub mod http;
 pub mod identity;
 pub mod metrics;
 pub mod rpc;
+pub mod sa_verifier;
 pub mod service;
 pub mod signer_client;
 pub mod spool;
@@ -21,6 +22,7 @@ pub use rpc::{
     publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
     NodeRequest, NodeResponse, NodeServer,
 };
+pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_SA_DIR};
 pub use service::{
     ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, RevokeRequest,
     RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,

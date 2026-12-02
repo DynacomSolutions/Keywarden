@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use keywarden_broker::{
     AgentServer, AgentServerConfig, BrokerConfig, BrokerService, InMemoryStore,
-    LinuxPeerIdentityResolver, MetricsHttpServer, NodeServer, PostgresConfig, PostgresStore,
-    RevokeSpool, SignerClient, Store,
+    LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
+    PostgresConfig, PostgresStore, RevokeSpool, SignerClient, Store, TokenReviewVerifier,
+    DEFAULT_SA_DIR,
 };
 use keywarden_node::{
     run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
@@ -86,11 +87,11 @@ fn signer_usage() -> &'static str {
 }
 
 fn broker_usage() -> &'static str {
-    "Usage: keywarden broker --socket-dir <dir> --node-socket <path> --signer-socket <path> \
+    "Usage: keywarden broker --socket-dir <dir> [--node-socket <path>] --signer-socket <path> \
      --signer-uid <uid> --spool-dir <dir> --metrics-addr <host:port> --deployment-id <id> \
      --issuer-keys <json> --node-keys <json> [--pod-uid <uid>] [--database-url <dsn>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--in-memory-store] [--migrate] \
-     [--allowed-node-uid <uid>] [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>]"
+     [--allowed-node-uid <uid>] [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -309,13 +310,50 @@ where
     Ok(String::new())
 }
 
-fn run_broker<I, S>(args: I) -> Result<String, String>
+/// Default path of the root-only node socket, outside the agent-visible socket folder.
+const DEFAULT_NODE_SOCKET: &str = "/run/keywarden-node/node.sock";
+
+/// Parsed `keywarden broker` command line.
+#[derive(Debug)]
+struct BrokerCli {
+    socket_dir: PathBuf,
+    pod_uid: String,
+    node_socket: PathBuf,
+    signer_socket: PathBuf,
+    signer_uid: u32,
+    spool_dir: PathBuf,
+    metrics_addr: SocketAddr,
+    deployment_id: String,
+    issuer_keys_path: PathBuf,
+    node_keys_path: PathBuf,
+    database_url: Option<String>,
+    pg_ca_cert: Option<PathBuf>,
+    pg_disable_tls: bool,
+    in_memory_store: bool,
+    migrate: bool,
+    allowed_node_uid: u32,
+    static_targets_path: Option<PathBuf>,
+    max_grant_minutes: u32,
+    max_window_minutes: u32,
+    require_sa_token: bool,
+    sa_audience: Option<String>,
+    allowed_namespaces: Vec<String>,
+    enter_host_cgroup_ns: bool,
+}
+
+#[derive(Debug)]
+enum BrokerParse {
+    Help,
+    Run(Box<BrokerCli>),
+}
+
+fn parse_broker_args<I, S>(args: I, env_pod_uid: Option<String>) -> Result<BrokerParse, String>
 where
     I: Iterator<Item = S>,
     S: AsRef<str>,
 {
     let mut socket_dir: Option<PathBuf> = None;
-    let mut pod_uid: Option<String> = env::var("POD_UID").ok();
+    let mut pod_uid: Option<String> = env_pod_uid;
     let mut node_socket: Option<PathBuf> = None;
     let mut signer_socket: Option<PathBuf> = None;
     let mut signer_uid: Option<u32> = None;
@@ -333,6 +371,10 @@ where
     let mut static_targets_path: Option<PathBuf> = None;
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
+    let mut require_sa_token = false;
+    let mut sa_audience: Option<String> = None;
+    let mut allowed_namespaces: Vec<String> = Vec::new();
+    let mut enter_host_cgroup_ns = false;
 
     let mut iter = args;
     while let Some(arg) = iter.next() {
@@ -390,21 +432,112 @@ where
             "--static-targets" => {
                 static_targets_path = Some(PathBuf::from(next_val("--static-targets")?));
             }
-            "--help" | "-h" => return Ok(broker_usage().to_owned()),
+            "--require-sa-token" => require_sa_token = true,
+            "--sa-audience" => sa_audience = Some(next_val("--sa-audience")?),
+            "--allowed-namespace" => allowed_namespaces.push(next_val("--allowed-namespace")?),
+            "--enter-host-cgroup-ns" => enter_host_cgroup_ns = true,
+            "--help" | "-h" => return Ok(BrokerParse::Help),
             other => return Err(format!("unknown broker flag '{other}'\n{}", broker_usage())),
         }
     }
 
-    let socket_dir = socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?;
-    let node_socket = node_socket.ok_or_else(|| "missing --node-socket".to_owned())?;
-    let signer_socket = signer_socket.ok_or_else(|| "missing --signer-socket".to_owned())?;
-    let signer_uid = signer_uid.ok_or_else(|| "missing --signer-uid".to_owned())?;
-    let spool_dir = spool_dir.ok_or_else(|| "missing --spool-dir".to_owned())?;
-    let metrics_addr = metrics_addr.ok_or_else(|| "missing --metrics-addr".to_owned())?;
-    let deployment_id = deployment_id.ok_or_else(|| "missing --deployment-id".to_owned())?;
-    let issuer_keys_path = issuer_keys_path.ok_or_else(|| "missing --issuer-keys".to_owned())?;
-    let node_keys_path = node_keys_path.ok_or_else(|| "missing --node-keys".to_owned())?;
-    let pod_uid = pod_uid.unwrap_or_else(|| format!("pid-{}", std::process::id()));
+    if !require_sa_token && (sa_audience.is_some() || !allowed_namespaces.is_empty()) {
+        return Err("--sa-audience and --allowed-namespace need --require-sa-token".to_owned());
+    }
+    if require_sa_token {
+        if sa_audience.as_deref().is_none_or(str::is_empty) {
+            return Err("--require-sa-token needs --sa-audience".to_owned());
+        }
+        if allowed_namespaces.is_empty() {
+            return Err("--require-sa-token needs at least one --allowed-namespace".to_owned());
+        }
+    }
+
+    Ok(BrokerParse::Run(Box::new(BrokerCli {
+        socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
+        pod_uid: pod_uid.unwrap_or_else(|| format!("pid-{}", std::process::id())),
+        node_socket: node_socket.unwrap_or_else(|| PathBuf::from(DEFAULT_NODE_SOCKET)),
+        signer_socket: signer_socket.ok_or_else(|| "missing --signer-socket".to_owned())?,
+        signer_uid: signer_uid.ok_or_else(|| "missing --signer-uid".to_owned())?,
+        spool_dir: spool_dir.ok_or_else(|| "missing --spool-dir".to_owned())?,
+        metrics_addr: metrics_addr.ok_or_else(|| "missing --metrics-addr".to_owned())?,
+        deployment_id: deployment_id.ok_or_else(|| "missing --deployment-id".to_owned())?,
+        issuer_keys_path: issuer_keys_path.ok_or_else(|| "missing --issuer-keys".to_owned())?,
+        node_keys_path: node_keys_path.ok_or_else(|| "missing --node-keys".to_owned())?,
+        database_url,
+        pg_ca_cert,
+        pg_disable_tls,
+        in_memory_store,
+        migrate,
+        allowed_node_uid,
+        static_targets_path,
+        max_grant_minutes,
+        max_window_minutes,
+        require_sa_token,
+        sa_audience,
+        allowed_namespaces,
+        enter_host_cgroup_ns,
+    })))
+}
+
+/// Joins the host cgroup namespace (the one of PID 1) before any thread starts.
+///
+/// A Kubernetes pod normally gets a private cgroup namespace, so `/proc/<peer>/cgroup`
+/// shows paths relative to the pod cgroup and the pod UID cannot be read. A broker that
+/// runs with `hostPID: true` and `CAP_SYS_ADMIN` can join the host namespace. The call must
+/// run on the main thread before the async runtime starts, because a thread keeps the
+/// cgroup namespace of the thread that created it.
+#[cfg(target_os = "linux")]
+fn enter_host_cgroup_namespace() -> Result<(), String> {
+    let ns = fs::File::open("/proc/1/ns/cgroup")
+        .map_err(|e| format!("open /proc/1/ns/cgroup (needs hostPID): {e}"))?;
+    nix::sched::setns(&ns, nix::sched::CloneFlags::CLONE_NEWCGROUP)
+        .map_err(|e| format!("setns(host cgroup namespace) failed (needs CAP_SYS_ADMIN): {e}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enter_host_cgroup_namespace() -> Result<(), String> {
+    Err("--enter-host-cgroup-ns is only supported on Linux".to_owned())
+}
+
+fn run_broker<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cli = match parse_broker_args(args, env::var("POD_UID").ok())? {
+        BrokerParse::Help => return Ok(broker_usage().to_owned()),
+        BrokerParse::Run(cli) => *cli,
+    };
+    let BrokerCli {
+        socket_dir,
+        pod_uid,
+        node_socket,
+        signer_socket,
+        signer_uid,
+        spool_dir,
+        metrics_addr,
+        deployment_id,
+        issuer_keys_path,
+        node_keys_path,
+        database_url,
+        pg_ca_cert,
+        pg_disable_tls,
+        in_memory_store,
+        migrate,
+        allowed_node_uid,
+        static_targets_path,
+        max_grant_minutes,
+        max_window_minutes,
+        require_sa_token,
+        sa_audience,
+        allowed_namespaces,
+        enter_host_cgroup_ns,
+    } = cli;
+
+    if enter_host_cgroup_ns {
+        enter_host_cgroup_namespace()?;
+    }
 
     let issuer_keys = load_issuer_keys_file(&issuer_keys_path)?;
     let node_keys = load_node_keys_file(&node_keys_path)?;
@@ -416,6 +549,14 @@ where
     broker_cfg.max_window_minutes = max_window_minutes;
     if let Some(p) = &static_targets_path {
         broker_cfg.static_targets = StaticTargets::from_json_file(p).map_err(|e| e.to_string())?;
+    }
+    if require_sa_token {
+        let audience = sa_audience.unwrap_or_default();
+        let review = TokenReviewVerifier::from_in_cluster(audience, Path::new(DEFAULT_SA_DIR))
+            .map_err(|e| e.to_string())?;
+        let restricted = NamespaceRestrictedVerifier::new(Arc::new(review), allowed_namespaces)
+            .map_err(|e| e.to_string())?;
+        broker_cfg.sa_verifier = Some(Arc::new(restricted));
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -585,6 +726,80 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base_broker_args() -> Vec<&'static str> {
+        vec![
+            "--socket-dir",
+            "/s",
+            "--signer-socket",
+            "/sig",
+            "--signer-uid",
+            "1",
+            "--spool-dir",
+            "/sp",
+            "--metrics-addr",
+            "127.0.0.1:9",
+            "--deployment-id",
+            "d",
+            "--issuer-keys",
+            "/i",
+            "--node-keys",
+            "/n",
+        ]
+    }
+
+    fn parse_run(extra: &[&'static str]) -> Result<Box<BrokerCli>, String> {
+        let mut args = base_broker_args();
+        args.extend_from_slice(extra);
+        match parse_broker_args(args.into_iter(), Some("pod".to_owned()))? {
+            BrokerParse::Run(cli) => Ok(cli),
+            BrokerParse::Help => Err("help".to_owned()),
+        }
+    }
+
+    #[test]
+    fn broker_node_socket_defaults_outside_the_agent_socket_folder() {
+        let cli = parse_run(&[]).expect("parse");
+        assert_eq!(
+            cli.node_socket,
+            PathBuf::from("/run/keywarden-node/node.sock")
+        );
+        assert!(!cli.node_socket.starts_with("/run/keywarden/"));
+        assert!(!cli.require_sa_token);
+        assert!(!cli.enter_host_cgroup_ns);
+        let cli = parse_run(&["--node-socket", "/x/n.sock"]).expect("parse");
+        assert_eq!(cli.node_socket, PathBuf::from("/x/n.sock"));
+    }
+
+    #[test]
+    fn broker_sa_flags_are_validated() {
+        let cli = parse_run(&[
+            "--require-sa-token",
+            "--sa-audience",
+            "keywarden",
+            "--allowed-namespace",
+            "agents",
+            "--allowed-namespace",
+            "ci",
+        ])
+        .expect("parse");
+        assert!(cli.require_sa_token);
+        assert_eq!(cli.sa_audience.as_deref(), Some("keywarden"));
+        assert_eq!(cli.allowed_namespaces, ["agents", "ci"]);
+        assert!(parse_run(&["--require-sa-token"]).is_err());
+        assert!(parse_run(&["--require-sa-token", "--sa-audience", "a"]).is_err());
+        assert!(parse_run(&["--sa-audience", "a"]).is_err());
+        assert!(parse_run(&["--allowed-namespace", "ns"]).is_err());
+    }
+
+    #[test]
+    fn broker_parses_enter_host_cgroup_ns_flag() {
+        let cli = parse_run(&["--enter-host-cgroup-ns"]).expect("parse");
+        assert!(cli.enter_host_cgroup_ns);
+        assert!(run(["keywarden", "broker", "--help"].into_iter())
+            .expect("help")
+            .contains("--enter-host-cgroup-ns"));
+    }
 
     #[test]
     fn parses_known_roles() {

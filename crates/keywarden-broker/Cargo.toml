@@ -15,7 +15,7 @@ async-trait = "0.1"
 hex.workspace = true
 keywarden-signer = { path = "../keywarden-signer" }
 keywarden-token = { path = "../keywarden-token" }
-nix = { version = "0.32", default-features = false, features = ["socket"] }
+nix = { version = "0.32", default-features = false, features = ["sched", "socket"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rustix = { version = "1", features = ["event", "fs", "net", "param", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
