@@ -1,0 +1,591 @@
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::net::UnixListener;
+use std::sync::Arc;
+use std::thread;
+
+use keywarden_mcp::{
+    acp_manifest, escape_html, AccessKind, AccessRequest, AccessTarget, ApprovalCard,
+    ApprovalStatus, BrokerClient, InMemoryBrokerClient, McpConfig, McpServer, Metrics, RequestCard,
+    RevokeCard, RevokeRequest, SpoolStatus, StatusCard, UnixSocketBrokerClient, WebConfig,
+    WebServer, CARD_VERSION, MCP_PROTOCOL_VERSION,
+};
+use keywarden_token::GwsScope;
+use serde_json::{json, Value};
+
+fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect to test web server");
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    ));
+    stream
+        .write_all(req.as_bytes())
+        .expect("write request head");
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).expect("write request body");
+    }
+    stream.flush().expect("flush request");
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read HTTP response");
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .expect("HTTP response contains header separator");
+    let status_line = head.lines().next().expect("status line present");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code present")
+        .parse()
+        .expect("numeric status code");
+    (status, head.to_owned(), resp_body.to_owned())
+}
+
+#[test]
+fn mcp_stdio_round_trip_all_tools_and_access_kinds() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+    let server = McpServer::new(
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+        McpConfig {
+            base_url: Some("https://approvals.example".to_owned()),
+        },
+    );
+
+    let input_lines = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        // 1. ssh (pending RequestCard)
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "ssh",
+                    "nodes": ["node-a"],
+                    "minutes": 20,
+                    "reason": "Inspect host journal",
+                    "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"
+                }
+            }
+        }),
+        // 2. metrics-scrape (pending RequestCard)
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "metrics-scrape",
+                    "namespace": "observability",
+                    "minutes": 15,
+                    "reason": "Verify exporter labels"
+                }
+            }
+        }),
+        // 3. db-read (pending RequestCard)
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "db-read",
+                    "tenant": "billing",
+                    "minutes": 10,
+                    "reason": "Check migration row count"
+                }
+            }
+        }),
+        // 4. cloudwarden-secret (pending RequestCard)
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "cloudwarden-secret",
+                    "secret": "app/signing-key",
+                    "minutes": 5,
+                    "reason": "Rotate webhook secret"
+                }
+            }
+        }),
+        // 5. gws-token (granted immediately via approval_token -> StatusCard)
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "gws-token",
+                    "account": "ops@example.org",
+                    "scope": "readonly",
+                    "minutes": 15,
+                    "reason": "Read audit sheet",
+                    "approval_token": "v4.public.signed-token-placeholder"
+                }
+            }
+        }),
+        // Inspect ApprovalCard for req-0001
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {
+                "name": "keywarden_approval_card",
+                "arguments": { "request_id": "req-0001" }
+            }
+        }),
+        // Live status
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "keywarden_status", "arguments": {} }
+        }),
+        // Revoke all
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "keywarden_revoke", "arguments": { "grant_id": "all" } }
+        }),
+        // Invalid input (missing tenant for db-read)
+        json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "db-read",
+                    "minutes": 10,
+                    "reason": "Missing tenant"
+                }
+            }
+        }),
+        // Invalid input (unknown field)
+        json!({
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": {
+                "name": "keywarden_status",
+                "arguments": { "unexpected": true }
+            }
+        }),
+    ];
+
+    let mut wire_in = String::new();
+    for line in &input_lines {
+        wire_in.push_str(&serde_json::to_string(line).expect("serialize request"));
+        wire_in.push('\n');
+    }
+
+    let mut wire_out = Vec::new();
+    server
+        .serve_io(Cursor::new(wire_in.as_bytes()), &mut wire_out)
+        .expect("serve_io succeeds");
+
+    let responses: Vec<Value> = String::from_utf8(wire_out)
+        .expect("UTF-8 output")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid response JSON"))
+        .collect();
+
+    // 14 input lines, 1 notification -> 13 responses.
+    assert_eq!(responses.len(), 13);
+
+    // initialize
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(
+        responses[0]["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION
+    );
+
+    // ping
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"], json!({}));
+
+    // tools/list
+    let tools = responses[2]["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 4);
+
+    // ssh -> RequestCard with deep link
+    let ssh_card = &responses[3]["result"]["structuredContent"];
+    assert_eq!(ssh_card["card_version"], CARD_VERSION);
+    assert_eq!(ssh_card["card_type"], "keywarden.request");
+    assert_eq!(ssh_card["kind"], "ssh");
+    assert_eq!(
+        ssh_card["approval_url"],
+        "https://approvals.example/#request-req-0001"
+    );
+
+    // metrics-scrape, db-read, cloudwarden-secret -> RequestCard
+    assert_eq!(
+        responses[4]["result"]["structuredContent"]["kind"],
+        "metrics-scrape"
+    );
+    assert_eq!(
+        responses[5]["result"]["structuredContent"]["kind"],
+        "db-read"
+    );
+    assert_eq!(
+        responses[6]["result"]["structuredContent"]["kind"],
+        "cloudwarden-secret"
+    );
+
+    // gws-token with approval_token -> StatusCard with minted grant
+    let gws_card = &responses[7]["result"]["structuredContent"];
+    assert_eq!(gws_card["card_type"], "keywarden.status");
+    assert_eq!(gws_card["grants"].as_array().expect("grants").len(), 1);
+    assert_eq!(gws_card["grants"][0]["kind"], "gws-token");
+
+    // approval_card for req-0001
+    let approval_card = &responses[8]["result"]["structuredContent"];
+    assert_eq!(approval_card["card_type"], "keywarden.approval");
+    assert_eq!(approval_card["status"], "pending");
+    assert_eq!(
+        approval_card["actions"].as_array().expect("actions").len(),
+        2
+    );
+
+    // status
+    assert_eq!(
+        responses[9]["result"]["structuredContent"]["card_type"],
+        "keywarden.status"
+    );
+
+    // revoke
+    let revoke_card = &responses[10]["result"]["structuredContent"];
+    assert_eq!(revoke_card["card_type"], "keywarden.revoke");
+    assert_eq!(revoke_card["local_revoked"], true);
+    assert_eq!(revoke_card["revoked_grant_ids"], json!(["grant-0001"]));
+
+    // invalid inputs return isError: true
+    assert_eq!(responses[11]["result"]["isError"], true);
+    assert_eq!(responses[12]["result"]["isError"], true);
+
+    // Prometheus metrics recorded MCP calls and histogram
+    let prom = metrics.render_prometheus();
+    assert!(prom.contains("keywarden_mcp_tool_calls_total{tool=\"keywarden_request\",kind=\"ssh\",result=\"pending\"} 1"));
+    assert!(prom.contains("keywarden_mcp_tool_calls_total{tool=\"keywarden_request\",kind=\"gws-token\",result=\"granted\"} 1"));
+    assert!(prom.contains("keywarden_mcp_tool_duration_seconds_count{tool=\"keywarden_request\"}"));
+}
+
+#[test]
+fn acp_manifest_is_valid_and_complete() {
+    let manifest = acp_manifest();
+    assert_eq!(manifest["acp_schema_version"], 1);
+    assert_eq!(manifest["card_version"], CARD_VERSION);
+    assert_eq!(manifest["name"], "keywarden-mcp");
+
+    let kinds: Vec<&str> = manifest["access_kinds"]
+        .as_array()
+        .expect("access_kinds array")
+        .iter()
+        .map(|v| v.as_str().expect("kind string"))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "ssh",
+            "metrics-scrape",
+            "db-read",
+            "cloudwarden-secret",
+            "gws-token"
+        ]
+    );
+
+    let tools = manifest["tools"].as_array().expect("tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "keywarden_request",
+            "keywarden_status",
+            "keywarden_revoke",
+            "keywarden_approval_card"
+        ]
+    );
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+}
+
+#[test]
+fn card_schemas_and_html_escaping_prevent_xss() {
+    let broker = InMemoryBrokerClient::new();
+    let outcome = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::CloudwardenSecret,
+            pod: Some("agent-<script>alert(1)</script>".to_owned()),
+            session: Some("sess-\"quoted\"".to_owned()),
+            target: AccessTarget {
+                secret: Some("app/secret'&<>".to_owned()),
+                ..AccessTarget::default()
+            },
+            minutes: 10,
+            reason: "Rotate <img src=x onerror=alert(1)> key".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+        })
+        .expect("request succeeds");
+
+    let pending = match outcome {
+        keywarden_mcp::AccessRequestOutcome::Pending { request } => request,
+        keywarden_mcp::AccessRequestOutcome::Granted { .. } => panic!("expected pending"),
+    };
+
+    let req_card = RequestCard::from_pending(&pending, None);
+    let app_card = ApprovalCard::from_pending(&pending, None);
+    assert_eq!(req_card.card_version, CARD_VERSION);
+    assert_eq!(app_card.card_version, CARD_VERSION);
+    assert_eq!(app_card.status, ApprovalStatus::Pending);
+    assert!(req_card.render_markdown().contains("cloudwarden-secret"));
+    assert!(app_card.render_markdown().contains("Allow / Deny"));
+
+    // HTML escaping neutralizes all active characters.
+    let escaped = escape_html("<script>alert(\"x\" & 'y')</script>");
+    assert_eq!(
+        escaped,
+        "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
+    );
+
+    // Offline revocation works even when database is down.
+    broker.set_auto_approve(true);
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::GwsToken,
+            pod: None,
+            session: None,
+            target: AccessTarget {
+                account: Some("ops@example.org".to_owned()),
+                scope: Some(GwsScope::ReadOnly),
+                ..AccessTarget::default()
+            },
+            minutes: 10,
+            reason: "Read sheet".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+        })
+        .expect("auto-approved grant succeeds");
+    broker.set_db_down(true);
+
+    let revoke_res = broker
+        .revoke(&RevokeRequest::default())
+        .expect("revoke succeeds while DB is down");
+    let revoke_card = RevokeCard::from_revoke_result(&revoke_res);
+    assert_eq!(revoke_card.card_version, CARD_VERSION);
+    assert!(revoke_card.local_revoked);
+    assert_eq!(revoke_card.spool_status, SpoolStatus::SpooledOffline);
+    assert_eq!(revoke_card.revoked_grant_ids.len(), 1);
+    assert!(revoke_card.render_markdown().contains("spooled_offline"));
+
+    let status_card = StatusCard::from_broker_status(&broker.status(None).expect("status ok"));
+    assert!(status_card.grants.is_empty());
+}
+
+#[test]
+fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+
+    // Seed two pending requests: one to approve, one to deny.
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: Some("agent-1".to_owned()),
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 30,
+            reason: "Check disk usage".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+        })
+        .expect("seed req-0001");
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::DbRead,
+            pod: Some("agent-1".to_owned()),
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                tenant: Some("analytics".to_owned()),
+                ..AccessTarget::default()
+            },
+            minutes: 15,
+            reason: "Run read query".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+        })
+        .expect("seed req-0002");
+
+    let server = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            base_url: None,
+        },
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+    )
+    .expect("bind ephemeral port");
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+
+    // 1. GET / returns embedded HTML with security headers and no external CDN references.
+    let (status, head, html) = send_http(addr, "GET", "/", &[], None);
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Security-Policy:"));
+    assert!(head.contains("X-Frame-Options: DENY"));
+    assert!(head.contains("X-Content-Type-Options: nosniff"));
+    assert!(html.contains("Keywarden Access Cards"));
+    assert!(!html.contains("https://"));
+
+    // 2. GET /healthz
+    let (status, _, health_body) = send_http(addr, "GET", "/healthz", &[], None);
+    assert_eq!(status, 200);
+    let health_json: Value = serde_json::from_str(&health_body).expect("healthz JSON");
+    assert_eq!(health_json["status"], "ok");
+
+    // 3. GET /api/cards
+    let (status, _, cards_body) = send_http(addr, "GET", "/api/cards", &[], None);
+    assert_eq!(status, 200);
+    let cards_json: Value = serde_json::from_str(&cards_body).expect("cards JSON");
+    assert_eq!(cards_json["card_version"], CARD_VERSION);
+    assert_eq!(
+        cards_json["approvals"].as_array().expect("approvals").len(),
+        2
+    );
+
+    // 4. Cross-origin POST is rejected with 403 Forbidden (Origin mismatch).
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[("Origin", "https://attacker.example")],
+        Some(r#"{"approver":"owner","minutes":10}"#),
+    );
+    assert_eq!(status, 403);
+
+    // 5. Cross-site POST is rejected with 403 Forbidden (Sec-Fetch-Site).
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/deny",
+        &[("Sec-Fetch-Site", "cross-site")],
+        Some(r#"{"approver":"owner"}"#),
+    );
+    assert_eq!(status, 403);
+
+    // 6. Same-origin POST approve succeeds with capped duration.
+    let same_origin = format!("http://{addr}");
+    let (status, _, approve_body) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[("Origin", &same_origin), ("Sec-Fetch-Site", "same-origin")],
+        Some(r#"{"approver":"owner","minutes":15}"#),
+    );
+    assert_eq!(status, 200);
+    let approve_json: Value = serde_json::from_str(&approve_body).expect("approve JSON");
+    assert_eq!(approve_json["card"]["status"], "approved");
+    assert_eq!(approve_json["card"]["duration_cap_minutes"], 15);
+    let grant_id = approve_json["grant"]["grant_id"]
+        .as_str()
+        .expect("minted grant_id")
+        .to_owned();
+
+    // 7. Same-origin POST deny succeeds.
+    let (status, _, deny_body) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0002/deny",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner","reason":"not needed"}"#),
+    );
+    assert_eq!(status, 200);
+    let deny_json: Value = serde_json::from_str(&deny_body).expect("deny JSON");
+    assert_eq!(deny_json["card"]["status"], "denied");
+
+    // 8. Same-origin POST revoke succeeds.
+    let revoke_path = format!("/api/grants/{grant_id}/revoke");
+    let (status, _, revoke_body) = send_http(
+        addr,
+        "POST",
+        &revoke_path,
+        &[("Origin", &same_origin)],
+        Some("{}"),
+    );
+    assert_eq!(status, 200);
+    let revoke_json: Value = serde_json::from_str(&revoke_body).expect("revoke JSON");
+    assert_eq!(revoke_json["card"]["local_revoked"], true);
+    assert_eq!(revoke_json["card"]["revoked_grant_ids"], json!([grant_id]));
+
+    // 9. GET /metrics exports Prometheus counters.
+    let (status, _, metrics_body) = send_http(addr, "GET", "/metrics", &[], None);
+    assert_eq!(status, 200);
+    assert!(metrics_body.contains("keywarden_web_requests_total{route=\"/\",status=\"200\"} 1"));
+    assert!(metrics_body
+        .contains("keywarden_web_card_actions_total{action=\"approve\",result=\"forbidden\"} 1"));
+    assert!(metrics_body
+        .contains("keywarden_web_card_actions_total{action=\"approve\",result=\"ok\"} 1"));
+    assert!(
+        metrics_body.contains("keywarden_web_card_actions_total{action=\"deny\",result=\"ok\"} 1")
+    );
+    assert!(metrics_body
+        .contains("keywarden_web_card_actions_total{action=\"revoke\",result=\"ok\"} 1"));
+
+    handle.shutdown();
+}
+
+#[test]
+fn unix_socket_broker_client_round_trip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("keywarden.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+    let server_thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        reader.read_line(&mut line).expect("read rpc line");
+        let req: Value = serde_json::from_str(&line).expect("parse rpc request");
+        assert_eq!(req["op"], "status");
+
+        let resp = json!({
+            "ok": true,
+            "result": {
+                "grants": [],
+                "broker_health": { "healthy": true, "detail": "ok" },
+                "signer_health": { "healthy": true, "detail": "ok" },
+                "attested_nodes": ["node-a"]
+            }
+        });
+        let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
+        writeln!(stream, "{encoded}").expect("write rpc response");
+        stream.flush().expect("flush rpc response");
+    });
+
+    let client = UnixSocketBrokerClient::new(&sock_path);
+    let status = client
+        .status(Some("sess-unix"))
+        .expect("status over unix socket");
+    assert!(status.broker_health.healthy);
+    assert_eq!(status.attested_nodes, vec!["node-a"]);
+
+    server_thread.join().expect("server thread exits cleanly");
+}
