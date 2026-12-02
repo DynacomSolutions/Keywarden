@@ -1,0 +1,33 @@
+[package]
+name = "keywarden-issuer"
+description = "Owner break-glass CLI and encrypted signing key issuer for Keywarden approval tokens"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = { version = "0.5", features = ["zeroize"] }
+base64.workspace = true
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+getrandom = "0.2"
+hex.workspace = true
+keywarden-token = { path = "../keywarden-token" }
+rpassword = "7"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

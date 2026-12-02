@@ -4,6 +4,7 @@ members = [
     "crates/keywarden-token",
     "crates/keywarden",
     "crates/keywarden-mcp",
+    "crates/keywarden-issuer",
 ]
 
 [workspace.package]
