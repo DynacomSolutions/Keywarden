@@ -382,6 +382,20 @@ impl BrokerService {
         Ok(healthz.ca_fingerprint)
     }
 
+    /// Calls only the signer `healthz` RPC. Never touches the store.
+    pub async fn signer_health_check(&self) -> Result<String, BrokerError> {
+        match self.signer.healthz().await {
+            Ok(h) => {
+                self.metrics.record_signer_call("healthz", "ok");
+                Ok(h.ca_fingerprint)
+            }
+            Err(e) => {
+                self.metrics.record_signer_call("healthz", "error");
+                Err(e)
+            }
+        }
+    }
+
     /// Renders combined broker and scraped signer Prometheus metrics.
     pub async fn render_metrics(&self) -> String {
         let now = self.now();
