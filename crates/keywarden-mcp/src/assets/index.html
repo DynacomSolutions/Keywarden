@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keywarden Access Cards</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <h1>Keywarden Access Cards</h1>
+      <div class="topbar-actions">
+        <button id="refresh-btn" type="button" class="btn btn-secondary">Refresh</button>
+        <button id="revoke-all-btn" type="button" class="btn btn-danger">Revoke all grants</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+    <section class="panel" aria-labelledby="status-heading">
+      <h2 id="status-heading">Broker Status</h2>
+      <div id="health-row" class="health-row"></div>
+      <div id="nodes-row" class="meta-line"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="approvals-heading">
+      <h2 id="approvals-heading">Approval Cards</h2>
+      <div id="approvals-list" class="card-grid"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="grants-heading">
+      <h2 id="grants-heading">Active Grants</h2>
+      <div id="grants-list" class="card-grid"></div>
+    </section>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

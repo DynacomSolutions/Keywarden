@@ -1,0 +1,1179 @@
+//! Broker client abstraction, Unix domain socket RPC client and in-memory test broker.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use keywarden_token::{format_utc_rfc3339, parse_utc_rfc3339, GwsScope, DEFAULT_MAX_GRANT_MINUTES};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use time::{Duration as TimeDuration, OffsetDateTime};
+
+/// Default path for the node-local Keywarden broker Unix socket.
+pub const DEFAULT_SOCKET_PATH: &str = "/run/keywarden/keywarden.sock";
+
+/// Maximum line size (in bytes) accepted from the broker Unix socket.
+const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+
+/// Default socket read and write timeout for broker RPC calls.
+const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Supported access kinds that any agent may request and an owner may approve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AccessKind {
+    /// Short-lived OpenSSH certificate access to one or more attested nodes.
+    #[serde(rename = "ssh")]
+    Ssh,
+    /// Short-lived metrics scrape access for a namespace (and optional nodes).
+    #[serde(rename = "metrics-scrape")]
+    MetricsScrape,
+    /// Short-lived read-only PostgreSQL access for one tenant database.
+    #[serde(rename = "db-read")]
+    DbRead,
+    /// Short-lived secret delivery from Cloudwarden.
+    #[serde(rename = "cloudwarden-secret")]
+    CloudwardenSecret,
+    /// Short-lived Google Workspace access token for one account and scope.
+    #[serde(rename = "gws-token")]
+    GwsToken,
+}
+
+impl AccessKind {
+    /// All access kinds supported by `keywarden-mcp`.
+    pub const ALL: &'static [Self] = &[
+        Self::Ssh,
+        Self::MetricsScrape,
+        Self::DbRead,
+        Self::CloudwardenSecret,
+        Self::GwsToken,
+    ];
+
+    /// Returns the wire string name of this access kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::MetricsScrape => "metrics-scrape",
+            Self::DbRead => "db-read",
+            Self::CloudwardenSecret => "cloudwarden-secret",
+            Self::GwsToken => "gws-token",
+        }
+    }
+
+    /// Returns a concise risk summary for approval and request cards.
+    #[must_use]
+    pub const fn default_risk_summary(self) -> &'static str {
+        match self {
+            Self::Ssh => "Interactive shell access on selected attested cluster nodes.",
+            Self::MetricsScrape => "Read-only metrics scrape access inside the target namespace.",
+            Self::DbRead => "Time-limited read-only PostgreSQL access to the target tenant.",
+            Self::CloudwardenSecret => {
+                "One-time delivery of the named Cloudwarden secret for this session."
+            }
+            Self::GwsToken => "Time-limited Google Workspace API token for the target account.",
+        }
+    }
+}
+
+impl fmt::Display for AccessKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Target parameters for an access request or active grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessTarget {
+    /// Target nodes (required for `ssh`; optional for `metrics-scrape`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<String>>,
+    /// Target namespace (required for `metrics-scrape`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Target database tenant (required for `db-read`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// Target secret reference (required for `cloudwarden-secret`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Target Google Workspace account (required for `gws-token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Target Google Workspace scope (required for `gws-token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<GwsScope>,
+}
+
+impl AccessTarget {
+    /// Formats a short human-readable summary of the target.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref nodes) = self.nodes {
+            if !nodes.is_empty() {
+                parts.push(format!("nodes={}", nodes.join(",")));
+            }
+        }
+        if let Some(ref ns) = self.namespace {
+            parts.push(format!("namespace={ns}"));
+        }
+        if let Some(ref tenant) = self.tenant {
+            parts.push(format!("tenant={tenant}"));
+        }
+        if let Some(ref secret) = self.secret {
+            parts.push(format!("secret={secret}"));
+        }
+        if let Some(ref account) = self.account {
+            parts.push(format!("account={account}"));
+        }
+        if let Some(scope) = self.scope {
+            let scope_str = match scope {
+                GwsScope::ReadOnly => "readonly",
+                GwsScope::ReadWrite => "readwrite",
+            };
+            parts.push(format!("scope={scope_str}"));
+        }
+        if parts.is_empty() {
+            "(unspecified)".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Request sent to the broker to obtain short-lived access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessRequest {
+    /// Requested access kind.
+    pub kind: AccessKind,
+    /// Calling pod identifier, if supplied by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    /// Calling session identifier, if supplied by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Target parameters matching `kind`.
+    pub target: AccessTarget,
+    /// Requested grant duration in minutes (1..=60).
+    pub minutes: u32,
+    /// Human-readable reason shown to the owner on the approval card.
+    pub reason: String,
+    /// Optional signed PASETO v4.public approval token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+    /// Optional OpenSSH Ed25519 public key for `ssh` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_public_key: Option<String>,
+}
+
+impl AccessRequest {
+    /// Validates target fields, duration bounds and reason.
+    pub fn validate(&self) -> Result<(), BrokerError> {
+        if self.minutes == 0 || self.minutes > DEFAULT_MAX_GRANT_MINUTES {
+            return Err(BrokerError::InvalidRequest(format!(
+                "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
+            )));
+        }
+        if !is_non_empty_trimmed(&self.reason) {
+            return Err(BrokerError::InvalidRequest(
+                "reason must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if let Some(ref pod) = self.pod {
+            if !is_non_empty_trimmed(pod) {
+                return Err(BrokerError::InvalidRequest(
+                    "pod must be non-empty and trimmed when set".to_owned(),
+                ));
+            }
+        }
+        if let Some(ref session) = self.session {
+            if !is_non_empty_trimmed(session) {
+                return Err(BrokerError::InvalidRequest(
+                    "session must be non-empty and trimmed when set".to_owned(),
+                ));
+            }
+        }
+        if let Some(ref token) = self.approval_token {
+            if !is_non_empty_trimmed(token) {
+                return Err(BrokerError::InvalidRequest(
+                    "approval_token must be non-empty and trimmed when set".to_owned(),
+                ));
+            }
+        }
+        if let Some(ref pubkey) = self.ssh_public_key {
+            if self.kind != AccessKind::Ssh {
+                return Err(BrokerError::InvalidRequest(
+                    "ssh_public_key is only valid for ssh requests".to_owned(),
+                ));
+            }
+            if !is_non_empty_trimmed(pubkey) {
+                return Err(BrokerError::InvalidRequest(
+                    "ssh_public_key must be non-empty and trimmed when set".to_owned(),
+                ));
+            }
+        }
+
+        match self.kind {
+            AccessKind::Ssh => {
+                if self.target.namespace.is_some()
+                    || self.target.tenant.is_some()
+                    || self.target.secret.is_some()
+                    || self.target.account.is_some()
+                    || self.target.scope.is_some()
+                {
+                    return Err(BrokerError::InvalidRequest(
+                        "ssh request only accepts nodes target".to_owned(),
+                    ));
+                }
+                let nodes = self.target.nodes.as_ref().ok_or_else(|| {
+                    BrokerError::InvalidRequest("ssh request requires nodes".to_owned())
+                })?;
+                validate_nodes(nodes)?;
+            }
+            AccessKind::MetricsScrape => {
+                if self.target.tenant.is_some()
+                    || self.target.secret.is_some()
+                    || self.target.account.is_some()
+                    || self.target.scope.is_some()
+                {
+                    return Err(BrokerError::InvalidRequest(
+                        "metrics-scrape request only accepts namespace and optional nodes"
+                            .to_owned(),
+                    ));
+                }
+                let ns = self.target.namespace.as_deref().ok_or_else(|| {
+                    BrokerError::InvalidRequest(
+                        "metrics-scrape request requires namespace".to_owned(),
+                    )
+                })?;
+                if !is_non_empty_trimmed(ns) {
+                    return Err(BrokerError::InvalidRequest(
+                        "namespace must be non-empty and trimmed".to_owned(),
+                    ));
+                }
+                if let Some(ref nodes) = self.target.nodes {
+                    validate_nodes(nodes)?;
+                }
+            }
+            AccessKind::DbRead => {
+                if self.target.nodes.is_some()
+                    || self.target.namespace.is_some()
+                    || self.target.secret.is_some()
+                    || self.target.account.is_some()
+                    || self.target.scope.is_some()
+                {
+                    return Err(BrokerError::InvalidRequest(
+                        "db-read request only accepts tenant target".to_owned(),
+                    ));
+                }
+                let tenant = self.target.tenant.as_deref().ok_or_else(|| {
+                    BrokerError::InvalidRequest("db-read request requires tenant".to_owned())
+                })?;
+                if !is_non_empty_trimmed(tenant) {
+                    return Err(BrokerError::InvalidRequest(
+                        "tenant must be non-empty and trimmed".to_owned(),
+                    ));
+                }
+            }
+            AccessKind::CloudwardenSecret => {
+                if self.target.nodes.is_some()
+                    || self.target.namespace.is_some()
+                    || self.target.tenant.is_some()
+                    || self.target.account.is_some()
+                    || self.target.scope.is_some()
+                {
+                    return Err(BrokerError::InvalidRequest(
+                        "cloudwarden-secret request only accepts secret target".to_owned(),
+                    ));
+                }
+                let secret = self.target.secret.as_deref().ok_or_else(|| {
+                    BrokerError::InvalidRequest(
+                        "cloudwarden-secret request requires secret".to_owned(),
+                    )
+                })?;
+                if !is_non_empty_trimmed(secret) {
+                    return Err(BrokerError::InvalidRequest(
+                        "secret must be non-empty and trimmed".to_owned(),
+                    ));
+                }
+            }
+            AccessKind::GwsToken => {
+                if self.target.nodes.is_some()
+                    || self.target.namespace.is_some()
+                    || self.target.tenant.is_some()
+                    || self.target.secret.is_some()
+                {
+                    return Err(BrokerError::InvalidRequest(
+                        "gws-token request only accepts account and scope".to_owned(),
+                    ));
+                }
+                let account = self.target.account.as_deref().ok_or_else(|| {
+                    BrokerError::InvalidRequest("gws-token request requires account".to_owned())
+                })?;
+                if !is_non_empty_trimmed(account) {
+                    return Err(BrokerError::InvalidRequest(
+                        "account must be non-empty and trimmed".to_owned(),
+                    ));
+                }
+                if self.target.scope.is_none() {
+                    return Err(BrokerError::InvalidRequest(
+                        "gws-token request requires scope (readonly or readwrite)".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Lifecycle state of an owner approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+impl ApprovalStatus {
+    /// Returns the wire string name of this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// Health summary of a daemon component (`broker` or `signer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentHealth {
+    pub healthy: bool,
+    pub detail: String,
+}
+
+/// Active access grant returned by the broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveGrant {
+    pub grant_id: String,
+    pub kind: AccessKind,
+    pub pod: String,
+    pub session: String,
+    pub target: AccessTarget,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub remaining_seconds: u64,
+    pub issuer: String,
+    pub approver: String,
+}
+
+/// Broker status snapshot for a calling pod or session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerStatus {
+    pub grants: Vec<ActiveGrant>,
+    pub broker_health: ComponentHealth,
+    pub signer_health: ComponentHealth,
+    pub attested_nodes: Vec<String>,
+}
+
+/// Pending approval request tracked by the broker or card bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRequest {
+    pub request_id: String,
+    pub kind: AccessKind,
+    pub pod: String,
+    pub session: String,
+    pub target: AccessTarget,
+    pub requested_minutes: u32,
+    pub duration_cap_minutes: u32,
+    pub reason: String,
+    pub risk_summary: String,
+    pub status: ApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver: Option<String>,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+/// Outcome of calling `request_access` on the broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum AccessRequestOutcome {
+    /// Request awaits owner approval via an approval card.
+    Pending { request: PendingRequest },
+    /// Grant was minted immediately (auto-approved or presented with a valid token).
+    Granted {
+        grant: ActiveGrant,
+        status: BrokerStatus,
+    },
+}
+
+/// Request to revoke one grant or all grants for the calling pod or session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeRequest {
+    /// Specific grant ID to revoke, or `None` to revoke all grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    /// Optional session scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Optional human-readable reason for the audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Spool state reported by the broker after a revocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpoolStatus {
+    /// Revocation tombstone was persisted to the central store immediately.
+    Synced,
+    /// Central store or approval service was unreachable; tombstone was spooled locally.
+    SpooledOffline,
+    /// No active grant matched; local revocation succeeded idempotently.
+    NotNeeded,
+}
+
+impl SpoolStatus {
+    /// Returns the wire string name of this spool status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::SpooledOffline => "spooled_offline",
+            Self::NotNeeded => "not_needed",
+        }
+    }
+}
+
+/// Result of a revoke call (always succeeds locally even when the database is down).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeResult {
+    pub revoked_grant_ids: Vec<String>,
+    pub local_revoked: bool,
+    pub spool_status: SpoolStatus,
+    pub message: String,
+}
+
+/// Owner approval decision sent to the broker bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovePendingRequest {
+    pub request_id: String,
+    pub approver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+}
+
+/// Owner denial decision sent to the broker bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenyPendingRequest {
+    pub request_id: String,
+    pub approver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of approving or denying a pending request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecisionResult {
+    pub request: PendingRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<ActiveGrant>,
+}
+
+/// Errors returned by a [`BrokerClient`] implementation.
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("broker transport error: {0}")]
+    Transport(String),
+    #[error("broker protocol error: {0}")]
+    Protocol(String),
+    #[error("broker returned error ({code}): {message}")]
+    Remote { code: String, message: String },
+}
+
+/// Interface to the local Keywarden broker daemon.
+pub trait BrokerClient: Send + Sync + fmt::Debug {
+    /// Returns live active grants, component health and attested nodes.
+    fn status(&self, session: Option<&str>) -> Result<BrokerStatus, BrokerError>;
+
+    /// Submits an access request for any supported [`AccessKind`].
+    fn request_access(&self, req: &AccessRequest) -> Result<AccessRequestOutcome, BrokerError>;
+
+    /// Revokes one grant or all grants without requiring owner approval.
+    fn revoke(&self, req: &RevokeRequest) -> Result<RevokeResult, BrokerError>;
+
+    /// Lists pending and recent approval requests for the card UI bridge.
+    fn list_pending(&self) -> Result<Vec<PendingRequest>, BrokerError>;
+
+    /// Looks up one approval request by ID.
+    fn get_pending(&self, request_id: &str) -> Result<Option<PendingRequest>, BrokerError>;
+
+    /// Approves a pending request and mints the corresponding grant.
+    fn approve_pending(
+        &self,
+        req: &ApprovePendingRequest,
+    ) -> Result<ApprovalDecisionResult, BrokerError>;
+
+    /// Denies a pending request.
+    fn deny_pending(&self, req: &DenyPendingRequest)
+        -> Result<ApprovalDecisionResult, BrokerError>;
+}
+
+/// Line-delimited JSON RPC client talking to the local Keywarden broker Unix socket.
+#[derive(Debug, Clone)]
+pub struct UnixSocketBrokerClient {
+    socket_path: PathBuf,
+    timeout: Duration,
+}
+
+#[derive(Debug, Serialize)]
+struct RpcRequest<'a, P: Serialize> {
+    op: &'a str,
+    params: P,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcErrorBody {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcResponse<T> {
+    ok: bool,
+    result: Option<T>,
+    error: Option<RpcErrorBody>,
+}
+
+impl UnixSocketBrokerClient {
+    /// Creates a client bound to `socket_path` with the default timeout.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            timeout: DEFAULT_SOCKET_TIMEOUT,
+        }
+    }
+
+    /// Overrides the read and write timeout for socket calls.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Returns the configured Unix socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    fn call<P, R>(&self, op: &str, params: P) -> Result<R, BrokerError>
+    where
+        P: Serialize,
+        R: for<'de> Deserialize<'de>,
+    {
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+            BrokerError::Transport(format!(
+                "failed to connect to broker socket {}: {e}",
+                self.socket_path.display()
+            ))
+        })?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|e| BrokerError::Transport(format!("failed to set read timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|e| BrokerError::Transport(format!("failed to set write timeout: {e}")))?;
+
+        let payload = serde_json::to_vec(&RpcRequest { op, params })
+            .map_err(|e| BrokerError::Protocol(format!("failed to serialize RPC request: {e}")))?;
+        stream
+            .write_all(&payload)
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush())
+            .map_err(|e| BrokerError::Transport(format!("failed to write RPC request: {e}")))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        let bytes_read = read_bounded_line(&mut reader, &mut line, MAX_RPC_LINE_BYTES)?;
+        if bytes_read == 0 {
+            return Err(BrokerError::Transport(
+                "broker closed connection before sending a response".to_owned(),
+            ));
+        }
+
+        let response: RpcResponse<R> = serde_json::from_slice(&line)
+            .map_err(|e| BrokerError::Protocol(format!("invalid broker RPC response JSON: {e}")))?;
+        if response.ok {
+            response.result.ok_or_else(|| {
+                BrokerError::Protocol("broker response had ok=true without result".to_owned())
+            })
+        } else if let Some(err) = response.error {
+            match err.code.as_str() {
+                "invalid_request" => Err(BrokerError::InvalidRequest(err.message)),
+                "not_found" => Err(BrokerError::NotFound(err.message)),
+                "conflict" => Err(BrokerError::Conflict(err.message)),
+                _ => Err(BrokerError::Remote {
+                    code: err.code,
+                    message: err.message,
+                }),
+            }
+        } else {
+            Err(BrokerError::Protocol(
+                "broker response had ok=false without error".to_owned(),
+            ))
+        }
+    }
+}
+
+impl BrokerClient for UnixSocketBrokerClient {
+    fn status(&self, session: Option<&str>) -> Result<BrokerStatus, BrokerError> {
+        #[derive(Serialize)]
+        struct Params<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            session: Option<&'a str>,
+        }
+        self.call("status", Params { session })
+    }
+
+    fn request_access(&self, req: &AccessRequest) -> Result<AccessRequestOutcome, BrokerError> {
+        req.validate()?;
+        self.call("request_access", req)
+    }
+
+    fn revoke(&self, req: &RevokeRequest) -> Result<RevokeResult, BrokerError> {
+        self.call("revoke", req)
+    }
+
+    fn list_pending(&self) -> Result<Vec<PendingRequest>, BrokerError> {
+        self.call("list_pending", serde_json::json!({}))
+    }
+
+    fn get_pending(&self, request_id: &str) -> Result<Option<PendingRequest>, BrokerError> {
+        if !is_non_empty_trimmed(request_id) {
+            return Err(BrokerError::InvalidRequest(
+                "request_id must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        #[derive(Serialize)]
+        struct Params<'a> {
+            request_id: &'a str,
+        }
+        self.call("get_pending", Params { request_id })
+    }
+
+    fn approve_pending(
+        &self,
+        req: &ApprovePendingRequest,
+    ) -> Result<ApprovalDecisionResult, BrokerError> {
+        validate_approve_request(req)?;
+        self.call("approve_pending", req)
+    }
+
+    fn deny_pending(
+        &self,
+        req: &DenyPendingRequest,
+    ) -> Result<ApprovalDecisionResult, BrokerError> {
+        validate_deny_request(req)?;
+        self.call("deny_pending", req)
+    }
+}
+
+/// Deterministic in-memory broker client for unit and integration tests.
+#[derive(Debug)]
+pub struct InMemoryBrokerClient {
+    state: Mutex<InMemoryState>,
+}
+
+#[derive(Debug)]
+struct InMemoryState {
+    default_pod: String,
+    default_session: String,
+    auto_approve: bool,
+    db_down: bool,
+    broker_health: ComponentHealth,
+    signer_health: ComponentHealth,
+    attested_nodes: Vec<String>,
+    now: OffsetDateTime,
+    next_request_seq: u64,
+    next_grant_seq: u64,
+    pending: Vec<PendingRequest>,
+    grants: Vec<ActiveGrant>,
+}
+
+impl Default for InMemoryBrokerClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemoryBrokerClient {
+    /// Creates an in-memory broker with healthy defaults and sample attested nodes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(InMemoryState {
+                default_pod: "agent-pod-01".to_owned(),
+                default_session: "session-01".to_owned(),
+                auto_approve: false,
+                db_down: false,
+                broker_health: ComponentHealth {
+                    healthy: true,
+                    detail: "broker ready".to_owned(),
+                },
+                signer_health: ComponentHealth {
+                    healthy: true,
+                    detail: "signer ready".to_owned(),
+                },
+                attested_nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
+                now: OffsetDateTime::from_unix_timestamp(1_796_200_000)
+                    .expect("valid fixed timestamp"),
+                next_request_seq: 1,
+                next_grant_seq: 1,
+                pending: Vec::new(),
+                grants: Vec::new(),
+            }),
+        }
+    }
+
+    /// Configures whether requests without an approval token are auto-approved.
+    pub fn set_auto_approve(&self, auto_approve: bool) {
+        self.state
+            .lock()
+            .expect("in-memory broker lock poisoned")
+            .auto_approve = auto_approve;
+    }
+
+    /// Simulates a central database outage to verify offline local revocation and spooling.
+    pub fn set_db_down(&self, db_down: bool) {
+        self.state
+            .lock()
+            .expect("in-memory broker lock poisoned")
+            .db_down = db_down;
+    }
+
+    /// Replaces the attested node list.
+    pub fn set_attested_nodes(&self, nodes: Vec<String>) {
+        self.state
+            .lock()
+            .expect("in-memory broker lock poisoned")
+            .attested_nodes = nodes;
+    }
+
+    /// Sets the deterministic clock used for issued and expiry timestamps.
+    pub fn set_now(&self, now: OffsetDateTime) {
+        self.state
+            .lock()
+            .expect("in-memory broker lock poisoned")
+            .now = now;
+    }
+
+    fn build_status(state: &InMemoryState, session: Option<&str>) -> BrokerStatus {
+        let grants = state
+            .grants
+            .iter()
+            .filter(|g| session.is_none_or(|s| g.session == s))
+            .cloned()
+            .collect();
+        BrokerStatus {
+            grants,
+            broker_health: state.broker_health.clone(),
+            signer_health: state.signer_health.clone(),
+            attested_nodes: state.attested_nodes.clone(),
+        }
+    }
+
+    fn mint_grant(
+        state: &mut InMemoryState,
+        params: MintGrantParams,
+    ) -> Result<ActiveGrant, BrokerError> {
+        let grant_id = format!("grant-{:04}", state.next_grant_seq);
+        state.next_grant_seq += 1;
+
+        let issued_at = format_utc_rfc3339(state.now)
+            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+        let duration_secs = i64::from(params.minutes) * 60;
+        let expires_dt = state.now + TimeDuration::seconds(duration_secs);
+        let expires_at = format_utc_rfc3339(expires_dt)
+            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+        let remaining_seconds = u64::from(params.minutes) * 60;
+
+        let grant = ActiveGrant {
+            grant_id,
+            kind: params.kind,
+            pod: params.pod,
+            session: params.session,
+            target: params.target,
+            issued_at,
+            expires_at,
+            remaining_seconds,
+            issuer: params.issuer,
+            approver: params.approver,
+        };
+        state.grants.push(grant.clone());
+        Ok(grant)
+    }
+}
+
+struct MintGrantParams {
+    kind: AccessKind,
+    pod: String,
+    session: String,
+    target: AccessTarget,
+    minutes: u32,
+    issuer: String,
+    approver: String,
+}
+
+impl BrokerClient for InMemoryBrokerClient {
+    fn status(&self, session: Option<&str>) -> Result<BrokerStatus, BrokerError> {
+        let guard = self.state.lock().expect("in-memory broker lock poisoned");
+        Ok(Self::build_status(&guard, session))
+    }
+
+    fn request_access(&self, req: &AccessRequest) -> Result<AccessRequestOutcome, BrokerError> {
+        req.validate()?;
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        if guard.db_down {
+            return Err(BrokerError::Remote {
+                code: "unavailable".to_owned(),
+                message: "database unavailable; new grants fail closed".to_owned(),
+            });
+        }
+
+        let pod = req.pod.clone().unwrap_or_else(|| guard.default_pod.clone());
+        let session = req
+            .session
+            .clone()
+            .unwrap_or_else(|| guard.default_session.clone());
+
+        if req.approval_token.is_some() || guard.auto_approve {
+            let issuer = if req.approval_token.is_some() {
+                "signed-approval-token".to_owned()
+            } else {
+                "auto-approve".to_owned()
+            };
+            let approver = if req.approval_token.is_some() {
+                "owner".to_owned()
+            } else {
+                "policy".to_owned()
+            };
+            let grant = Self::mint_grant(
+                &mut guard,
+                MintGrantParams {
+                    kind: req.kind,
+                    pod,
+                    session: session.clone(),
+                    target: req.target.clone(),
+                    minutes: req.minutes,
+                    issuer,
+                    approver,
+                },
+            )?;
+            let status = Self::build_status(&guard, Some(&session));
+            return Ok(AccessRequestOutcome::Granted { grant, status });
+        }
+
+        let request_id = format!("req-{:04}", guard.next_request_seq);
+        guard.next_request_seq += 1;
+        let created_at = format_utc_rfc3339(guard.now)
+            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+        let expires_at = format_utc_rfc3339(guard.now + TimeDuration::minutes(10))
+            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+
+        let pending = PendingRequest {
+            request_id,
+            kind: req.kind,
+            pod,
+            session,
+            target: req.target.clone(),
+            requested_minutes: req.minutes,
+            duration_cap_minutes: req.minutes.min(DEFAULT_MAX_GRANT_MINUTES),
+            reason: req.reason.clone(),
+            risk_summary: req.kind.default_risk_summary().to_owned(),
+            status: ApprovalStatus::Pending,
+            approver: None,
+            created_at,
+            expires_at,
+        };
+        guard.pending.push(pending.clone());
+        Ok(AccessRequestOutcome::Pending { request: pending })
+    }
+
+    fn revoke(&self, req: &RevokeRequest) -> Result<RevokeResult, BrokerError> {
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        let mut revoked_ids = Vec::new();
+        let mut kept = Vec::with_capacity(guard.grants.len());
+
+        for grant in guard.grants.drain(..) {
+            let matches_id = req
+                .grant_id
+                .as_deref()
+                .is_none_or(|id| id == "all" || grant.grant_id == id);
+            let matches_session = req.session.as_deref().is_none_or(|s| grant.session == s);
+            if matches_id && matches_session {
+                revoked_ids.push(grant.grant_id);
+            } else {
+                kept.push(grant);
+            }
+        }
+        guard.grants = kept;
+
+        let (spool_status, message) = if revoked_ids.is_empty() {
+            (
+                SpoolStatus::NotNeeded,
+                "No matching active grants were present; local revocation state is clean."
+                    .to_owned(),
+            )
+        } else if guard.db_down {
+            (
+                SpoolStatus::SpooledOffline,
+                format!(
+                    "Revoked {} grant(s) locally and spooled tombstones while central store is down.",
+                    revoked_ids.len()
+                ),
+            )
+        } else {
+            (
+                SpoolStatus::Synced,
+                format!(
+                    "Revoked {} grant(s) locally and recorded tombstones.",
+                    revoked_ids.len()
+                ),
+            )
+        };
+
+        Ok(RevokeResult {
+            revoked_grant_ids: revoked_ids,
+            local_revoked: true,
+            spool_status,
+            message,
+        })
+    }
+
+    fn list_pending(&self) -> Result<Vec<PendingRequest>, BrokerError> {
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        let now = guard.now;
+        for req in &mut guard.pending {
+            if req.status == ApprovalStatus::Pending {
+                if let Ok(exp) = parse_utc_rfc3339(&req.expires_at, "expires_at") {
+                    if now > exp {
+                        req.status = ApprovalStatus::Expired;
+                    }
+                }
+            }
+        }
+        Ok(guard.pending.clone())
+    }
+
+    fn get_pending(&self, request_id: &str) -> Result<Option<PendingRequest>, BrokerError> {
+        if !is_non_empty_trimmed(request_id) {
+            return Err(BrokerError::InvalidRequest(
+                "request_id must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        let pending = self.list_pending()?;
+        Ok(pending.into_iter().find(|r| r.request_id == request_id))
+    }
+
+    fn approve_pending(
+        &self,
+        req: &ApprovePendingRequest,
+    ) -> Result<ApprovalDecisionResult, BrokerError> {
+        validate_approve_request(req)?;
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        if guard.db_down {
+            return Err(BrokerError::Remote {
+                code: "unavailable".to_owned(),
+                message: "database unavailable; approvals fail closed".to_owned(),
+            });
+        }
+
+        let pos = guard
+            .pending
+            .iter()
+            .position(|r| r.request_id == req.request_id)
+            .ok_or_else(|| {
+                BrokerError::NotFound(format!("request '{}' not found", req.request_id))
+            })?;
+
+        if guard.pending[pos].status != ApprovalStatus::Pending {
+            return Err(BrokerError::Conflict(format!(
+                "request '{}' is already {}",
+                req.request_id,
+                guard.pending[pos].status.as_str()
+            )));
+        }
+
+        let minutes = req
+            .minutes
+            .unwrap_or(guard.pending[pos].duration_cap_minutes)
+            .min(DEFAULT_MAX_GRANT_MINUTES);
+        guard.pending[pos].duration_cap_minutes = minutes;
+        guard.pending[pos].status = ApprovalStatus::Approved;
+        guard.pending[pos].approver = Some(req.approver.clone());
+        let updated = guard.pending[pos].clone();
+
+        let grant = Self::mint_grant(
+            &mut guard,
+            MintGrantParams {
+                kind: updated.kind,
+                pod: updated.pod.clone(),
+                session: updated.session.clone(),
+                target: updated.target.clone(),
+                minutes,
+                issuer: "approval-card".to_owned(),
+                approver: req.approver.clone(),
+            },
+        )?;
+
+        Ok(ApprovalDecisionResult {
+            request: updated,
+            grant: Some(grant),
+        })
+    }
+
+    fn deny_pending(
+        &self,
+        req: &DenyPendingRequest,
+    ) -> Result<ApprovalDecisionResult, BrokerError> {
+        validate_deny_request(req)?;
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        let pos = guard
+            .pending
+            .iter()
+            .position(|r| r.request_id == req.request_id)
+            .ok_or_else(|| {
+                BrokerError::NotFound(format!("request '{}' not found", req.request_id))
+            })?;
+
+        if guard.pending[pos].status != ApprovalStatus::Pending {
+            return Err(BrokerError::Conflict(format!(
+                "request '{}' is already {}",
+                req.request_id,
+                guard.pending[pos].status.as_str()
+            )));
+        }
+
+        guard.pending[pos].status = ApprovalStatus::Denied;
+        guard.pending[pos].approver = Some(req.approver.clone());
+        let updated = guard.pending[pos].clone();
+
+        Ok(ApprovalDecisionResult {
+            request: updated,
+            grant: None,
+        })
+    }
+}
+
+fn is_non_empty_trimmed(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s
+}
+
+fn validate_nodes(nodes: &[String]) -> Result<(), BrokerError> {
+    if nodes.is_empty() {
+        return Err(BrokerError::InvalidRequest(
+            "nodes must contain at least one node".to_owned(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for node in nodes {
+        if !is_non_empty_trimmed(node) {
+            return Err(BrokerError::InvalidRequest(
+                "each node name must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if !seen.insert(node.as_str()) {
+            return Err(BrokerError::InvalidRequest(
+                "node names must be unique".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_approve_request(req: &ApprovePendingRequest) -> Result<(), BrokerError> {
+    if !is_non_empty_trimmed(&req.request_id) {
+        return Err(BrokerError::InvalidRequest(
+            "request_id must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if !is_non_empty_trimmed(&req.approver) {
+        return Err(BrokerError::InvalidRequest(
+            "approver must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if let Some(minutes) = req.minutes {
+        if minutes == 0 || minutes > DEFAULT_MAX_GRANT_MINUTES {
+            return Err(BrokerError::InvalidRequest(format!(
+                "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_deny_request(req: &DenyPendingRequest) -> Result<(), BrokerError> {
+    if !is_non_empty_trimmed(&req.request_id) {
+        return Err(BrokerError::InvalidRequest(
+            "request_id must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if !is_non_empty_trimmed(&req.approver) {
+        return Err(BrokerError::InvalidRequest(
+            "approver must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, BrokerError> {
+    let mut total = 0usize;
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| BrokerError::Transport(format!("failed to read broker response: {e}")))?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |idx| idx + 1);
+        if total + take > max_bytes {
+            return Err(BrokerError::Protocol(format!(
+                "broker response line exceeded {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if newline_pos.is_some() {
+            return Ok(total);
+        }
+    }
+}
