@@ -33,15 +33,47 @@ pub struct MetricsHttpServer {
     liveness_sockets: Arc<Vec<PathBuf>>,
 }
 
-/// Deadline for one local listener connect check.
+/// Deadline for one local listener round trip (connect, write, read).
 const LIVENESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Returns true when every socket accepts a local connection.
+/// Maximum bytes read from a listener while it answers a liveness probe.
+const LIVENESS_MAX_RESPONSE: u64 = 4096;
+
+/// Sends one `healthz` line and returns true when the listener answers with one JSON line.
+///
+/// A connect alone proves nothing: the kernel completes it from the listen backlog even
+/// when the accept loop is hung. Any JSON reply, including an error reply, proves that the
+/// accept loop and the handler served the connection.
+async fn probe_socket(path: &PathBuf) -> bool {
+    let round_trip = async {
+        let mut stream = UnixStream::connect(path).await.ok()?;
+        stream.write_all(b"{\"op\":\"healthz\"}\n").await.ok()?;
+        let mut reader = BufReader::new(stream.take(LIVENESS_MAX_RESPONSE));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            if !line.trim().is_empty() {
+                return serde_json::from_str::<serde_json::Value>(line.trim())
+                    .ok()
+                    .map(|_| ());
+            }
+        }
+    };
+    matches!(
+        tokio::time::timeout(LIVENESS_CONNECT_TIMEOUT, round_trip).await,
+        Ok(Some(()))
+    )
+}
+
+/// Returns true when every socket answers a `healthz` line with a JSON reply.
 async fn listeners_alive(paths: &[PathBuf]) -> bool {
     for path in paths {
-        match tokio::time::timeout(LIVENESS_CONNECT_TIMEOUT, UnixStream::connect(path)).await {
-            Ok(Ok(_)) => {}
-            _ => return false,
+        if !probe_socket(path).await {
+            return false;
         }
     }
     true

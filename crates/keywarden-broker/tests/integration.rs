@@ -1771,3 +1771,30 @@ async fn healthz_requires_live_agent_and_node_listeners() {
     let _ = tx.send(true);
     task.await.expect("join").expect("clean");
 }
+
+#[tokio::test]
+async fn healthz_fails_when_listener_never_accepts() {
+    let fx = Fixture::new().await;
+    let work = TempDir::new().expect("tempdir");
+    let hung_sock = work.path().join("hung.sock");
+    // Bound but never accepted: connect succeeds from the backlog, no reply ever comes.
+    let _hung = tokio::net::UnixListener::bind(&hung_sock).expect("bind hung");
+
+    let (tx, rx) = watch::channel(false);
+    let http = MetricsHttpServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&fx.service),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await
+    .expect("bind http")
+    .with_liveness_sockets(vec![hung_sock.clone()]);
+    let addr = http.local_addr();
+    let task = tokio::spawn(http.serve(rx));
+
+    let (code, _) = http_get(addr, "/healthz").await;
+    assert_eq!(code, 503, "healthz must fail when the accept loop is hung");
+
+    let _ = tx.send(true);
+    task.await.expect("join").expect("clean");
+}
