@@ -22,6 +22,7 @@ use crate::cert::{parse_ed25519_public_key, validate_principal, CaSigner, CertKe
 use crate::error::{ensure, SignerError as E};
 use crate::metrics::SignerMetrics;
 use crate::state::{grant_map_key, GrantRecord, StateStore};
+use crate::targets::StaticTargets;
 
 #[derive(Debug, Clone)]
 pub struct SignerConfig {
@@ -35,6 +36,8 @@ pub struct SignerConfig {
     pub attestation_max_age_seconds: i64,
     pub attestation_clock_skew_seconds: i64,
     pub strict_perms: bool,
+    /// Declared targets without a node daemon. Empty by default: every target needs attestation.
+    pub static_targets: StaticTargets,
 }
 
 impl SignerConfig {
@@ -56,6 +59,7 @@ impl SignerConfig {
             attestation_max_age_seconds: DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
             attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
             strict_perms: true,
+            static_targets: StaticTargets::default(),
         }
     }
 }
@@ -84,6 +88,9 @@ pub struct SignResponse {
     pub serial: u64,
     pub key_id: String,
     pub principal: String,
+    /// All certificate principals: `principal` first, then static target extras.
+    #[serde(default)]
+    pub principals: Vec<String>,
     pub valid_after: u64,
     pub valid_before: u64,
     pub approved_nodes: Vec<String>,
@@ -115,6 +122,7 @@ impl SignerService {
     pub fn with_clock(cfg: SignerConfig, ca: CaSigner, clock: ClockFn) -> Result<Self, E> {
         let ok = !cfg.deployment_id.is_empty() && cfg.deployment_id.trim() == cfg.deployment_id;
         ensure(ok, E::Config("empty deployment_id".into()))?;
+        cfg.static_targets.validate()?;
         let state = StateStore::open(&cfg.state_dir, cfg.strict_perms)?;
         Ok(Self {
             cfg,
@@ -155,6 +163,7 @@ impl SignerService {
         validate_principal(&req.principal)?;
         let req_nodes = unique_nodes(&req.nodes)?;
         let (user_key, key_fp) = parse_ed25519_public_key(&req.public_key)?;
+        self.cfg.static_targets.check_grant(&req_nodes, None)?;
         self.check_attestations(&req_nodes, &req.attestations, now)?;
         match req.token.as_deref() {
             Some(tok) => self.sign_with_token(req, &req_nodes, &user_key, &key_fp, tok, now),
@@ -186,7 +195,8 @@ impl SignerService {
             }
         }
         for n in req_nodes {
-            if !ok.contains(n) {
+            // Only an explicitly declared static target skips attestation.
+            if !ok.contains(n) && !self.cfg.static_targets.contains(n) {
                 let reason = errs
                     .remove(n)
                     .unwrap_or_else(|| "missing attestation".into());
@@ -291,6 +301,10 @@ impl SignerService {
                 other => return Err(E::InvalidTokenKind(other.as_str())),
             };
 
+            let existing = state.grants.get(&key).map(|g| &g.approved_nodes);
+            self.cfg
+                .static_targets
+                .check_token(&approved, &claims, existing)?;
             let resp = self.issue_cert(req, user_key, &claims.jti, now, valid_before, &approved)?;
             let end_str = format_utc_rfc3339(valid_before)?;
             state.spent_jti.insert(claims.jti.clone(), now_str.clone());
@@ -361,6 +375,10 @@ impl SignerService {
                     .min(win_end),
                 None => win_end,
             };
+            let valid_before = match self.cfg.static_targets.life_cap(&g.approved_nodes) {
+                Some(cap) => valid_before.min(now + Duration::minutes(i64::from(cap))),
+                None => valid_before,
+            };
             let resp = self.issue_cert(
                 req,
                 user_key,
@@ -395,14 +413,17 @@ impl SignerService {
             expiry_epoch: b,
             nodes: &req.nodes,
         };
+        let req_set: BTreeSet<String> = req.nodes.iter().cloned().collect();
+        let extra = self.cfg.static_targets.extra_principals(&req_set);
         let s = self
             .ca
-            .sign_user_cert(user_key, &req.principal, &kid, a, b)?;
+            .sign_user_cert(user_key, &req.principal, &extra, &kid, a, b)?;
         Ok(SignResponse {
             certificate: s.certificate,
             serial: s.serial,
             key_id: s.key_id,
             principal: s.principal,
+            principals: s.principals,
             valid_after: s.valid_after,
             valid_before: s.valid_before,
             approved_nodes: approved.iter().cloned().collect(),

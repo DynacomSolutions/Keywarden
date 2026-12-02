@@ -508,6 +508,7 @@ fn krl_builder_atomic_rename_and_real_ssh_keygen_verify() {
         .sign_user_cert(
             user1_priv.public_key(),
             "agent-0123456789",
+            &[],
             &CertKeyId {
                 user: "agent-0123456789",
                 thread: "t1",
@@ -525,6 +526,7 @@ fn krl_builder_atomic_rename_and_real_ssh_keygen_verify() {
         .sign_user_cert(
             user2_priv.public_key(),
             "agent-abcdef0123",
+            &[],
             &CertKeyId {
                 user: "agent-abcdef0123",
                 thread: "t2",
