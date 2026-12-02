@@ -6,18 +6,24 @@
 //! spooled tombstones to PostgreSQL once the database returns.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand_core::{OsRng, RngCore};
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{flock, FlockOperation, OFlags};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::BrokerError;
 use crate::store::{NewRevocation, Store};
+
+/// `O_NOFOLLOW` as a raw `open(2)` flag for `OpenOptionsExt::custom_flags`.
+fn nofollow_flag() -> i32 {
+    i32::try_from(OFlags::NOFOLLOW.bits()).unwrap_or(0)
+}
 
 static SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -71,16 +77,12 @@ impl RevokeSpool {
         fs::create_dir_all(&dir).map_err(|e| {
             BrokerError::Spool(format!("create spool dir '{}': {e}", dir.display()))
         })?;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| BrokerError::Spool(format!("chmod spool dir '{}': {e}", dir.display())))?;
         let lock_path = dir.join("spool.lock");
-        let _ = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| BrokerError::Spool(format!("open spool lock: {e}")))?;
-        Ok(Self { dir, lock_path })
+        let this = Self { dir, lock_path };
+        drop(this.open_lock_file()?);
+        Ok(this)
     }
 
     /// Returns the spool directory path.
@@ -89,14 +91,20 @@ impl RevokeSpool {
         &self.dir
     }
 
-    fn acquire_lock(&self) -> Result<File, BrokerError> {
-        let lock_file = OpenOptions::new()
+    fn open_lock_file(&self) -> Result<File, BrokerError> {
+        OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
+            .mode(0o600)
+            .custom_flags(nofollow_flag())
             .open(&self.lock_path)
-            .map_err(|e| BrokerError::Spool(format!("open spool lock: {e}")))?;
+            .map_err(|e| BrokerError::Spool(format!("open spool lock: {e}")))
+    }
+
+    fn acquire_lock(&self) -> Result<File, BrokerError> {
+        let lock_file = self.open_lock_file()?;
         flock(&lock_file, FlockOperation::LockExclusive)
             .map_err(|e| BrokerError::Spool(format!("flock spool lock: {e}")))?;
         Ok(lock_file)
@@ -114,8 +122,8 @@ impl RevokeSpool {
     pub fn enqueue(&self, item: &SpooledRevocation) -> Result<PathBuf, BrokerError> {
         let _lock = self.acquire_lock()?;
         let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = item.created_at.unix_timestamp();
-        let file_name = format!("{ts:012}-{seq:06}-{}.json", item.tombstone_id);
+        let ts = item.created_at.unix_timestamp_nanos();
+        let file_name = format!("{ts:022}-{seq:06}-{}.json", item.tombstone_id);
         let final_path = self.dir.join(&file_name);
         let tmp_path = self.dir.join(format!(".tmp-{file_name}"));
 
@@ -123,12 +131,12 @@ impl RevokeSpool {
             .map_err(|e| BrokerError::Spool(format!("serialise tombstone: {e}")))?;
 
         let mut tmp = OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
+            .mode(0o600)
+            .custom_flags(nofollow_flag())
             .open(&tmp_path)
             .map_err(|e| BrokerError::Spool(format!("create temp tombstone: {e}")))?;
-        let _ = tmp.set_permissions(fs::Permissions::from_mode(0o600));
         tmp.write_all(&bytes)
             .map_err(|e| BrokerError::Spool(format!("write temp tombstone: {e}")))?;
         tmp.sync_all()
@@ -164,9 +172,15 @@ impl RevokeSpool {
 
         let mut items = Vec::with_capacity(paths.len());
         for path in paths {
-            let raw = fs::read_to_string(&path).map_err(|e| {
-                BrokerError::Spool(format!("read tombstone '{}': {e}", path.display()))
-            })?;
+            let mut raw = String::new();
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(nofollow_flag())
+                .open(&path)
+                .and_then(|mut f| f.read_to_string(&mut raw))
+                .map_err(|e| {
+                    BrokerError::Spool(format!("read tombstone '{}': {e}", path.display()))
+                })?;
             let item: SpooledRevocation = serde_json::from_str(&raw).map_err(|e| {
                 BrokerError::Spool(format!("parse tombstone '{}': {e}", path.display()))
             })?;

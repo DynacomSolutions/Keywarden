@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keywarden_signer::{HealthzResponse, RpcRequest, RpcResponse, SignRequest, SignResponse};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::error::BrokerError;
+
+/// Maximum accepted signer response line (Prometheus text can be large).
+const MAX_SIGNER_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Client that calls `keywarden-signer` over a local Unix domain socket.
 ///
@@ -118,13 +121,19 @@ impl SignerClient {
 
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        let n = reader
+        let n = (&mut reader)
+            .take(MAX_SIGNER_RESPONSE_BYTES + 1)
             .read_line(&mut line)
             .await
             .map_err(|e| BrokerError::SignerUnavailable(format!("read from signer failed: {e}")))?;
         if n == 0 {
             return Err(BrokerError::SignerUnavailable(
                 "signer closed connection without response".to_owned(),
+            ));
+        }
+        if n as u64 > MAX_SIGNER_RESPONSE_BYTES {
+            return Err(BrokerError::SignerUnavailable(
+                "signer response exceeds maximum size".to_owned(),
             ));
         }
 

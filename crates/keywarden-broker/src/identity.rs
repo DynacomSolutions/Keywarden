@@ -7,7 +7,6 @@
 
 use std::fmt;
 use std::fs;
-use std::os::fd::AsFd;
 use std::sync::Arc;
 
 use tokio::net::UnixStream;
@@ -65,6 +64,11 @@ pub fn peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, BrokerEr
         .pid()
         .and_then(|p| u32::try_from(p).ok())
         .ok_or_else(|| BrokerError::UnauthorizedPeer("missing peer PID".to_owned()))?;
+    if pid == 0 {
+        return Err(BrokerError::UnauthorizedPeer(
+            "peer PID 0 is not a valid process (peer in another PID namespace)".to_owned(),
+        ));
+    }
     Ok(PeerCredentials {
         pid,
         uid: cred.uid(),
@@ -108,9 +112,13 @@ impl PeerIdentityResolver for LinuxPeerIdentityResolver {
     }
 }
 
-/// Core PID-reuse TOCTOU guard: obtains a pidfd BEFORE reading cgroup, reads
-/// the cgroup, verifies the pidfd has not signalled exit and re-checks peer
-/// credentials.
+/// Core PID-reuse TOCTOU guard.
+///
+/// Preferred path: take the kernel-provided `SO_PEERPIDFD` of the socket peer,
+/// confirm that it names the same PID as `SO_PEERCRED`, read the cgroup and
+/// then confirm that the pidfd has not signalled exit. Fallback for kernels
+/// without `SO_PEERPIDFD` (`ENOPROTOOPT`): `pidfd_open` plus a `starttime`
+/// comparison of `/proc/<pid>/stat` before and after the cgroup read.
 #[cfg(target_os = "linux")]
 fn resolve_with_pidfd_guard<R, C>(
     stream: &UnixStream,
@@ -122,31 +130,64 @@ where
     R: FnOnce(u32) -> std::io::Result<String>,
     C: FnOnce() -> Result<PeerCredentials, BrokerError>,
 {
+    use nix::errno::Errno;
+    use nix::sys::socket::{getsockopt, sockopt::PeerPidfd};
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
-    use rustix::net::sockopt::socket_peercred;
     use rustix::process::{pidfd_open, Pid, PidfdFlags};
+    use std::os::fd::{AsRawFd, OwnedFd};
 
-    // 1. Obtain pidfd BEFORE reading /proc/<pid>/cgroup.
-    let raw_pid = i32::try_from(cred_before.pid)
-        .map_err(|_| BrokerError::UnauthorizedPeer("peer PID out of range".to_owned()))?;
-    let pid = Pid::from_raw(raw_pid)
-        .ok_or_else(|| BrokerError::UnauthorizedPeer("invalid peer PID".to_owned()))?;
-    let pidfd = pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(|e| {
-        BrokerError::UnauthorizedPeer(format!("pidfd_open({}) failed: {e}", cred_before.pid))
-    })?;
-
-    // 2. Re-check SO_PEERCRED before reading procfs.
-    let raw_cred = socket_peercred(stream.as_fd())
-        .map_err(|e| BrokerError::UnauthorizedPeer(format!("SO_PEERCRED re-check failed: {e}")))?;
-    let raw_pid_check = raw_cred.pid.as_raw_nonzero().get() as u32;
-    let cred_mid = recheck_cred()?;
-    if cred_mid != cred_before || raw_pid_check != cred_before.pid {
+    if cred_before.pid == 0 {
         return Err(BrokerError::UnauthorizedPeer(
-            "peer credentials changed before cgroup read".to_owned(),
+            "peer PID 0 is not a valid process".to_owned(),
         ));
     }
 
-    // 3. Read /proc/<pid>/cgroup while holding the pidfd.
+    let (pidfd, starttime_before): (OwnedFd, Option<u64>) = match getsockopt(stream, PeerPidfd) {
+        Ok(fd) => {
+            // The pidfd is bound to the socket peer by the kernel. Its PID must
+            // match SO_PEERCRED, otherwise the credentials are inconsistent.
+            let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+                .map_err(|e| {
+                    BrokerError::UnauthorizedPeer(format!("read pidfd fdinfo failed: {e}"))
+                })?;
+            let fd_pid = parse_fdinfo_pid(&info).ok_or_else(|| {
+                BrokerError::UnauthorizedPeer("peer process already exited".to_owned())
+            })?;
+            if fd_pid != cred_before.pid {
+                return Err(BrokerError::UnauthorizedPeer(
+                    "SO_PEERPIDFD does not match SO_PEERCRED".to_owned(),
+                ));
+            }
+            (fd, None)
+        }
+        Err(Errno::ENOPROTOOPT) => {
+            let raw_pid = i32::try_from(cred_before.pid)
+                .map_err(|_| BrokerError::UnauthorizedPeer("peer PID out of range".to_owned()))?;
+            let pid = Pid::from_raw(raw_pid)
+                .ok_or_else(|| BrokerError::UnauthorizedPeer("invalid peer PID".to_owned()))?;
+            let fd = pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(|e| {
+                BrokerError::UnauthorizedPeer(format!(
+                    "pidfd_open({}) failed: {e}",
+                    cred_before.pid
+                ))
+            })?;
+            let cred_mid = recheck_cred()?;
+            if cred_mid != cred_before {
+                return Err(BrokerError::UnauthorizedPeer(
+                    "peer credentials changed before cgroup read".to_owned(),
+                ));
+            }
+            let start = read_proc_starttime(&format!("/proc/{}/stat", cred_before.pid))?;
+            (fd, Some(start))
+        }
+        Err(e) => {
+            return Err(BrokerError::UnauthorizedPeer(format!(
+                "SO_PEERPIDFD failed: {e}"
+            )));
+        }
+    };
+
+    // Read /proc/<pid>/cgroup while holding the pidfd.
     let cgroup_contents = read_cgroup(cred_before.pid).map_err(|e| {
         BrokerError::UnauthorizedPeer(format!(
             "failed to read cgroup for pid {}: {e}",
@@ -154,18 +195,34 @@ where
         ))
     })?;
 
-    // 4. Confirm the pidfd is still alive (not readable/exited) AFTER reading cgroup.
-    let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+    // Confirm the pidfd is still alive AFTER reading cgroup.
+    let mut fds = [PollFd::new(
+        &pidfd,
+        PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+    )];
     let zero = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     let ready = poll(&mut fds, Some(&zero))
         .map_err(|e| BrokerError::UnauthorizedPeer(format!("pidfd poll failed: {e}")))?;
-    if ready > 0 && fds[0].revents().contains(PollFlags::IN) {
+    if ready > 0
+        && fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+    {
         return Err(BrokerError::UnauthorizedPeer(
             "peer process exited during cgroup resolution (possible PID reuse)".to_owned(),
         ));
+    }
+
+    if let Some(before) = starttime_before {
+        let after = read_proc_starttime(&format!("/proc/{}/stat", cred_before.pid))?;
+        if after != before {
+            return Err(BrokerError::UnauthorizedPeer(
+                "peer start time changed during cgroup resolution (PID reuse)".to_owned(),
+            ));
+        }
     }
 
     let pod_uid = parse_pod_uid_from_cgroup(&cgroup_contents).ok_or_else(|| {
@@ -180,6 +237,37 @@ where
         namespace: None,
         pod_name: None,
     })
+}
+
+/// Extracts the `Pid:` value from `/proc/self/fdinfo/<pidfd>` content.
+///
+/// Returns `None` when the process has exited (`Pid: -1`) or the line is absent.
+#[must_use]
+pub fn parse_fdinfo_pid(fdinfo: &str) -> Option<u32> {
+    for line in fdinfo.lines() {
+        if let Some(rest) = line.strip_prefix("Pid:") {
+            let pid = rest.trim().parse::<i64>().ok()?;
+            return u32::try_from(pid).ok().filter(|p| *p > 0);
+        }
+    }
+    None
+}
+
+/// Parses field 22 (`starttime`) of a `/proc/<pid>/stat` line.
+#[must_use]
+pub fn parse_stat_starttime(stat: &str) -> Option<u64> {
+    // The comm field may contain spaces and parentheses; skip to the last ')'.
+    let after = &stat[stat.rfind(')')? + 1..];
+    // Fields after ')' start at field 3 (state); starttime is field 22.
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_starttime(path: &str) -> Result<u64, BrokerError> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| BrokerError::UnauthorizedPeer(format!("read peer stat failed: {e}")))?;
+    parse_stat_starttime(&raw)
+        .ok_or_else(|| BrokerError::UnauthorizedPeer("cannot parse peer start time".to_owned()))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -237,22 +325,16 @@ where
 
 /// Parses a Kubernetes pod UID from `/proc/<pid>/cgroup` content.
 ///
-/// Supports both cgroup v2 (`0::/...`) and v1 hierarchies, with both systemd
-/// (`kubepods-burstable-pod<uid_underscores>.slice`) and cgroupfs
-/// (`kubepods/burstable/pod<uid>`) naming conventions.
+/// Only the cgroup v2 line (`0::/...`) is inspected. The path must be anchored
+/// under `/kubepods.slice/` (systemd driver, UUID with underscores) or
+/// `/kubepods/` (cgroupfs driver, UUID with hyphens). Any other path, such as
+/// `/user.slice/...kubepods-pod<uid>.slice`, is rejected.
 #[must_use]
 pub fn parse_pod_uid_from_cgroup(cgroup_contents: &str) -> Option<String> {
     for line in cgroup_contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let Some(path) = line.trim().strip_prefix("0::") else {
             continue;
-        }
-        // Standard format: `<hierarchy-ID>:<controller-list>:<cgroup-path>`
-        let mut parts = trimmed.splitn(3, ':');
-        let _id = parts.next()?;
-        let _controllers = parts.next()?;
-        let path = parts.next()?;
-
+        };
         if let Some(uid) = extract_pod_uid_from_path(path) {
             return Some(uid);
         }
@@ -261,29 +343,44 @@ pub fn parse_pod_uid_from_cgroup(cgroup_contents: &str) -> Option<String> {
 }
 
 fn extract_pod_uid_from_path(path: &str) -> Option<String> {
-    for segment in path.split('/') {
-        // systemd slice format:
-        //   kubepods-burstable-pod12345678_1234_1234_1234_123456789abc.slice
-        //   kubepods-besteffort-pod...slice
-        //   kubepods-pod...slice
-        //   pod...slice
-        if let Some(without_slice) = segment.strip_suffix(".slice") {
-            if let Some(idx) = without_slice.rfind("pod") {
-                let candidate = &without_slice[idx + 3..];
-                if let Some(normalised) = normalise_pod_uid(candidate) {
-                    return Some(normalised);
-                }
-            }
+    if let Some(rest) = path.strip_prefix("/kubepods.slice/") {
+        let mut segs = rest.split('/');
+        let first = segs.next()?;
+        // Guaranteed pods: kubepods-pod<uid>.slice directly under kubepods.slice.
+        if let Some(uid) = systemd_pod_segment(first, "kubepods-pod") {
+            return Some(uid);
         }
-        // cgroupfs format:
-        //   pod12345678-1234-1234-1234-123456789abc
-        if let Some(candidate) = segment.strip_prefix("pod") {
-            if let Some(normalised) = normalise_pod_uid(candidate) {
-                return Some(normalised);
-            }
+        let class = match first {
+            "kubepods-burstable.slice" => "kubepods-burstable-pod",
+            "kubepods-besteffort.slice" => "kubepods-besteffort-pod",
+            _ => return None,
+        };
+        return systemd_pod_segment(segs.next()?, class);
+    }
+    if let Some(rest) = path.strip_prefix("/kubepods/") {
+        let mut segs = rest.split('/');
+        let first = segs.next()?;
+        let candidate = if first == "burstable" || first == "besteffort" {
+            segs.next()?
+        } else {
+            first
+        };
+        let raw = candidate.strip_prefix("pod")?;
+        if raw.contains('_') {
+            return None;
         }
+        return normalise_pod_uid(raw);
     }
     None
+}
+
+fn systemd_pod_segment(segment: &str, prefix: &str) -> Option<String> {
+    let raw = segment.strip_prefix(prefix)?.strip_suffix(".slice")?;
+    // systemd encodes UUID hyphens as underscores; reject any hyphen (mixed form).
+    if raw.contains('-') {
+        return None;
+    }
+    normalise_pod_uid(raw)
 }
 
 fn normalise_pod_uid(raw: &str) -> Option<String> {
@@ -496,5 +593,23 @@ mod tests {
         .expect("valid live peer succeeds");
         assert_eq!(id.pod_uid, "12345678-90ab-cdef-1234-567890abcdef");
         assert_eq!(id.pid, 4242);
+    }
+
+    #[test]
+    fn parses_pidfd_fdinfo_pid() {
+        assert_eq!(
+            parse_fdinfo_pid("pos:\t0\nflags:\t02000002\nPid:\t4242\nNSpid:\t4242\n"),
+            Some(4242)
+        );
+        assert_eq!(parse_fdinfo_pid("pos:\t0\nPid:\t-1\n"), None);
+        assert_eq!(parse_fdinfo_pid("Pid:\t0\n"), None);
+        assert_eq!(parse_fdinfo_pid("pos:\t0\n"), None);
+    }
+
+    #[test]
+    fn parses_stat_starttime_with_hostile_comm() {
+        let stat = "42 (a) b) c) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10 18446744073709551615";
+        assert_eq!(parse_stat_starttime(stat), Some(987_654));
+        assert_eq!(parse_stat_starttime("garbage"), None);
     }
 }

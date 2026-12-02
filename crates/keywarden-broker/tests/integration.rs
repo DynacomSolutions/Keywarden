@@ -894,3 +894,523 @@ impl AgentServerTestExt for AgentServer {
         self.serve(shutdown).await
     }
 }
+
+// ---------------------------------------------------------------------------
+// PR 7 review regression tests
+// ---------------------------------------------------------------------------
+
+use keywarden_broker::store::{AuditRecord, GrantEvent};
+use keywarden_broker::{
+    parse_pod_uid_from_cgroup, GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent,
+    NewRevocation, NodeAttestationRecord, PeerIdentity, PostgresTlsMode, RevocationRecord,
+    SshAccessResponse,
+};
+
+fn peer_for(pod: &str) -> PeerIdentity {
+    PeerIdentity {
+        pid: 4242,
+        uid: current_uid(),
+        gid: 0,
+        pod_uid: pod.to_owned(),
+        namespace: None,
+        pod_name: None,
+    }
+}
+
+/// Store wrapper that can hang the calls used by `revoke` to simulate a
+/// black-holed PostgreSQL connection.
+#[derive(Debug)]
+struct HangingStore {
+    inner: InMemoryStore,
+    hang: AtomicBool,
+}
+
+impl HangingStore {
+    async fn gate(&self) {
+        if self.hang.load(Ordering::Acquire) {
+            tokio::time::sleep(StdDuration::from_secs(3600)).await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for HangingStore {
+    async fn ping(&self) -> Result<(), BrokerError> {
+        self.gate().await;
+        self.inner.ping().await
+    }
+    async fn spend_nonce(
+        &self,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        self.gate().await;
+        self.inner.spend_nonce(jti, grant_id, at).await
+    }
+    async fn spend_shadow_nonce(
+        &self,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        self.gate().await;
+        self.inner.spend_shadow_nonce(jti, grant_id, at).await
+    }
+    async fn cancel_nonce(
+        &self,
+        jti: &str,
+        reason: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), BrokerError> {
+        self.gate().await;
+        self.inner.cancel_nonce(jti, reason, at).await
+    }
+    async fn insert_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+        self.gate().await;
+        self.inner.insert_grant(grant).await
+    }
+    async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+        self.gate().await;
+        self.inner.update_grant(grant).await
+    }
+    async fn get_active_grant(
+        &self,
+        pod: &str,
+        session: &str,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Option<GrantRecord>, BrokerError> {
+        self.gate().await;
+        self.inner.get_active_grant(pod, session, kind, now).await
+    }
+    async fn list_active_grants_for_pod(
+        &self,
+        pod: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.gate().await;
+        self.inner.list_active_grants_for_pod(pod, now).await
+    }
+    async fn count_active_grants_by_kind(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(GrantKind, u64)>, BrokerError> {
+        self.gate().await;
+        self.inner.count_active_grants_by_kind(now).await
+    }
+    async fn mark_grants_revoked(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        at: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.gate().await;
+        self.inner.mark_grants_revoked(pod, session, at).await
+    }
+    async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError> {
+        self.gate().await;
+        self.inner.append_grant_event(event).await
+    }
+    async fn list_grant_events(&self, grant_id: &str) -> Result<Vec<GrantEvent>, BrokerError> {
+        self.gate().await;
+        self.inner.list_grant_events(grant_id).await
+    }
+    async fn record_revocation(
+        &self,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        self.gate().await;
+        self.inner.record_revocation(revocation).await
+    }
+    async fn list_revocations_after(
+        &self,
+        last_id: i64,
+    ) -> Result<Vec<RevocationRecord>, BrokerError> {
+        self.gate().await;
+        self.inner.list_revocations_after(last_id).await
+    }
+    async fn upsert_node_attestation(
+        &self,
+        attestation: &NodeAttestationRecord,
+    ) -> Result<(), BrokerError> {
+        self.gate().await;
+        self.inner.upsert_node_attestation(attestation).await
+    }
+    async fn get_node_attestation(
+        &self,
+        node: &str,
+    ) -> Result<Option<NodeAttestationRecord>, BrokerError> {
+        self.gate().await;
+        self.inner.get_node_attestation(node).await
+    }
+    async fn list_node_attestations(&self) -> Result<Vec<NodeAttestationRecord>, BrokerError> {
+        self.gate().await;
+        self.inner.list_node_attestations().await
+    }
+    async fn append_audit(&self, audit: &NewAuditRecord) -> Result<AuditRecord, BrokerError> {
+        self.gate().await;
+        self.inner.append_audit(audit).await
+    }
+    async fn list_audits(&self) -> Result<Vec<AuditRecord>, BrokerError> {
+        self.gate().await;
+        self.inner.list_audits().await
+    }
+}
+
+struct Fixture {
+    signer: TestSignerHarness,
+    store: Arc<HangingStore>,
+    service: Arc<BrokerService>,
+    deployment_id: &'static str,
+    _work: TempDir,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let deployment_id = "pr7-deploy";
+        let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+        let work = TempDir::new().expect("work tempdir");
+        let store = Arc::new(HangingStore {
+            inner: InMemoryStore::new(),
+            hang: AtomicBool::new(false),
+        });
+        let spool = RevokeSpool::open(work.path().join("sp")).expect("open spool");
+        let cfg = BrokerConfig::new(
+            deployment_id,
+            signer.issuer_keys.clone(),
+            signer.node_keys.clone(),
+        );
+        let service = Arc::new(
+            BrokerService::new(
+                cfg,
+                Arc::clone(&store) as Arc<dyn Store>,
+                SignerClient::new(&signer.socket_path, current_uid()),
+                spool,
+            )
+            .expect("broker service"),
+        );
+        let att = signer.sign_node_attestation("node-a", OffsetDateTime::now_utc());
+        service.submit_attestation(&att).await.expect("attest");
+        Self {
+            signer,
+            store,
+            service,
+            deployment_id,
+            _work: work,
+        }
+    }
+
+    async fn issue(&self, pod: &str, session: &str, jti: &str) -> SshAccessResponse {
+        let now = OffsetDateTime::now_utc();
+        let token = make_token(
+            &self.signer.issuer_sk,
+            "issuer-1",
+            "approval-service",
+            self.deployment_id,
+            TokenKind::Ssh,
+            pod,
+            session,
+            vec!["node-a".to_owned()],
+            20,
+            jti,
+            now,
+        );
+        self.service
+            .request_ssh(
+                peer_for(pod),
+                SshAccessRequest {
+                    session: session.to_owned(),
+                    user: "alice".to_owned(),
+                    thread: "thread".to_owned(),
+                    principal: "agent-0123456789".to_owned(),
+                    public_key: make_user_ed25519_pubkey(),
+                    nodes: vec!["node-a".to_owned()],
+                    minutes: Some(20),
+                    token: Some(token),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("issue ssh grant")
+    }
+}
+
+fn revoke_req(session: Option<&str>, grant_id: Option<&str>, serial: Option<u64>) -> RevokeRequest {
+    RevokeRequest {
+        session: session.map(str::to_owned),
+        grant_id: grant_id.map(str::to_owned),
+        serial,
+        nodes: vec!["node-a".to_owned()],
+        reason: None,
+        sa_token: None,
+    }
+}
+
+#[tokio::test]
+async fn revoke_cannot_target_another_pods_serial_or_grant() {
+    let fx = Fixture::new().await;
+    let pod_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let pod_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let pod_c = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+    let grant_a = fx
+        .issue(pod_a, "sess-a", "jti-pod-a-0123456789abcdef")
+        .await;
+    let grant_b = fx
+        .issue(pod_b, "sess-b", "jti-pod-b-0123456789abcdef")
+        .await;
+
+    // Pod A owns a grant: naming pod B's grant or serial is rejected outright.
+    for req in [
+        revoke_req(None, Some(&grant_b.grant_id), None),
+        revoke_req(None, None, Some(grant_b.sign.serial)),
+        revoke_req(None, Some(&grant_b.grant_id), Some(grant_b.sign.serial)),
+    ] {
+        let err = fx
+            .service
+            .revoke(peer_for(pod_a), req)
+            .await
+            .expect_err("cross-pod revoke must fail");
+        assert_eq!(err.code(), "invalid_request");
+    }
+
+    // Pod C owns nothing: the tombstone is pod-scoped and carries no caller serial.
+    let resp = fx
+        .service
+        .revoke(
+            peer_for(pod_c),
+            revoke_req(None, Some(&grant_b.grant_id), Some(grant_b.sign.serial)),
+        )
+        .await
+        .expect("pod-scoped revoke");
+    assert!(!resp.tombstone_id.is_empty());
+
+    let revocations = fx
+        .service
+        .list_revocations(0, None)
+        .await
+        .expect("list revocations");
+    assert!(!revocations.is_empty());
+    for r in &revocations {
+        assert_ne!(r.pod, pod_b, "pod B must never be revoked by others");
+        assert_ne!(r.grant_id, grant_b.grant_id);
+        assert_ne!(r.serial, Some(grant_b.sign.serial));
+    }
+    let pod_c_tombstone = revocations
+        .iter()
+        .find(|r| r.pod == pod_c)
+        .expect("pod C tombstone");
+    assert_eq!(pod_c_tombstone.serial, None);
+    assert_eq!(pod_c_tombstone.grant_id, format!("pod:{pod_c}"));
+
+    // Pod B is still active and can revoke its own verified serial.
+    let status = fx
+        .service
+        .status(peer_for(pod_b), None)
+        .await
+        .expect("status b");
+    assert_eq!(status.active_grants.len(), 1);
+    fx.service
+        .revoke(
+            peer_for(pod_b),
+            revoke_req(None, Some(&grant_b.grant_id), Some(grant_b.sign.serial)),
+        )
+        .await
+        .expect("own revoke");
+    let revocations = fx.service.list_revocations(0, None).await.expect("list");
+    assert!(revocations
+        .iter()
+        .any(|r| r.pod == pod_b && r.serial == Some(grant_b.sign.serial)));
+    assert!(!revocations
+        .iter()
+        .any(|r| r.pod == pod_a || r.serial == Some(grant_a.sign.serial)));
+}
+
+#[test]
+fn verify_full_rejects_sslmode_disable() {
+    let cfg = PostgresConfig::verify_full(
+        "postgres://u:p@db.example.org:5432/keywarden?sslmode=disable",
+        "/nonexistent/ca.pem",
+    );
+    assert!(matches!(cfg.tls, PostgresTlsMode::VerifyFull { .. }));
+    let err = PostgresStore::new(cfg).expect_err("sslmode=disable must be rejected");
+    assert_eq!(err.code(), "config_error");
+    assert!(err.to_string().contains("sslmode=disable"), "{err}");
+}
+
+#[test]
+fn cgroup_parser_rejects_spoofed_paths() {
+    let uid_us = "12345678_90ab_cdef_1234_567890abcdef";
+    let uid_hy = "12345678-90ab-cdef-1234-567890abcdef";
+
+    // Valid shapes.
+    assert_eq!(
+        parse_pod_uid_from_cgroup(&format!(
+            "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{uid_us}.slice/cri-containerd-x.scope\n"
+        ))
+        .as_deref(),
+        Some(uid_hy)
+    );
+    assert_eq!(
+        parse_pod_uid_from_cgroup(&format!("0::/kubepods/besteffort/pod{uid_hy}/ctr\n")).as_deref(),
+        Some(uid_hy)
+    );
+
+    let spoofs = [
+        // Not under kubepods: a user can create these cgroup names.
+        format!("0::/user.slice/user-1000.slice/kubepods-pod{uid_us}.slice/x.scope\n"),
+        format!("0::/user.slice/kubepods/pod{uid_hy}/x\n"),
+        format!("0::/system.slice/kubepods-burstable-pod{uid_us}.slice\n"),
+        // Mixed separators.
+        "0::/kubepods.slice/kubepods-pod12345678_90ab-cdef_1234_567890abcdef.slice/x\n".to_owned(),
+        format!("0::/kubepods.slice/kubepods-pod{uid_hy}.slice/x\n"),
+        format!("0::/kubepods/pod{uid_us}/x\n"),
+        // cgroup v1 lines are ignored.
+        format!("4:memory:/kubepods/burstable/pod{uid_hy}/ctr\n"),
+        format!("1:name=systemd:/kubepods.slice/kubepods-pod{uid_us}.slice/x\n"),
+        // Pod UID in an unexpected, deeper position.
+        format!("0::/kubepods.slice/evil.slice/kubepods-pod{uid_us}.slice\n"),
+        format!("0::/kubepods/evil/pod{uid_hy}\n"),
+    ];
+    for spoof in &spoofs {
+        assert_eq!(
+            parse_pod_uid_from_cgroup(spoof),
+            None,
+            "spoof accepted: {spoof}"
+        );
+    }
+
+    // A v1 line before the genuine v2 line must not hide or replace it.
+    let mixed = format!("4:memory:/user.slice\n0::/kubepods/burstable/pod{uid_hy}/ctr\n");
+    assert_eq!(parse_pod_uid_from_cgroup(&mixed).as_deref(), Some(uid_hy));
+}
+
+async fn raw_http(addr: SocketAddr, request: Vec<u8>) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect http");
+    // The server may reset the connection while we are still sending.
+    let _ = stream.write_all(&request).await;
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(StdDuration::from_secs(5), stream.read_to_end(&mut raw)).await;
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[tokio::test]
+async fn http_server_rejects_oversized_and_excessive_headers() {
+    let fx = Fixture::new().await;
+    let ready = Arc::new(AtomicBool::new(true));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let http = MetricsHttpServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&fx.service),
+        ready,
+    )
+    .await
+    .expect("bind http");
+    let addr = http.local_addr();
+    let task = tokio::spawn(http.serve(shutdown_rx));
+
+    // Single header line above 16 KiB.
+    let mut big = b"GET /healthz HTTP/1.1\r\nX-Big: ".to_vec();
+    big.extend(std::iter::repeat_n(b'a', 20 * 1024));
+    big.extend_from_slice(b"\r\n\r\n");
+    let resp = raw_http(addr, big).await;
+    assert!(!resp.contains("200 OK"), "oversized header served: {resp}");
+
+    // Oversized request line.
+    let mut long_line = b"GET /".to_vec();
+    long_line.extend(std::iter::repeat_n(b'a', 20 * 1024));
+    long_line.extend_from_slice(b" HTTP/1.1\r\n\r\n");
+    let resp = raw_http(addr, long_line).await;
+    assert!(!resp.contains("200 OK"), "oversized line served: {resp}");
+
+    // More than 64 headers.
+    let mut many = b"GET /healthz HTTP/1.1\r\n".to_vec();
+    for i in 0..100 {
+        many.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    many.extend_from_slice(b"\r\n");
+    let resp = raw_http(addr, many).await;
+    assert!(!resp.contains("200 OK"), "too many headers served: {resp}");
+    assert!(resp.contains("431"), "expected 431, got: {resp}");
+
+    // A normal request still works afterwards.
+    let (code, _) = http_get(addr, "/healthz").await;
+    assert_eq!(code, 200);
+
+    let _ = shutdown_tx.send(true);
+    task.await.expect("join").expect("clean");
+}
+
+#[tokio::test]
+async fn grants_active_gauge_resets_to_zero_after_revoke() {
+    let fx = Fixture::new().await;
+    let pod = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    fx.issue(pod, "sess-d", "jti-gauge-0123456789abcdef").await;
+
+    let metrics = fx.service.render_metrics().await;
+    assert!(
+        metrics.contains("keywarden_grants_active{kind=\"ssh\"} 1"),
+        "{metrics}"
+    );
+
+    let resp = fx
+        .service
+        .revoke(peer_for(pod), revoke_req(Some("sess-d"), None, None))
+        .await
+        .expect("revoke");
+    assert!(resp.flushed);
+
+    let metrics = fx.service.render_metrics().await;
+    assert!(
+        metrics.contains("keywarden_grants_active{kind=\"ssh\"} 0"),
+        "gauge must reset to zero:\n{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn revoke_is_fast_when_store_hangs() {
+    let fx = Fixture::new().await;
+    let pod = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+    let grant = fx.issue(pod, "sess-e", "jti-hang-0123456789abcdef").await;
+
+    fx.store.hang.store(true, Ordering::Release);
+    let t0 = std::time::Instant::now();
+    let resp = fx
+        .service
+        .revoke(peer_for(pod), revoke_req(None, None, None))
+        .await
+        .expect("revoke must succeed while store hangs");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < StdDuration::from_secs(1),
+        "revoke took {elapsed:?} against a hanging store"
+    );
+    assert!(!resp.flushed);
+    assert!(resp.spool_depth >= 1);
+
+    // The spooled tombstone carries the locally verified serial.
+    fx.store.hang.store(false, Ordering::Release);
+    let records = fx.service.list_revocations(0, None).await.expect("list");
+    assert!(records
+        .iter()
+        .any(|r| r.pod == pod && r.serial == Some(grant.sign.serial)));
+}
+
+#[test]
+fn state_and_kind_constants_are_exhaustive() {
+    assert_eq!(GrantKind::ALL.len(), 5);
+    assert_eq!(GrantState::Active.as_str(), "active");
+}
+
+#[tokio::test]
+async fn linux_resolver_passes_pidfd_guard_for_live_peer() {
+    use keywarden_broker::{LinuxPeerIdentityResolver, PeerIdentityResolver};
+    let (a, _b) = UnixStream::pair().expect("pair");
+    // The test process is not in a kubepods cgroup, so resolution must get past
+    // the pidfd checks and fail only on the missing pod UID.
+    let err = LinuxPeerIdentityResolver::new()
+        .resolve(&a)
+        .expect_err("not a pod cgroup");
+    let msg = err.to_string();
+    assert!(msg.contains("Kubernetes pod UID"), "unexpected: {msg}");
+}

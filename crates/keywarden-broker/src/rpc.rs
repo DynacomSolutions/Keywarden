@@ -29,6 +29,7 @@ use crate::store::RevocationRecord;
 
 const MAX_REQ_BYTES: u64 = 256 * 1024;
 const MAX_CONNS: usize = 128;
+const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 static LINK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Request envelope on the agent-facing Unix socket (`keywarden.sock`).
@@ -228,12 +229,20 @@ impl AgentServer {
                         break;
                     }
                 }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                                let mut s = stream;
-                                let _ = write_json_line(&mut s, &agent_err("too_many_connections", true, "connection limit reached")).await;
+                                // Bounded write in its own task so a slow peer cannot stall accept.
+                                tasks.spawn(async move {
+                                    let mut s = stream;
+                                    let _ = tokio::time::timeout(
+                                        BUSY_WRITE_TIMEOUT,
+                                        write_json_line(&mut s, &agent_err("too_many_connections", true, "connection limit reached")),
+                                    )
+                                    .await;
+                                });
                                 continue;
                             };
                             let svc = Arc::clone(&self.service);
@@ -344,12 +353,20 @@ impl NodeServer {
                         break;
                     }
                 }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                                let mut s = stream;
-                                let _ = write_json_line(&mut s, &node_err("too_many_connections", true, "connection limit reached")).await;
+                                // Bounded write in its own task so a slow peer cannot stall accept.
+                                tasks.spawn(async move {
+                                    let mut s = stream;
+                                    let _ = tokio::time::timeout(
+                                        BUSY_WRITE_TIMEOUT,
+                                        write_json_line(&mut s, &node_err("too_many_connections", true, "connection limit reached")),
+                                    )
+                                    .await;
+                                });
                                 continue;
                             };
                             let svc = Arc::clone(&self.service);

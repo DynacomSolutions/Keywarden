@@ -12,8 +12,9 @@ use keywarden_token::SpendOutcome;
 use rustls::RootCertStore;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{Client, NoTls, Row};
+use tokio_postgres::{Client, Config as PgConfig, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::BrokerError;
@@ -21,6 +22,11 @@ use crate::store::{
     AuditRecord, GrantEvent, GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent,
     NewRevocation, NodeAttestationRecord, RevocationRecord, Store, INIT_MIGRATION_SQL,
 };
+
+/// Connect timeout applied to every new PostgreSQL connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for one query attempt, so a hung store never blocks callers.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// TLS configuration mode for [`PostgresConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +82,7 @@ impl PostgresConfig {
 /// PostgreSQL [`Store`] with `rustls` TLS (`verify-full`) and automatic reconnect.
 pub struct PostgresStore {
     cfg: PostgresConfig,
+    pg_config: PgConfig,
     tls_connector: Option<MakeRustlsConnect>,
     client: Mutex<Option<Arc<Client>>>,
 }
@@ -92,6 +99,20 @@ impl fmt::Debug for PostgresStore {
 impl PostgresStore {
     /// Creates a [`PostgresStore`] and validates its TLS configuration.
     pub fn new(cfg: PostgresConfig) -> Result<Self, BrokerError> {
+        let mut pg_config: PgConfig = cfg
+            .dsn
+            .parse()
+            .map_err(|e| BrokerError::Config(format!("invalid PostgreSQL DSN: {e}")))?;
+        pg_config.connect_timeout(CONNECT_TIMEOUT);
+        if matches!(cfg.tls, PostgresTlsMode::VerifyFull { .. }) {
+            if pg_config.get_ssl_mode() == SslMode::Disable {
+                return Err(BrokerError::Config(
+                    "PostgreSQL DSN sets sslmode=disable but TLS verify-full is required"
+                        .to_owned(),
+                ));
+            }
+            pg_config.ssl_mode(SslMode::Require);
+        }
         let tls_connector = match &cfg.tls {
             PostgresTlsMode::VerifyFull { ca_cert_path } => {
                 Some(build_rustls_connector(ca_cert_path)?)
@@ -100,6 +121,7 @@ impl PostgresStore {
         };
         Ok(Self {
             cfg,
+            pg_config,
             tls_connector,
             client: Mutex::new(None),
         })
@@ -139,27 +161,33 @@ impl PostgresStore {
     }
 
     async fn dial(&self) -> Result<Arc<Client>, BrokerError> {
-        if let Some(ref tls) = self.tls_connector {
-            let (client, connection) = tokio_postgres::connect(&self.cfg.dsn, tls.clone())
-                .await
-                .map_err(|e| {
-                    BrokerError::StoreUnavailable(format!("postgres connect failed: {e}"))
-                })?;
+        // The outer timeout also covers TLS handshake and authentication.
+        let connect_err = |e: tokio_postgres::Error| {
+            BrokerError::StoreUnavailable(format!("postgres connect failed: {e}"))
+        };
+        let timeout_err = || BrokerError::StoreUnavailable("postgres connect timed out".to_owned());
+        let client = if let Some(ref tls) = self.tls_connector {
+            let (client, connection) =
+                tokio::time::timeout(CONNECT_TIMEOUT * 2, self.pg_config.connect(tls.clone()))
+                    .await
+                    .map_err(|_| timeout_err())?
+                    .map_err(connect_err)?;
             tokio::spawn(async move {
                 let _ = connection.await;
             });
-            Ok(Arc::new(client))
+            client
         } else {
-            let (client, connection) = tokio_postgres::connect(&self.cfg.dsn, NoTls)
-                .await
-                .map_err(|e| {
-                    BrokerError::StoreUnavailable(format!("postgres connect failed: {e}"))
-                })?;
+            let (client, connection) =
+                tokio::time::timeout(CONNECT_TIMEOUT * 2, self.pg_config.connect(NoTls))
+                    .await
+                    .map_err(|_| timeout_err())?
+                    .map_err(connect_err)?;
             tokio::spawn(async move {
                 let _ = connection.await;
             });
-            Ok(Arc::new(client))
-        }
+            client
+        };
+        Ok(Arc::new(client))
     }
 
     fn classify_pg_error(&self, err: tokio_postgres::Error) -> BrokerError {
@@ -196,7 +224,13 @@ impl PostgresStore {
         let attempts = self.cfg.max_retries.max(1);
         for attempt in 1..=attempts {
             let client = self.get_client().await?;
-            match f(client).await {
+            let outcome = match tokio::time::timeout(QUERY_TIMEOUT, f(client)).await {
+                Ok(res) => res,
+                Err(_) => Err(BrokerError::StoreUnavailable(
+                    "postgres query timed out".to_owned(),
+                )),
+            };
+            match outcome {
                 Ok(v) => return Ok(v),
                 Err(err) if err.is_retryable() && attempt < attempts => {
                     self.reset_client().await;
@@ -224,45 +258,40 @@ impl PostgresStore {
         grant_id: &str,
         at: OffsetDateTime,
     ) -> Result<SpendOutcome, BrokerError> {
-        let insert_sql = format!(
-            "INSERT INTO {table} (jti, grant_id, spent_at) VALUES ($1, $2, $3) \
-             ON CONFLICT (jti) DO NOTHING"
+        // Single atomic statement on the pooled client: insert unless cancelled,
+        // and report what was already there, so no per-call connection is needed.
+        let sql = format!(
+            "WITH cancelled AS (SELECT 1 FROM approval_cancel WHERE jti = $1), \
+             prior AS (SELECT 1 FROM {table} WHERE jti = $1), \
+             ins AS ( \
+               INSERT INTO {table} (jti, grant_id, spent_at) \
+               SELECT $1, $2, $3 \
+               WHERE NOT EXISTS (SELECT 1 FROM cancelled) \
+               ON CONFLICT (jti) DO NOTHING RETURNING 1) \
+             SELECT (SELECT count(*) FROM ins) AS inserted, \
+                    EXISTS (SELECT 1 FROM prior) AS prior, \
+                    EXISTS (SELECT 1 FROM cancelled) AS cancelled"
         );
         self.run_with_retry(|client| {
-            let insert_sql = insert_sql.clone();
+            let sql = sql.clone();
             async move {
-                // Dedicated client connection is safe for sequential transactions;
-                // use a fresh connection when concurrent callers race on the same jti.
-                let mut conn_client = self.dial().await?;
-                let tx = Arc::get_mut(&mut conn_client)
-                    .ok_or_else(|| BrokerError::Store("exclusive client unavailable".to_owned()))?
-                    .transaction()
+                let row = client
+                    .query_one(&sql, &[&jti, &grant_id, &at])
                     .await
                     .map_err(|e| self.classify_pg_error(e))?;
-
-                let inserted = tx
-                    .execute(&insert_sql, &[&jti, &grant_id, &at])
-                    .await
-                    .map_err(|e| self.classify_pg_error(e))?;
-
-                if inserted == 0 {
-                    let _ = tx.rollback().await;
-                    return Ok(SpendOutcome::AlreadySpent);
-                }
-
-                let cancelled = tx
-                    .query_opt("SELECT 1 FROM approval_cancel WHERE jti = $1", &[&jti])
-                    .await
-                    .map_err(|e| self.classify_pg_error(e))?;
-
-                if cancelled.is_some() {
-                    let _ = tx.rollback().await;
-                    return Ok(SpendOutcome::Cancelled);
-                }
-
-                tx.commit().await.map_err(|e| self.classify_pg_error(e))?;
-                let _ = client;
-                Ok(SpendOutcome::Spent)
+                let inserted: i64 = row.get("inserted");
+                let prior: bool = row.get("prior");
+                let cancelled: bool = row.get("cancelled");
+                Ok(if inserted > 0 {
+                    SpendOutcome::Spent
+                } else if prior {
+                    SpendOutcome::AlreadySpent
+                } else if cancelled {
+                    SpendOutcome::Cancelled
+                } else {
+                    // Lost a concurrent insert race on the same jti.
+                    SpendOutcome::AlreadySpent
+                })
             }
         })
         .await

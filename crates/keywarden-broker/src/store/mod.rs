@@ -30,6 +30,15 @@ pub enum GrantKind {
 }
 
 impl GrantKind {
+    /// Every grant kind, used to reset gauges for kinds with zero active grants.
+    pub const ALL: [GrantKind; 5] = [
+        Self::Ssh,
+        Self::MetricsScrape,
+        Self::DbRead,
+        Self::CloudwardenSecret,
+        Self::GwsToken,
+    ];
+
     /// Returns the database and metric string label for this grant kind.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
