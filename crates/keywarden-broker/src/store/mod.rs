@@ -1,0 +1,352 @@
+//! Async `Store` trait, domain models and drivers for Keywarden state.
+
+pub mod contract;
+pub mod memory;
+pub mod postgres;
+
+use async_trait::async_trait;
+use keywarden_token::SpendOutcome;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::error::BrokerError;
+
+/// Versioned SQL migration that creates all Keywarden tables.
+pub const INIT_MIGRATION_SQL: &str = include_str!("../../migrations/001_init.sql");
+
+/// Grant kind stored in the `grant` and `audit` tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum GrantKind {
+    #[serde(rename = "ssh")]
+    Ssh,
+    #[serde(rename = "metrics-scrape")]
+    MetricsScrape,
+    #[serde(rename = "db-read")]
+    DbRead,
+    #[serde(rename = "cloudwarden-secret")]
+    CloudwardenSecret,
+    #[serde(rename = "gws-token")]
+    GwsToken,
+}
+
+impl GrantKind {
+    /// Returns the database and metric string label for this grant kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::MetricsScrape => "metrics-scrape",
+            Self::DbRead => "db-read",
+            Self::CloudwardenSecret => "cloudwarden-secret",
+            Self::GwsToken => "gws-token",
+        }
+    }
+
+    /// Parses a grant kind from its database string representation.
+    pub fn parse(raw: &str) -> Result<Self, BrokerError> {
+        match raw {
+            "ssh" => Ok(Self::Ssh),
+            "metrics-scrape" => Ok(Self::MetricsScrape),
+            "db-read" => Ok(Self::DbRead),
+            "cloudwarden-secret" => Ok(Self::CloudwardenSecret),
+            "gws-token" => Ok(Self::GwsToken),
+            other => Err(BrokerError::Store(format!("unknown grant kind '{other}'"))),
+        }
+    }
+}
+
+/// Lifecycle state of a stored grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantState {
+    Active,
+    Revoked,
+    Expired,
+}
+
+impl GrantState {
+    /// Returns the string stored in `grant.state`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+        }
+    }
+
+    /// Parses a grant state from its stored string.
+    pub fn parse(raw: &str) -> Result<Self, BrokerError> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "revoked" => Ok(Self::Revoked),
+            "expired" => Ok(Self::Expired),
+            other => Err(BrokerError::Store(format!("unknown grant state '{other}'"))),
+        }
+    }
+}
+
+/// Stored grant record (`grant` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    pub id: String,
+    pub kind: GrantKind,
+    pub pod: String,
+    pub session: String,
+    pub principal: Option<String>,
+    pub key_fingerprint: Option<String>,
+    pub nodes: Vec<String>,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub first_grant_at: OffsetDateTime,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub expires_at: OffsetDateTime,
+    pub state: GrantState,
+    pub approver: String,
+    pub issuer: String,
+    pub serials: Vec<u64>,
+    pub metadata: serde_json::Value,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Append-only lifecycle event for a grant (`grant_event` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantEvent {
+    pub id: i64,
+    pub grant_id: String,
+    pub event_type: String,
+    pub actor: String,
+    pub details: serde_json::Value,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub created_at: OffsetDateTime,
+}
+
+/// New grant event input before database ID assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGrantEvent {
+    pub grant_id: String,
+    pub event_type: String,
+    pub actor: String,
+    pub details: serde_json::Value,
+    pub created_at: OffsetDateTime,
+}
+
+/// Revocation tombstone stored in the `revocation` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationRecord {
+    pub id: i64,
+    pub tombstone_id: Option<String>,
+    pub serial: Option<u64>,
+    pub grant_id: String,
+    pub pod: String,
+    pub nodes: Vec<String>,
+    pub reason: String,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub created_at: OffsetDateTime,
+}
+
+/// New revocation tombstone before database ID assignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewRevocation {
+    pub tombstone_id: Option<String>,
+    pub serial: Option<u64>,
+    pub grant_id: String,
+    pub pod: String,
+    pub nodes: Vec<String>,
+    pub reason: String,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub created_at: OffsetDateTime,
+}
+
+/// Latest signed node attestation persisted in the `node_attest` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAttestationRecord {
+    pub node: String,
+    pub token: String,
+    pub ca_fingerprint: String,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub attested_at: OffsetDateTime,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub expires_at: OffsetDateTime,
+    pub sshd_config_ok: bool,
+    pub revoked_keys_readable: bool,
+    pub loopback_test_ok: bool,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Append-only audit entry stored in the `audit` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub id: i64,
+    pub kind: String,
+    pub action: String,
+    pub pod: Option<String>,
+    pub session: Option<String>,
+    pub issuer: Option<String>,
+    pub approver: Option<String>,
+    pub result: String,
+    pub details: serde_json::Value,
+    #[serde(with = "crate::rfc3339_utc")]
+    pub created_at: OffsetDateTime,
+}
+
+/// New audit entry before database ID assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAuditRecord {
+    pub kind: String,
+    pub action: String,
+    pub pod: Option<String>,
+    pub session: Option<String>,
+    pub issuer: Option<String>,
+    pub approver: Option<String>,
+    pub result: String,
+    pub details: serde_json::Value,
+    pub created_at: OffsetDateTime,
+}
+
+/// Asynchronous persistence contract for the Keywarden broker.
+///
+/// Implementations must execute nonce spend and cancel checks inside a single
+/// atomic transaction (see `docs/approval-token.md`, Section 6).
+#[async_trait]
+pub trait Store: Send + Sync + std::fmt::Debug {
+    /// Checks store connectivity for readiness probes.
+    async fn ping(&self) -> Result<(), BrokerError>;
+
+    /// Atomically spends `jti` into `approval_spent` and checks `approval_cancel`.
+    ///
+    /// Commits only when `jti` was not previously spent and is not cancelled.
+    async fn spend_nonce(
+        &self,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError>;
+
+    /// Atomically spends `jti` into `shadow_approval_spent` and checks `approval_cancel`.
+    ///
+    /// Never writes to `approval_spent`, so Phase A shadow runs cannot spend real nonces.
+    async fn spend_shadow_nonce(
+        &self,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError>;
+
+    /// Inserts a pre-spend cancellation into `approval_cancel`.
+    ///
+    /// Cancelling after a spend does not revoke an existing grant.
+    async fn cancel_nonce(
+        &self,
+        jti: &str,
+        reason: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), BrokerError>;
+
+    /// Inserts a new grant record.
+    async fn insert_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError>;
+
+    /// Updates an existing grant record.
+    async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError>;
+
+    /// Fetches the latest active grant for `(pod, session, kind)`.
+    async fn get_active_grant(
+        &self,
+        pod: &str,
+        session: &str,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Option<GrantRecord>, BrokerError>;
+
+    /// Lists all active grants for a pod at `now`.
+    async fn list_active_grants_for_pod(
+        &self,
+        pod: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError>;
+
+    /// Counts active grants grouped by `GrantKind` at `now`.
+    async fn count_active_grants_by_kind(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(GrantKind, u64)>, BrokerError>;
+
+    /// Marks active grants for a pod (and optional session) as revoked.
+    async fn mark_grants_revoked(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        at: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError>;
+
+    /// Appends a lifecycle event to `grant_event`.
+    async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError>;
+
+    /// Lists lifecycle events for a grant ordered by monotonic `id`.
+    async fn list_grant_events(&self, grant_id: &str) -> Result<Vec<GrantEvent>, BrokerError>;
+
+    /// Records a revocation tombstone and returns its monotonic `id`.
+    ///
+    /// When `tombstone_id` is set and already exists, returns the existing row
+    /// so spool flushes are idempotent.
+    async fn record_revocation(
+        &self,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError>;
+
+    /// Lists revocations with `id > last_id`, ordered by ascending `id`.
+    async fn list_revocations_after(
+        &self,
+        last_id: i64,
+    ) -> Result<Vec<RevocationRecord>, BrokerError>;
+
+    /// Upserts the latest signed attestation for a node.
+    async fn upsert_node_attestation(
+        &self,
+        attestation: &NodeAttestationRecord,
+    ) -> Result<(), BrokerError>;
+
+    /// Fetches the latest attestation for one node.
+    async fn get_node_attestation(
+        &self,
+        node: &str,
+    ) -> Result<Option<NodeAttestationRecord>, BrokerError>;
+
+    /// Lists all stored node attestations.
+    async fn list_node_attestations(&self) -> Result<Vec<NodeAttestationRecord>, BrokerError>;
+
+    /// Appends an entry to the `audit` table.
+    async fn append_audit(&self, audit: &NewAuditRecord) -> Result<AuditRecord, BrokerError>;
+
+    /// Lists audit entries ordered by ascending `id`.
+    async fn list_audits(&self) -> Result<Vec<AuditRecord>, BrokerError>;
+}
+
+/// Retries a store operation on retryable `BrokerError::StoreUnavailable` errors.
+pub async fn retry_on_unavailable<T, F, Fut>(
+    max_attempts: usize,
+    base_delay: std::time::Duration,
+    mut op: F,
+) -> Result<T, BrokerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BrokerError>>,
+{
+    let attempts = max_attempts.max(1);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err) if err.is_retryable() && attempt < attempts => {
+                let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(5).min(5);
+                let delay = base_delay.saturating_mul(1u32 << shift);
+                tokio::time::sleep(delay).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}

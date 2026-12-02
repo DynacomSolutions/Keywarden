@@ -1,0 +1,226 @@
+//! Durable local spool for DB-free revocations (ADR 0001 Section 6).
+//!
+//! When a caller revokes access and PostgreSQL is unreachable, the broker
+//! writes the tombstone into a local spool directory under an exclusive `flock`
+//! using temp-file + `fsync` + atomic rename. A background worker flushes
+//! spooled tombstones to PostgreSQL once the database returns.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rand_core::{OsRng, RngCore};
+use rustix::fs::{flock, FlockOperation};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::error::BrokerError;
+use crate::store::{NewRevocation, Store};
+
+static SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A durable local revocation tombstone waiting to flush to PostgreSQL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpooledRevocation {
+    pub tombstone_id: String,
+    pub serial: Option<u64>,
+    pub grant_id: String,
+    pub pod: String,
+    pub session: Option<String>,
+    pub nodes: Vec<String>,
+    pub reason: String,
+    #[serde(with = "rfc3339_utc")]
+    pub created_at: OffsetDateTime,
+}
+
+mod rfc3339_utc {
+    use keywarden_token::{format_utc_rfc3339, parse_utc_rfc3339};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    pub fn serialize<S>(dt: &OffsetDateTime, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let s = format_utc_rfc3339(*dt).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&s)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<OffsetDateTime, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        parse_utc_rfc3339(&s, "created_at").map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exclusive-locked, crash-safe local revocation spool directory.
+#[derive(Debug, Clone)]
+pub struct RevokeSpool {
+    dir: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl RevokeSpool {
+    /// Opens or creates the spool directory with `0700` permissions.
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, BrokerError> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|e| {
+            BrokerError::Spool(format!("create spool dir '{}': {e}", dir.display()))
+        })?;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let lock_path = dir.join("spool.lock");
+        let _ = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| BrokerError::Spool(format!("open spool lock: {e}")))?;
+        Ok(Self { dir, lock_path })
+    }
+
+    /// Returns the spool directory path.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn acquire_lock(&self) -> Result<File, BrokerError> {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.lock_path)
+            .map_err(|e| BrokerError::Spool(format!("open spool lock: {e}")))?;
+        flock(&lock_file, FlockOperation::LockExclusive)
+            .map_err(|e| BrokerError::Spool(format!("flock spool lock: {e}")))?;
+        Ok(lock_file)
+    }
+
+    /// Generates a unique tombstone identifier.
+    #[must_use]
+    pub fn new_tombstone_id() -> String {
+        let mut bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut bytes);
+        format!("rev-{}", hex::encode(bytes))
+    }
+
+    /// Persists a revocation tombstone atomically into the spool directory.
+    pub fn enqueue(&self, item: &SpooledRevocation) -> Result<PathBuf, BrokerError> {
+        let _lock = self.acquire_lock()?;
+        let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = item.created_at.unix_timestamp();
+        let file_name = format!("{ts:012}-{seq:06}-{}.json", item.tombstone_id);
+        let final_path = self.dir.join(&file_name);
+        let tmp_path = self.dir.join(format!(".tmp-{file_name}"));
+
+        let bytes = serde_json::to_vec(item)
+            .map_err(|e| BrokerError::Spool(format!("serialise tombstone: {e}")))?;
+
+        let mut tmp = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| BrokerError::Spool(format!("create temp tombstone: {e}")))?;
+        let _ = tmp.set_permissions(fs::Permissions::from_mode(0o600));
+        tmp.write_all(&bytes)
+            .map_err(|e| BrokerError::Spool(format!("write temp tombstone: {e}")))?;
+        tmp.sync_all()
+            .map_err(|e| BrokerError::Spool(format!("fsync temp tombstone: {e}")))?;
+        drop(tmp);
+
+        fs::rename(&tmp_path, &final_path)
+            .map_err(|e| BrokerError::Spool(format!("rename tombstone: {e}")))?;
+        if let Ok(dir_file) = File::open(&self.dir) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(final_path)
+    }
+
+    /// Lists all pending spooled tombstones in deterministic creation order.
+    pub fn list(&self) -> Result<Vec<(PathBuf, SpooledRevocation)>, BrokerError> {
+        let _lock = self.acquire_lock()?;
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&self.dir)
+            .map_err(|e| BrokerError::Spool(format!("read spool dir: {e}")))?
+        {
+            let entry = entry.map_err(|e| BrokerError::Spool(format!("read spool entry: {e}")))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            paths.push(path);
+        }
+        paths.sort();
+
+        let mut items = Vec::with_capacity(paths.len());
+        for path in paths {
+            let raw = fs::read_to_string(&path).map_err(|e| {
+                BrokerError::Spool(format!("read tombstone '{}': {e}", path.display()))
+            })?;
+            let item: SpooledRevocation = serde_json::from_str(&raw).map_err(|e| {
+                BrokerError::Spool(format!("parse tombstone '{}': {e}", path.display()))
+            })?;
+            items.push((path, item));
+        }
+        Ok(items)
+    }
+
+    /// Returns the number of pending spooled tombstones.
+    pub fn depth(&self) -> Result<usize, BrokerError> {
+        Ok(self.list()?.len())
+    }
+
+    /// Removes one flushed tombstone file under the exclusive spool lock.
+    pub fn remove(&self, path: &Path) -> Result<(), BrokerError> {
+        let _lock = self.acquire_lock()?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(BrokerError::Spool(format!(
+                "remove flushed tombstone '{}': {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Flushes all pending tombstones to `store`, returning `(flushed_count, remaining_depth)`.
+    ///
+    /// Stops on the first store error so failed tombstones remain safely spooled
+    /// for the next retry cycle.
+    pub async fn flush_to_store(&self, store: &dyn Store) -> Result<(usize, usize), BrokerError> {
+        let pending = self.list()?;
+        let total = pending.len();
+        let mut flushed = 0usize;
+
+        for (path, item) in pending {
+            let _ = store
+                .mark_grants_revoked(&item.pod, item.session.as_deref(), item.created_at)
+                .await?;
+            store
+                .record_revocation(&NewRevocation {
+                    tombstone_id: Some(item.tombstone_id.clone()),
+                    serial: item.serial,
+                    grant_id: item.grant_id.clone(),
+                    pod: item.pod.clone(),
+                    nodes: item.nodes.clone(),
+                    reason: item.reason.clone(),
+                    created_at: item.created_at,
+                })
+                .await?;
+            self.remove(&path)?;
+            flushed += 1;
+        }
+
+        Ok((flushed, total.saturating_sub(flushed)))
+    }
+}
