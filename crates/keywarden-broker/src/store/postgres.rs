@@ -18,6 +18,9 @@ use tokio_postgres::{Client, Config as PgConfig, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::BrokerError;
+
+const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_lock(hashtext('keywarden_migrations'))";
+const MIGRATION_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtext('keywarden_migrations'))";
 use crate::store::{
     AuditRecord, GrantEvent, GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent,
     NewRevocation, NodeAttestationRecord, RevocationRecord, Store, INIT_MIGRATION_SQL,
@@ -137,10 +140,21 @@ impl PostgresStore {
     /// Runs the idempotent schema migration (`migrations/001_init.sql`).
     pub async fn apply_migrations(&self) -> Result<(), BrokerError> {
         let client = self.get_client().await?;
+        // Session-level advisory lock: concurrent `--migrate` runs (one per pod)
+        // queue here and never race on `CREATE TABLE IF NOT EXISTS`.
         client
+            .batch_execute(MIGRATION_LOCK_SQL)
+            .await
+            .map_err(|e| self.classify_pg_error(e))?;
+        let result = client
             .batch_execute(INIT_MIGRATION_SQL)
             .await
-            .map_err(|e| self.classify_pg_error(e))
+            .map_err(|e| self.classify_pg_error(e));
+        let unlock = client
+            .batch_execute(MIGRATION_UNLOCK_SQL)
+            .await
+            .map_err(|e| self.classify_pg_error(e));
+        result.and(unlock)
     }
 
     async fn get_client(&self) -> Result<Arc<Client>, BrokerError> {
