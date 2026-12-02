@@ -1,0 +1,25 @@
+//! Keywarden `signer` role: isolated OpenSSH Ed25519 certificate signer over
+//! a local Unix domain socket.
+
+pub mod attestation;
+pub mod cert;
+pub mod error;
+pub mod metrics;
+pub mod rpc;
+pub mod seccomp;
+pub mod service;
+pub mod state;
+
+pub use attestation::{
+    sign_attestation, verify_attestation, NodeAttestation, NodeKeyRing, VerifiedAttestation,
+    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+};
+pub use cert::{
+    format_key_id, parse_ed25519_public_key, validate_principal, CaSigner, CertKeyId, SignedCert,
+};
+pub use error::SignerError;
+pub use metrics::SignerMetrics;
+pub use rpc::{HealthzResponse, RpcRequest, RpcResponse, ServerConfig, SignerServer};
+pub use seccomp::apply_af_unix_only_filter;
+pub use service::{SignRequest, SignResponse, SignerConfig, SignerService};
+pub use state::{grant_map_key, GrantRecord, SignerState, StateStore, STATE_SCHEMA_VERSION};

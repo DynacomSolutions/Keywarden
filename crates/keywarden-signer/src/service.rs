@@ -1,0 +1,421 @@
+//! Core signing policy service enforcing Section 7 of `docs/approval-token.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use keywarden_token::{
+    format_utc_rfc3339, parse_utc_rfc3339, verify_token, TokenError, TokenKind, TrustedKeyRing,
+    VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
+    DEFAULT_MAX_WINDOW_MINUTES,
+};
+use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime, UtcOffset};
+
+use crate::attestation::{
+    verify_attestation, NodeKeyRing, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+    DEFAULT_ATTESTATION_SKEW_SECONDS,
+};
+use crate::cert::{parse_ed25519_public_key, validate_principal, CaSigner, CertKeyId};
+use crate::error::{ensure, SignerError as E};
+use crate::metrics::SignerMetrics;
+use crate::state::{grant_map_key, GrantRecord, StateStore};
+
+#[derive(Debug, Clone)]
+pub struct SignerConfig {
+    pub deployment_id: String,
+    pub state_dir: PathBuf,
+    pub issuer_keys: TrustedKeyRing,
+    pub node_keys: NodeKeyRing,
+    pub max_grant_minutes: u32,
+    pub max_window_minutes: u32,
+    pub token_clock_skew_seconds: i64,
+    pub attestation_max_age_seconds: i64,
+    pub attestation_clock_skew_seconds: i64,
+    pub strict_perms: bool,
+}
+
+impl SignerConfig {
+    #[must_use]
+    pub fn new(
+        deployment_id: impl Into<String>,
+        state_dir: impl Into<PathBuf>,
+        issuer_keys: TrustedKeyRing,
+        node_keys: NodeKeyRing,
+    ) -> Self {
+        Self {
+            deployment_id: deployment_id.into(),
+            state_dir: state_dir.into(),
+            issuer_keys,
+            node_keys,
+            max_grant_minutes: DEFAULT_MAX_GRANT_MINUTES,
+            max_window_minutes: DEFAULT_MAX_WINDOW_MINUTES,
+            token_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECONDS,
+            attestation_max_age_seconds: DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+            attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
+            strict_perms: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignRequest {
+    pub pod: String,
+    pub session: String,
+    pub user: String,
+    pub thread: String,
+    pub principal: String,
+    pub public_key: String,
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub attestations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignResponse {
+    pub certificate: String,
+    pub serial: u64,
+    pub key_id: String,
+    pub principal: String,
+    pub valid_after: u64,
+    pub valid_before: u64,
+    pub approved_nodes: Vec<String>,
+}
+
+type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+pub struct SignerService {
+    cfg: SignerConfig,
+    ca: CaSigner,
+    state: StateStore,
+    metrics: Arc<SignerMetrics>,
+    clock: ClockFn,
+}
+
+impl fmt::Debug for SignerService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignerService")
+            .field("ca", &self.ca)
+            .finish()
+    }
+}
+
+impl SignerService {
+    pub fn new(cfg: SignerConfig, ca: CaSigner) -> Result<Self, E> {
+        Self::with_clock(cfg, ca, Arc::new(OffsetDateTime::now_utc))
+    }
+
+    pub fn with_clock(cfg: SignerConfig, ca: CaSigner, clock: ClockFn) -> Result<Self, E> {
+        let ok = !cfg.deployment_id.is_empty() && cfg.deployment_id.trim() == cfg.deployment_id;
+        ensure(ok, E::Config("empty deployment_id".into()))?;
+        let state = StateStore::open(&cfg.state_dir, cfg.strict_perms)?;
+        Ok(Self {
+            cfg,
+            ca,
+            state,
+            metrics: Arc::new(SignerMetrics::new()),
+            clock,
+        })
+    }
+
+    pub fn ca_fingerprint(&self) -> &str {
+        self.ca.fingerprint()
+    }
+
+    pub fn metrics(&self) -> &Arc<SignerMetrics> {
+        &self.metrics
+    }
+
+    pub fn render_metrics(&self) -> String {
+        self.metrics.render_prometheus()
+    }
+
+    pub fn sign(&self, req: &SignRequest) -> Result<SignResponse, E> {
+        let t0 = Instant::now();
+        let res = self.sign_inner(req);
+        let secs = t0.elapsed().as_secs_f64();
+        if let Err(e) = &res {
+            self.metrics.record_refused(e.code());
+        } else {
+            self.metrics.record_cert_signed();
+        }
+        self.metrics.observe_request("sign", res.is_ok(), secs);
+        res
+    }
+
+    fn sign_inner(&self, req: &SignRequest) -> Result<SignResponse, E> {
+        let now = (self.clock)().to_offset(UtcOffset::UTC);
+        validate_principal(&req.principal)?;
+        let req_nodes = unique_nodes(&req.nodes)?;
+        let (user_key, key_fp) = parse_ed25519_public_key(&req.public_key)?;
+        self.check_attestations(&req_nodes, &req.attestations, now)?;
+        match req.token.as_deref() {
+            Some(tok) => self.sign_with_token(req, &req_nodes, &user_key, &key_fp, tok, now),
+            None => self.resign(req, &req_nodes, &user_key, &key_fp, now),
+        }
+    }
+
+    fn check_attestations(
+        &self,
+        req_nodes: &BTreeSet<String>,
+        atts: &[String],
+        now: OffsetDateTime,
+    ) -> Result<(), E> {
+        let (mut ok, mut errs) = (BTreeSet::new(), BTreeMap::new());
+        let (c, fp) = (&self.cfg, self.ca.fingerprint());
+        for raw in atts {
+            let r = verify_attestation(
+                raw,
+                &c.node_keys,
+                fp,
+                now,
+                c.attestation_max_age_seconds,
+                c.attestation_clock_skew_seconds,
+            );
+            match r {
+                Ok(v) => _ = ok.insert(v.payload.node),
+                Err(E::Attestation { node, reason }) => _ = errs.entry(node).or_insert(reason),
+                Err(_) => {}
+            }
+        }
+        for n in req_nodes {
+            if !ok.contains(n) {
+                let reason = errs
+                    .remove(n)
+                    .unwrap_or_else(|| "missing attestation".into());
+                return Err(E::Attestation {
+                    node: n.clone(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_approval(
+        &self,
+        raw: &str,
+        key_fp: &str,
+        now: OffsetDateTime,
+        ignore_expiry: bool,
+    ) -> Result<keywarden_token::VerifiedToken, E> {
+        let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+        opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
+        opts.max_grant_minutes = self.cfg.max_grant_minutes;
+        opts.expected_key_fingerprint = Some(key_fp.to_owned());
+        opts.ignore_expiry = ignore_expiry;
+        let res = verify_token(raw, &self.cfg.issuer_keys, &opts);
+        if !ignore_expiry {
+            let (iss, valid) = match &res {
+                Ok(v) => (v.claims.iss.as_str(), true),
+                Err(TokenError::IssuerMismatch { actual, .. }) => (actual.as_str(), false),
+                Err(_) => ("unknown", false),
+            };
+            self.metrics.record_token(iss, valid);
+        }
+        res.map_err(E::InvalidToken)
+    }
+
+    fn sign_with_token(
+        &self,
+        req: &SignRequest,
+        req_nodes: &BTreeSet<String>,
+        user_key: &ssh_key::PublicKey,
+        key_fp: &str,
+        raw_token: &str,
+        now: OffsetDateTime,
+    ) -> Result<SignResponse, E> {
+        let claims = self.verify_approval(raw_token, key_fp, now, false)?.claims;
+        let cm = |m: &str| E::ClaimMismatch(m.into());
+        let nm = |m: &str| E::NodeSetMismatch(m.into());
+        ensure(
+            claims.pod == req.pod && claims.session == req.session,
+            cm("pod/session"),
+        )?;
+        ensure(
+            claims.kind.is_ssh(),
+            E::InvalidTokenKind(claims.kind.as_str()),
+        )?;
+        let exp_min = if claims.kind == TokenKind::SshAmend {
+            0
+        } else {
+            claims.minutes
+        };
+        ensure(!req.minutes.is_some_and(|m| m != exp_min), cm("minutes"))?;
+        let tok_nodes = unique_nodes(claims.nodes.as_deref().unwrap_or_default())?;
+        let key = grant_map_key(&req.pod, &req.session);
+        let now_str = format_utc_rfc3339(now)?;
+        let max_win = Duration::minutes(i64::from(self.cfg.max_window_minutes));
+
+        self.state.transact(|state| {
+            ensure(!state.spent_jti.contains_key(&claims.jti), E::DuplicateJti)?;
+            let (valid_before, approved) = match claims.kind {
+                TokenKind::Ssh => {
+                    ensure(*req_nodes == tok_nodes, nm("nodes != ssh"))?;
+                    if let Some(g) = state.grants.get(&key) {
+                        let old_end = parse_utc_rfc3339(&g.window_end, "window_end")?;
+                        ensure(now >= old_end, E::GrantAlreadyExists)?;
+                    }
+                    let end = now + Duration::minutes(i64::from(claims.minutes));
+                    ensure(end <= now + max_win, E::WindowCapExceeded)?;
+                    (end, tok_nodes.clone())
+                }
+                TokenKind::SshExtend | TokenKind::SshAmend => {
+                    let g = state.grants.get(&key).ok_or(E::GrantNotFound)?;
+                    let cur = parse_utc_rfc3339(&g.window_end, "window_end")?;
+                    ensure(now < cur, E::GrantExpired)?;
+                    ensure(g.key_fingerprint == key_fp, E::KeyFingerprintMismatch)?;
+                    if claims.kind == TokenKind::SshExtend {
+                        let ok = *req_nodes == tok_nodes && tok_nodes == g.approved_nodes;
+                        ensure(ok, nm("extend"))?;
+                        let first = parse_utc_rfc3339(&g.first_grant_at, "first_grant_at")?;
+                        let end = cur + Duration::minutes(i64::from(claims.minutes));
+                        ensure(end <= first + max_win, E::WindowCapExceeded)?;
+                        (end, g.approved_nodes.clone())
+                    } else {
+                        let dup = tok_nodes.iter().any(|n| g.approved_nodes.contains(n));
+                        ensure(!dup, nm("amend exists"))?;
+                        let mut union = g.approved_nodes.clone();
+                        union.extend(tok_nodes.iter().cloned());
+                        ensure(req_nodes.is_subset(&union), nm("outside union"))?;
+                        (cur, union)
+                    }
+                }
+                other => return Err(E::InvalidTokenKind(other.as_str())),
+            };
+
+            let resp = self.issue_cert(req, user_key, &claims.jti, now, valid_before, &approved)?;
+            let end_str = format_utc_rfc3339(valid_before)?;
+            state.spent_jti.insert(claims.jti.clone(), now_str.clone());
+            if claims.kind == TokenKind::Ssh {
+                state.grants.insert(
+                    key,
+                    GrantRecord {
+                        pod: req.pod.clone(),
+                        session: req.session.clone(),
+                        key_fingerprint: key_fp.to_owned(),
+                        approved_nodes: approved,
+                        first_grant_at: now_str,
+                        window_end: end_str,
+                        tokens: vec![raw_token.to_owned()],
+                        serials: vec![resp.serial],
+                    },
+                );
+            } else {
+                let g = state.grants.get_mut(&key).ok_or(E::GrantNotFound)?;
+                if claims.kind == TokenKind::SshExtend {
+                    g.window_end = end_str;
+                } else {
+                    g.approved_nodes = approved;
+                }
+                g.tokens.push(raw_token.to_owned());
+                g.serials.push(resp.serial);
+            }
+            Ok(resp)
+        })
+    }
+
+    fn resign(
+        &self,
+        req: &SignRequest,
+        req_nodes: &BTreeSet<String>,
+        user_key: &ssh_key::PublicKey,
+        key_fp: &str,
+        now: OffsetDateTime,
+    ) -> Result<SignResponse, E> {
+        let key = grant_map_key(&req.pod, &req.session);
+        self.state.transact(|state| {
+            let g = state.grants.get_mut(&key).ok_or(E::GrantNotFound)?;
+            let same = g.pod == req.pod && g.session == req.session && !g.tokens.is_empty();
+            ensure(same, E::GrantNotFound)?;
+            ensure(g.key_fingerprint == key_fp, E::KeyFingerprintMismatch)?;
+            let win_end = parse_utc_rfc3339(&g.window_end, "window_end")?;
+            ensure(now < win_end, E::GrantExpired)?;
+            let (mut union, mut last_jti) = (BTreeSet::new(), String::new());
+            for stored in &g.tokens {
+                let c = self.verify_approval(stored, key_fp, now, true)?.claims;
+                ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
+                ensure(
+                    c.pod == g.pod && c.session == g.session,
+                    E::ClaimMismatch("stored".into()),
+                )?;
+                if matches!(c.kind, TokenKind::Ssh | TokenKind::SshAmend) {
+                    union.extend(c.nodes.unwrap_or_default());
+                }
+                last_jti = c.jti;
+            }
+            let ok = req_nodes.is_subset(&g.approved_nodes) && req_nodes.is_subset(&union);
+            ensure(ok, E::NodeSetMismatch("outside approved".into()))?;
+            let valid_before = match req.minutes {
+                Some(0) => return Err(E::InvalidRequest("minutes >= 1".into())),
+                Some(m) => now
+                    .checked_add(Duration::minutes(i64::from(m)))
+                    .unwrap_or(win_end)
+                    .min(win_end),
+                None => win_end,
+            };
+            let resp = self.issue_cert(
+                req,
+                user_key,
+                &last_jti,
+                now,
+                valid_before,
+                &g.approved_nodes,
+            )?;
+            g.serials.push(resp.serial);
+            Ok(resp)
+        })
+    }
+
+    fn issue_cert(
+        &self,
+        req: &SignRequest,
+        user_key: &ssh_key::PublicKey,
+        approval: &str,
+        after: OffsetDateTime,
+        before: OffsetDateTime,
+        approved: &BTreeSet<String>,
+    ) -> Result<SignResponse, E> {
+        let bt = |_| E::InvalidRequest("bad time".into());
+        let a = u64::try_from(after.unix_timestamp()).map_err(bt)?;
+        let b = u64::try_from(before.unix_timestamp()).map_err(bt)?;
+        let kid = CertKeyId {
+            user: &req.user,
+            thread: &req.thread,
+            pod: &req.pod,
+            session: &req.session,
+            approval,
+            expiry_epoch: b,
+            nodes: &req.nodes,
+        };
+        let s = self
+            .ca
+            .sign_user_cert(user_key, &req.principal, &kid, a, b)?;
+        Ok(SignResponse {
+            certificate: s.certificate,
+            serial: s.serial,
+            key_id: s.key_id,
+            principal: s.principal,
+            valid_after: s.valid_after,
+            valid_before: s.valid_before,
+            approved_nodes: approved.iter().cloned().collect(),
+        })
+    }
+}
+
+fn unique_nodes(nodes: &[String]) -> Result<BTreeSet<String>, E> {
+    ensure(!nodes.is_empty(), E::InvalidRequest("empty nodes".into()))?;
+    let mut set = BTreeSet::new();
+    for n in nodes {
+        let ok = !n.is_empty() && n.trim() == n && set.insert(n.clone());
+        ensure(ok, E::InvalidRequest("nodes must be unique".into()))?;
+    }
+    Ok(set)
+}

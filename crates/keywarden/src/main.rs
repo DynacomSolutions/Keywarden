@@ -1,5 +1,50 @@
+use std::collections::BTreeMap;
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use keywarden_signer::{
+    CaSigner, NodeKeyRing, ServerConfig, SignerConfig, SignerServer, SignerService,
+};
+use keywarden_token::{
+    TrustedKey, TrustedKeyRing, DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES,
+};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssuerKeyEntry {
+    kid: String,
+    iss: String,
+    public_key_hex: String,
+}
+
+fn load_issuer_keys_file(path: &Path) -> Result<TrustedKeyRing, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read issuer keys: {e}"))?;
+    let entries: Vec<IssuerKeyEntry> =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid issuer keys JSON: {e}"))?;
+    let mut ring = TrustedKeyRing::new();
+    for entry in entries {
+        let key = TrustedKey::from_hex(entry.kid, entry.iss, &entry.public_key_hex)
+            .map_err(|e| e.to_string())?;
+        ring.insert(key).map_err(|e| e.to_string())?;
+    }
+    Ok(ring)
+}
+
+fn load_node_keys_file(path: &Path) -> Result<NodeKeyRing, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read node keys: {e}"))?;
+    let map: BTreeMap<String, String> =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid node keys JSON: {e}"))?;
+    let mut ring = NodeKeyRing::new();
+    for (node, encoded) in map {
+        ring.insert_encoded(node, &encoded)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(ring)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -31,6 +76,101 @@ fn usage() -> &'static str {
     "Usage: keywarden <broker|signer|node> | --version | --help"
 }
 
+fn signer_usage() -> &'static str {
+    "Usage: keywarden signer --socket <path> --state-dir <dir> --ca-key <path> \
+     --deployment-id <id> --allowed-uid <uid> --issuer-keys <json> --node-keys <json> \
+     [--max-grant-minutes <n>] [--max-window-minutes <n>] [--no-strict-perms] [--no-seccomp]"
+}
+
+fn run_signer<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut socket_path: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut ca_key_path: Option<PathBuf> = None;
+    let mut deployment_id: Option<String> = None;
+    let mut allowed_uid: Option<u32> = None;
+    let mut issuer_keys_path: Option<PathBuf> = None;
+    let mut node_keys_path: Option<PathBuf> = None;
+    let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
+    let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
+    let mut strict_perms = true;
+    let mut enable_seccomp = cfg!(target_os = "linux");
+
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let mut next_val = |flag: &str| -> Result<String, String> {
+            iter.next()
+                .map(|v| v.as_ref().to_owned())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg.as_ref() {
+            "--socket" => socket_path = Some(PathBuf::from(next_val("--socket")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_val("--state-dir")?)),
+            "--ca-key" => ca_key_path = Some(PathBuf::from(next_val("--ca-key")?)),
+            "--deployment-id" => deployment_id = Some(next_val("--deployment-id")?),
+            "--allowed-uid" => {
+                let raw = next_val("--allowed-uid")?;
+                allowed_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --allowed-uid '{raw}'"))?,
+                );
+            }
+            "--issuer-keys" => issuer_keys_path = Some(PathBuf::from(next_val("--issuer-keys")?)),
+            "--node-keys" => node_keys_path = Some(PathBuf::from(next_val("--node-keys")?)),
+            "--max-grant-minutes" => {
+                let raw = next_val("--max-grant-minutes")?;
+                max_grant_minutes = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-grant-minutes '{raw}'"))?;
+            }
+            "--max-window-minutes" => {
+                let raw = next_val("--max-window-minutes")?;
+                max_window_minutes = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-window-minutes '{raw}'"))?;
+            }
+            "--no-strict-perms" => strict_perms = false,
+            "--no-seccomp" => enable_seccomp = false,
+            "--help" | "-h" => return Ok(signer_usage().to_owned()),
+            other => return Err(format!("unknown signer flag '{other}'\n{}", signer_usage())),
+        }
+    }
+
+    let socket_path = socket_path.ok_or_else(|| "missing --socket".to_owned())?;
+    let state_dir = state_dir.ok_or_else(|| "missing --state-dir".to_owned())?;
+    let ca_key_path = ca_key_path.ok_or_else(|| "missing --ca-key".to_owned())?;
+    let deployment_id = deployment_id.ok_or_else(|| "missing --deployment-id".to_owned())?;
+    let allowed_broker_uid = allowed_uid.ok_or_else(|| "missing --allowed-uid".to_owned())?;
+    let issuer_keys_path = issuer_keys_path.ok_or_else(|| "missing --issuer-keys".to_owned())?;
+    let node_keys_path = node_keys_path.ok_or_else(|| "missing --node-keys".to_owned())?;
+
+    let issuer_keys = load_issuer_keys_file(&issuer_keys_path)?;
+    let node_keys = load_node_keys_file(&node_keys_path)?;
+    let ca = CaSigner::from_file(&ca_key_path, strict_perms).map_err(|e| e.to_string())?;
+
+    let mut svc_cfg = SignerConfig::new(deployment_id, state_dir, issuer_keys, node_keys);
+    svc_cfg.max_grant_minutes = max_grant_minutes;
+    svc_cfg.max_window_minutes = max_window_minutes;
+    svc_cfg.strict_perms = strict_perms;
+
+    let service = Arc::new(SignerService::new(svc_cfg, ca).map_err(|e| e.to_string())?);
+    let server = SignerServer::bind(
+        ServerConfig {
+            socket_path,
+            allowed_broker_uid,
+            strict_perms,
+            enable_seccomp,
+        },
+        service,
+    )
+    .map_err(|e| e.to_string())?;
+    server.serve().map_err(|e| e.to_string())?;
+    Ok(String::new())
+}
+
 fn run<I, S>(mut args: I) -> Result<String, String>
 where
     I: Iterator<Item = S>,
@@ -44,6 +184,7 @@ where
         "--help" | "-h" => Ok(usage().to_owned()),
         "--version" | "-V" => Ok(format!("keywarden {}", env!("CARGO_PKG_VERSION"))),
         other => match Role::parse(other) {
+            Some(Role::Signer) => run_signer(args),
             Some(role) => Err(format!(
                 "role '{}' is not yet implemented in this scaffold (token crate version {})",
                 role.as_str(),
@@ -57,7 +198,9 @@ where
 fn main() -> ExitCode {
     match run(env::args()) {
         Ok(msg) => {
-            println!("{msg}");
+            if !msg.is_empty() {
+                println!("{msg}");
+            }
             ExitCode::SUCCESS
         }
         Err(msg) => {
@@ -87,6 +230,9 @@ mod tests {
         assert!(run(["keywarden", "--help"].into_iter())
             .expect("help succeeds")
             .contains("broker|signer|node"));
+        assert!(run(["keywarden", "signer", "--help"].into_iter())
+            .expect("signer help succeeds")
+            .contains("--socket"));
     }
 
     #[test]
