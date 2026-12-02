@@ -32,6 +32,30 @@ impl HomeProvisioner for RealHomeProvisioner {
     }
 }
 
+fn verify_existing_home_dir(path: &Path, uid: u32, enforce_chown: bool) -> Result<(), NodeError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| NodeError::StateIo(e.to_string()))?;
+    if meta.file_type().is_symlink() {
+        return Err(NodeError::Permission(format!(
+            "home directory {} is a symlink",
+            path.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(NodeError::Permission(format!(
+            "home path {} is not a directory",
+            path.display()
+        )));
+    }
+    if enforce_chown && meta.uid() != uid {
+        return Err(NodeError::Permission(format!(
+            "home directory {} is owned by uid {}, expected {uid}",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    Ok(())
+}
+
 /// Verifies or creates a home directory. When `enforce_chown` is false, UID ownership is not
 /// changed or checked so unprivileged unit tests can exercise symlink rejection and permissions.
 pub fn ensure_home_dir(
@@ -44,34 +68,8 @@ pub fn ensure_home_dir(
         fs::create_dir_all(parent).map_err(|e| NodeError::StateIo(e.to_string()))?;
     }
 
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(NodeError::Permission(format!(
-                    "home directory {} is a symlink",
-                    path.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(NodeError::Permission(format!(
-                    "home path {} is not a directory",
-                    path.display()
-                )));
-            }
-            if enforce_chown && meta.uid() != uid {
-                return Err(NodeError::Permission(format!(
-                    "home directory {} is owned by uid {}, expected {uid}",
-                    path.display(),
-                    meta.uid()
-                )));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(path)
-                .map_err(|err| NodeError::StateIo(err.to_string()))?;
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))
                 .map_err(|err| NodeError::StateIo(err.to_string()))?;
             if enforce_chown {
@@ -80,7 +78,10 @@ pub fn ensure_home_dir(
             }
             Ok(())
         }
-        Err(e) => Err(NodeError::StateIo(e.to_string())),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            verify_existing_home_dir(path, uid, enforce_chown)
+        }
+        Err(err) => Err(NodeError::StateIo(err.to_string())),
     }
 }
 

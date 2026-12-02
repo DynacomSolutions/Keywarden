@@ -2,15 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::process::{getuid, kill_process, Pid, Signal};
+use rustix::process::{
+    getuid, kill_process, pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal,
+};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::is_valid_user;
+use crate::identity::{is_valid_user, uid_for};
 use crate::state::{
     atomic_write, bump_counter, list_user_records, read_attestation_state, read_counters,
     read_revocation_state, CounterKind, Counters,
@@ -47,7 +51,7 @@ pub trait SessionRuntime {
     fn terminate_user_sessions(&self, user: &str) -> Result<u64, NodeError>;
 
     /// Kills leftover processes owned by `uid` by exact PID and returns how many PIDs were signalled.
-    fn kill_leftover_pids(&self, uid: u32) -> Result<u64, NodeError>;
+    fn kill_leftover_pids(&self, cfg: &NodeConfig, uid: u32) -> Result<u64, NodeError>;
 
     /// Reads new accepted agent logins from the `sshd` journal since the saved cursor.
     fn count_accepted_logins(&self, cfg: &NodeConfig) -> Result<u64, NodeError>;
@@ -97,6 +101,11 @@ impl SessionRuntime for SystemSessionRuntime {
     }
 
     fn terminate_user_sessions(&self, user: &str) -> Result<u64, NodeError> {
+        if !is_valid_user(user) {
+            return Err(NodeError::Permission(format!(
+                "refusing to terminate sessions for non-agent user '{user}'"
+            )));
+        }
         let active = self.list_active_sessions().unwrap_or_default();
         let sessions = active.get(user).cloned().unwrap_or_default();
         let mut ended = 0u64;
@@ -123,9 +132,22 @@ impl SessionRuntime for SystemSessionRuntime {
         Ok(ended)
     }
 
-    fn kill_leftover_pids(&self, uid: u32) -> Result<u64, NodeError> {
-        let my_pid = std::process::id();
-        let mut targets = Vec::new();
+    fn kill_leftover_pids(&self, cfg: &NodeConfig, uid: u32) -> Result<u64, NodeError> {
+        let current_uid = getuid().as_raw();
+        let uid_end = cfg.uid_base.saturating_add(cfg.uid_range);
+        if uid == 0 || uid == current_uid || uid < cfg.uid_base || uid >= uid_end {
+            return Err(NodeError::Permission(format!(
+                "refusing to kill processes for out-of-range or protected uid {uid}"
+            )));
+        }
+
+        let current_pid = std::process::id();
+        enum KillTarget {
+            PidFd(OwnedFd),
+            Fallback { pid: Pid, starttime: String },
+        }
+
+        let mut targets: Vec<KillTarget> = Vec::new();
         let entries = fs::read_dir("/proc").map_err(|e| NodeError::StateIo(e.to_string()))?;
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -135,59 +157,161 @@ impl SessionRuntime for SystemSessionRuntime {
             let Ok(raw_pid) = name_str.parse::<u32>() else {
                 continue;
             };
-            if raw_pid == 0 || raw_pid == my_pid {
+            if raw_pid <= 1 || raw_pid == current_pid {
                 continue;
             }
-            let Ok(meta) = fs::metadata(entry.path()) else {
+            let proc_path = entry.path();
+            let Ok(meta) = fs::metadata(&proc_path) else {
                 continue;
             };
-            if meta.uid() == uid {
-                if let Ok(pid_i32) = i32::try_from(raw_pid) {
-                    if let Some(pid) = Pid::from_raw(pid_i32) {
-                        targets.push(pid);
+            if meta.uid() != uid {
+                continue;
+            }
+            let Some(pid) = i32::try_from(raw_pid).ok().and_then(Pid::from_raw) else {
+                continue;
+            };
+            match pidfd_open(pid, PidfdFlags::NONBLOCK) {
+                Ok(fd) => {
+                    // Re-verify process UID after pinning the PID with pidfd_open.
+                    let Ok(verified_meta) = fs::metadata(&proc_path) else {
+                        continue;
+                    };
+                    if verified_meta.uid() != uid {
+                        continue;
+                    }
+                    targets.push(KillTarget::PidFd(fd));
+                }
+                Err(rustix::io::Errno::NOSYS) => {
+                    if let Some(starttime) = read_proc_starttime(raw_pid) {
+                        let Ok(verified_meta) = fs::metadata(&proc_path) else {
+                            continue;
+                        };
+                        if verified_meta.uid() == uid {
+                            targets.push(KillTarget::Fallback { pid, starttime });
+                        }
                     }
                 }
+                Err(_) => continue,
             }
         }
 
         let mut killed = 0u64;
-        for pid in &targets {
-            if kill_process(*pid, Signal::Term).is_ok() {
+        for target in &targets {
+            let signalled = match target {
+                KillTarget::PidFd(fd) => pidfd_send_signal(fd, Signal::Term).is_ok(),
+                KillTarget::Fallback { pid, starttime } => {
+                    if proc_matches_uid_and_starttime(*pid, uid, starttime) {
+                        kill_process(*pid, Signal::Term).is_ok()
+                    } else {
+                        false
+                    }
+                }
+            };
+            if signalled {
                 killed = killed.saturating_add(1);
             }
         }
         if !targets.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            for pid in &targets {
-                let _ = kill_process(*pid, Signal::Kill);
+            for target in &targets {
+                match target {
+                    KillTarget::PidFd(fd) => {
+                        let _ = pidfd_send_signal(fd, Signal::Kill);
+                    }
+                    KillTarget::Fallback { pid, starttime } => {
+                        if proc_matches_uid_and_starttime(*pid, uid, starttime) {
+                            let _ = kill_process(*pid, Signal::Kill);
+                        }
+                    }
+                }
             }
         }
         Ok(killed)
     }
 
     fn count_accepted_logins(&self, cfg: &NodeConfig) -> Result<u64, NodeError> {
-        fs::create_dir_all(&cfg.state_dir).map_err(|e| NodeError::StateIo(e.to_string()))?;
-        let cursor_file = cfg.state_dir.join("journal.cursor");
-        let output = Command::new("journalctl")
+        count_accepted_logins_with_bin(cfg, Path::new("journalctl"))
+    }
+}
+
+fn read_proc_starttime(raw_pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{raw_pid}/stat")).ok()?;
+    let after_comm = stat.rfind(')')?;
+    let rest = stat.get(after_comm + 1..)?;
+    rest.split_whitespace().nth(19).map(str::to_owned)
+}
+
+fn proc_matches_uid_and_starttime(pid: Pid, expected_uid: u32, expected_starttime: &str) -> bool {
+    let Ok(raw_pid) = u32::try_from(pid.as_raw_nonzero().get()) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(format!("/proc/{raw_pid}")) else {
+        return false;
+    };
+    if meta.uid() != expected_uid {
+        return false;
+    }
+    read_proc_starttime(raw_pid).as_deref() == Some(expected_starttime)
+}
+
+fn parse_journal_cursor(stdout: &str) -> Option<&str> {
+    for line in stdout.lines().rev() {
+        if let Some(cursor) = line.strip_prefix("-- cursor: ") {
+            let trimmed = cursor.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Counts accepted agent logins using the given `journalctl` binary.
+///
+/// On first run (when `journal.cursor` does not exist), initialises the cursor at the latest
+/// entry (`0600`) and returns `0` without replaying historical logins.
+pub fn count_accepted_logins_with_bin(
+    cfg: &NodeConfig,
+    journalctl_bin: &Path,
+) -> Result<u64, NodeError> {
+    fs::create_dir_all(&cfg.state_dir).map_err(|e| NodeError::StateIo(e.to_string()))?;
+    let cursor_file = cfg.state_dir.join("journal.cursor");
+    if !cursor_file.exists() {
+        let output = Command::new(journalctl_bin)
             .arg("-u")
             .arg(&cfg.sshd_unit)
-            .arg("--cursor-file")
-            .arg(&cursor_file)
-            .args(["--no-pager", "--output=cat"])
+            .args(["-n", "1", "--show-cursor", "-o", "cat", "--no-pager"])
             .output();
-        let Ok(output) = output else {
-            return Ok(0);
-        };
-        if !output.status.success() {
-            return Ok(0);
+        if let Ok(output) = output {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(cursor) = parse_journal_cursor(&stdout) {
+                    atomic_write(&cursor_file, format!("{cursor}\n").as_bytes(), 0o600)?;
+                }
+            }
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let count = stdout
-            .lines()
-            .filter(|line| is_accepted_agent_login_line(line))
-            .count() as u64;
-        Ok(count)
+        return Ok(0);
     }
+
+    let output = Command::new(journalctl_bin)
+        .arg("-u")
+        .arg(&cfg.sshd_unit)
+        .arg("--cursor-file")
+        .arg(&cursor_file)
+        .args(["--no-pager", "--output=cat"])
+        .output();
+    let Ok(output) = output else {
+        return Ok(0);
+    };
+    if !output.status.success() {
+        return Ok(0);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let count = stdout
+        .lines()
+        .filter(|line| is_accepted_agent_login_line(line))
+        .count() as u64;
+    Ok(count)
 }
 
 /// Checks whether a single `sshd` journal line records an accepted login for an `agent-` user.
@@ -233,6 +357,14 @@ pub fn run_reap(
         if !is_valid_user(&rec.user) {
             continue;
         }
+        let expected_uid = uid_for(&rec.user, cfg);
+        if rec.uid != expected_uid {
+            eprintln!(
+                "keywarden-node: skipping user record {} with mismatched uid {} (expected {})",
+                rec.user, rec.uid, expected_uid
+            );
+            continue;
+        }
         let user_sessions = active_by_user
             .get(&rec.user)
             .map(Vec::as_slice)
@@ -246,10 +378,11 @@ pub fn run_reap(
             if cfg.kill_leftovers
                 && now.saturating_sub(rec.expires) >= LEFTOVER_KILL_GRACE_SECONDS
                 && rec.uid >= cfg.uid_base
+                && rec.uid < cfg.uid_base.saturating_add(cfg.uid_range)
                 && rec.uid > 0
                 && rec.uid != my_uid
             {
-                let killed = runtime.kill_leftover_pids(rec.uid)?;
+                let killed = runtime.kill_leftover_pids(cfg, rec.uid)?;
                 leftovers_killed = leftovers_killed.saturating_add(killed);
             }
         } else if !user_sessions.is_empty() {

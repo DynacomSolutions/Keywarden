@@ -27,8 +27,9 @@ pub use principals::{
     MAX_EXPIRY_SLACK_SECONDS,
 };
 pub use reap::{
-    is_accepted_agent_login_line, render_prometheus_metrics, run_reap, run_reap_live,
-    ActiveSession, ReapSummary, SessionRuntime, SystemSessionRuntime, LEFTOVER_KILL_GRACE_SECONDS,
+    count_accepted_logins_with_bin, is_accepted_agent_login_line, render_prometheus_metrics,
+    run_reap, run_reap_live, ActiveSession, ReapSummary, SessionRuntime, SystemSessionRuntime,
+    LEFTOVER_KILL_GRACE_SECONDS,
 };
 pub use state::{
     atomic_write, bump_counter, list_user_records, read_attestation_state, read_counters,
@@ -36,4 +37,6 @@ pub use state::{
     write_revocation_state, write_user_record, AttestationState, CounterKind, Counters,
     RevocationState, UserRecord,
 };
-pub use userdb::{UserDbServer, MAX_VARLINK_MESSAGE_BYTES, VARLINK_CONN_TIMEOUT};
+pub use userdb::{
+    UserDbServer, MAX_CONNS, MAX_VARLINK_MESSAGE_BYTES, VARLINK_CONN_LIFETIME, VARLINK_CONN_TIMEOUT,
+};

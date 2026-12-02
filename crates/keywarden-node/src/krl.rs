@@ -1,6 +1,7 @@
 //! OpenSSH KRL (Key Revocation List) builder with `sshd -t` validation and atomic install.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -23,8 +24,9 @@ pub trait KrlRunner {
         serials: &BTreeSet<u64>,
     ) -> Result<(), NodeError>;
 
-    /// Validates `sshd` configuration (typically `sshd -t`) before replacing the live KRL.
-    fn validate_sshd(&self, sshd_bin: &Path) -> Result<(), NodeError>;
+    /// Validates `sshd` configuration against the candidate KRL at `candidate_krl_path`
+    /// before replacing the live KRL.
+    fn validate_sshd(&self, cfg: &NodeConfig, candidate_krl_path: &Path) -> Result<(), NodeError>;
 }
 
 /// Production KRL runner backed by `ssh-keygen -k` and `sshd -t`.
@@ -98,11 +100,17 @@ impl KrlRunner for SystemKrlRunner {
         Ok(())
     }
 
-    fn validate_sshd(&self, sshd_bin: &Path) -> Result<(), NodeError> {
-        let output = Command::new(sshd_bin)
+    fn validate_sshd(&self, cfg: &NodeConfig, candidate_krl_path: &Path) -> Result<(), NodeError> {
+        let mut revoked_opt = OsString::from("RevokedKeys=");
+        revoked_opt.push(candidate_krl_path);
+        let output = Command::new(&cfg.sshd_bin)
             .arg("-t")
+            .arg("-o")
+            .arg(&revoked_opt)
             .output()
-            .map_err(|e| NodeError::Krl(format!("failed to run {}: {e}", sshd_bin.display())))?;
+            .map_err(|e| {
+                NodeError::Krl(format!("failed to run {}: {e}", cfg.sshd_bin.display()))
+            })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(NodeError::Krl(format!(
@@ -114,8 +122,8 @@ impl KrlRunner for SystemKrlRunner {
     }
 }
 
-/// Builds a new KRL in a temporary file, runs `sshd -t`, and atomically replaces
-/// `cfg.revoked_keys_file`.
+/// Builds a new KRL in a temporary file, runs `sshd -t -o RevokedKeys=<tmp>`, and atomically
+/// replaces `cfg.revoked_keys_file`.
 pub fn rebuild_and_install_krl(
     cfg: &NodeConfig,
     serials: &BTreeSet<u64>,
@@ -137,7 +145,7 @@ pub fn rebuild_and_install_krl(
         if let Ok(f) = File::open(&tmp_path) {
             let _ = f.sync_all();
         }
-        runner.validate_sshd(&cfg.sshd_bin)?;
+        runner.validate_sshd(cfg, &tmp_path)?;
         fs::rename(&tmp_path, target).map_err(|e| NodeError::Krl(e.to_string()))?;
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();

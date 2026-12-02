@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use keywarden_node::{
-    attest_once, ensure_home_dir, is_accepted_agent_login_line, is_valid_user,
-    load_node_signing_key, parse_key_id, read_counters, read_revocation_state, read_user_record,
-    rebuild_and_install_krl, run_principals, run_reap, sync_revocations_once, uid_for,
-    ActiveSession, HomeProvisioner, KrlRunner, NodeConfig, NodeError, NodeProber, ProbeResult,
-    RevocationEntry, SessionRuntime, SystemKrlRunner, UnixBrokerClient, UserDbServer,
+    attest_once, count_accepted_logins_with_bin, ensure_home_dir, is_accepted_agent_login_line,
+    is_valid_user, load_node_signing_key, parse_key_id, read_counters, read_revocation_state,
+    read_user_record, rebuild_and_install_krl, run_principals, run_reap, sync_revocations_once,
+    uid_for, write_user_record, ActiveSession, HomeProvisioner, KrlRunner, NodeConfig, NodeError,
+    NodeProber, ProbeResult, RevocationEntry, SessionRuntime, SystemKrlRunner,
+    SystemSessionRuntime, UnixBrokerClient, UserDbServer, UserRecord,
 };
 use keywarden_signer::attestation::{
     verify_attestation, NodeKeyRing, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
@@ -252,7 +253,11 @@ fn userdb_varlink_over_unix_socket() {
     assert_eq!(rec["gid"], cfg.gid);
     assert_eq!(rec["disposition"], "regular");
     assert_eq!(rec["service"], "io.dynacom.AgentUsers");
-    assert_eq!(rec["incomplete"], false);
+    assert!(
+        rec.get("incomplete").is_none(),
+        "incomplete must not appear inside record"
+    );
+    assert_eq!(by_name["parameters"]["incomplete"], false);
     assert!(rec["realName"].as_str().unwrap().contains("pod-9"));
 
     // Lookup by UID scans state files.
@@ -327,7 +332,7 @@ impl SessionRuntime for MockSessionRuntime {
         Ok(removed)
     }
 
-    fn kill_leftover_pids(&self, uid: u32) -> Result<u64, NodeError> {
+    fn kill_leftover_pids(&self, _cfg: &NodeConfig, uid: u32) -> Result<u64, NodeError> {
         self.killed_uids.lock().unwrap().push(uid);
         Ok(1)
     }
@@ -442,6 +447,16 @@ fn reap_expires_sessions_kills_leftovers_and_writes_prometheus() {
 
 struct RealKrlMockSshd {
     sshd_ok: bool,
+    seen_candidates: Mutex<Vec<PathBuf>>,
+}
+
+impl RealKrlMockSshd {
+    fn new(sshd_ok: bool) -> Self {
+        Self {
+            sshd_ok,
+            seen_candidates: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl KrlRunner for RealKrlMockSshd {
@@ -454,7 +469,15 @@ impl KrlRunner for RealKrlMockSshd {
         SystemKrlRunner.build_krl(out_path, ca_public_key, serials)
     }
 
-    fn validate_sshd(&self, _sshd_bin: &Path) -> Result<(), NodeError> {
+    fn validate_sshd(&self, _cfg: &NodeConfig, candidate_krl_path: &Path) -> Result<(), NodeError> {
+        assert!(
+            candidate_krl_path.exists(),
+            "candidate KRL path must exist during sshd validation"
+        );
+        self.seen_candidates
+            .lock()
+            .unwrap()
+            .push(candidate_krl_path.to_path_buf());
         if self.sshd_ok {
             Ok(())
         } else {
@@ -524,9 +547,24 @@ fn krl_builder_atomic_rename_and_real_ssh_keygen_verify() {
     // Build KRL revoking only cert1's serial.
     let mut serials = BTreeSet::new();
     serials.insert(cert1.serial);
-    rebuild_and_install_krl(&cfg, &serials, &RealKrlMockSshd { sshd_ok: true })
-        .expect("build and install KRL");
+    let ok_runner = RealKrlMockSshd::new(true);
+    rebuild_and_install_krl(&cfg, &serials, &ok_runner).expect("build and install KRL");
     assert!(cfg.revoked_keys_file.exists());
+    let seen = ok_runner.seen_candidates.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_ne!(
+        seen[0], cfg.revoked_keys_file,
+        "validate_sshd must receive the temporary candidate KRL path"
+    );
+    assert!(
+        seen[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".krl.tmp.")),
+        "expected temporary candidate KRL filename, got {}",
+        seen[0].display()
+    );
+    drop(seen);
 
     // Verify with real `ssh-keygen -Q`: cert1 is REVOKED (exit 1), cert2 is allowed (exit 0).
     let q1 = Command::new("ssh-keygen")
@@ -549,7 +587,7 @@ fn krl_builder_atomic_rename_and_real_ssh_keygen_verify() {
     // If `sshd -t` fails, the existing KRL file must remain untouched.
     let before = fs::read(&cfg.revoked_keys_file).unwrap();
     serials.insert(cert2.serial);
-    assert!(rebuild_and_install_krl(&cfg, &serials, &RealKrlMockSshd { sshd_ok: false }).is_err());
+    assert!(rebuild_and_install_krl(&cfg, &serials, &RealKrlMockSshd::new(false)).is_err());
     let after = fs::read(&cfg.revoked_keys_file).unwrap();
     assert_eq!(before, after);
 }
@@ -733,7 +771,7 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
     let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
 
     let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
-    let krl_runner = RealKrlMockSshd { sshd_ok: true };
+    let krl_runner = RealKrlMockSshd::new(true);
     let mut active = BTreeMap::new();
     active.insert(
         "agent-0123456789".to_owned(),
@@ -791,4 +829,291 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
 
     shutdown.store(true, Ordering::Relaxed);
     handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn revocation_and_termination_reject_non_agent_usernames() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+
+    let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca_pub_str = ca_priv.public_key().to_openssh().unwrap();
+    fs::write(&cfg.ca_public_key_file, format!("{ca_pub_str}\n")).unwrap();
+
+    // SystemSessionRuntime must directly reject non-agent usernames.
+    assert!(matches!(
+        SystemSessionRuntime.terminate_user_sessions("root"),
+        Err(NodeError::Permission(_))
+    ));
+    assert!(matches!(
+        SystemSessionRuntime.terminate_user_sessions("thomas"),
+        Err(NodeError::Permission(_))
+    ));
+
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![
+            RevocationEntry {
+                id: 1,
+                serial: 4001,
+                user: Some("root".to_owned()),
+            },
+            RevocationEntry {
+                id: 2,
+                serial: 4002,
+                user: Some("thomas".to_owned()),
+            },
+            RevocationEntry {
+                id: 3,
+                serial: 4003,
+                user: Some("agent-0123456789".to_owned()),
+            },
+        ],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = MockSessionRuntime {
+        active: Mutex::new(BTreeMap::new()),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 0,
+    };
+
+    let res = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("sync succeeds");
+    assert_eq!(res.applied_count, 3);
+    assert_eq!(res.terminated_users, vec!["agent-0123456789"]);
+    assert_eq!(
+        rt.terminated.lock().unwrap().as_slice(),
+        &["agent-0123456789"]
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn node_signing_key_loader_enforces_nofollow_and_exact_modes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let key_path = tmp.path().join("node.key");
+    let sk = SigningKey::from_bytes(&[9u8; 32]);
+    let key_hex = hex::encode(sk.to_bytes());
+    fs::write(&key_path, format!("{key_hex}\n")).unwrap();
+
+    // Symlink to a 0600 key must be rejected.
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let link_path = tmp.path().join("node-link.key");
+    symlink(&key_path, &link_path).unwrap();
+    assert!(matches!(
+        load_node_signing_key(&link_path, true),
+        Err(NodeError::Permission(_))
+    ));
+    assert!(matches!(
+        load_node_signing_key(&link_path, false),
+        Err(NodeError::Permission(_))
+    ));
+
+    // Reject 0700 and 0644 in strict mode.
+    for bad_mode in [0o700, 0o644, 0o660] {
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+        assert!(
+            matches!(
+                load_node_signing_key(&key_path, true),
+                Err(NodeError::Permission(_))
+            ),
+            "mode {bad_mode:04o} should be rejected"
+        );
+    }
+
+    // Accept 0600 and 0400 in strict mode.
+    for ok_mode in [0o600, 0o400] {
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(ok_mode)).unwrap();
+        let loaded = load_node_signing_key(&key_path, true)
+            .unwrap_or_else(|e| panic!("mode {ok_mode:04o} should succeed: {e}"));
+        assert_eq!(loaded.to_bytes(), sk.to_bytes());
+    }
+    // Restore writable mode so TempDir cleanup always succeeds.
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn userdb_serves_concurrent_connections_while_first_is_idle() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    let user = "agent-0123456789";
+
+    let sock_path = tmp.path().join("userdb-concurrent.sock");
+    let server = UserDbServer::bind(cfg.clone(), &sock_path).expect("bind userdb");
+    let shutdown = server.shutdown_handle();
+    let handle = thread::spawn(move || server.serve().expect("serve userdb"));
+
+    // Hold a first connection open and completely idle.
+    let _idle_conn = UnixStream::connect(&sock_path).expect("connect idle client");
+    thread::sleep(Duration::from_millis(50));
+
+    // A second connection must still be served immediately.
+    let mut second = UnixStream::connect(&sock_path).expect("connect second client");
+    second
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut req = serde_json::to_vec(&json!({
+        "method": "io.systemd.UserDatabase.GetUserRecord",
+        "parameters": {
+            "userName": user,
+            "service": cfg.service_name
+        }
+    }))
+    .unwrap();
+    req.push(0);
+    second.write_all(&req).unwrap();
+    second.flush().unwrap();
+
+    let mut reader = BufReader::new(second);
+    let mut resp_bytes = Vec::new();
+    reader
+        .read_until(0, &mut resp_bytes)
+        .expect("second connection should not be blocked by idle first connection");
+    assert_eq!(resp_bytes.pop(), Some(0));
+    let resp: Value = serde_json::from_slice(&resp_bytes).expect("valid JSON");
+    assert_eq!(resp["parameters"]["record"]["userName"], user);
+    assert!(resp["parameters"]["record"].get("incomplete").is_none());
+    assert_eq!(resp["parameters"]["incomplete"], false);
+
+    drop(_idle_conn);
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("userdb thread joined");
+}
+
+#[test]
+fn reap_skips_mismatched_uid_and_initialises_journal_cursor_on_first_run() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    let user = "agent-0123456789";
+    let expected_uid = uid_for(user, &cfg);
+    let wrong_uid = if expected_uid == cfg.uid_base {
+        cfg.uid_base + 1
+    } else {
+        cfg.uid_base
+    };
+
+    // Write a tampered user record whose UID does not match uid_for(user, cfg).
+    let t0 = 1_750_000_000u64;
+    let tampered = UserRecord {
+        user: user.to_owned(),
+        uid: wrong_uid,
+        thread: "t1".to_owned(),
+        pod: "p1".to_owned(),
+        session: "s1".to_owned(),
+        approval: "a1".to_owned(),
+        serial: "55".to_owned(),
+        key_id: "v1".to_owned(),
+        node: cfg.node.clone(),
+        first_seen: t0,
+        last_login: t0,
+        expires: t0 + 100,
+    };
+    write_user_record(&cfg, &tampered).expect("write tampered record");
+
+    let mut active = BTreeMap::new();
+    active.insert(
+        user.to_owned(),
+        vec![ActiveSession {
+            session_id: "99".to_owned(),
+            user: user.to_owned(),
+            uid: wrong_uid,
+        }],
+    );
+    let rt = MockSessionRuntime {
+        active: Mutex::new(active),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 0,
+    };
+
+    let summary = run_reap(&cfg, t0 + 300, &rt).expect("reap succeeds");
+    assert_eq!(summary.ended_sessions, 0);
+    assert_eq!(summary.leftovers_killed, 0);
+    assert!(rt.terminated.lock().unwrap().is_empty());
+    assert!(rt.killed_uids.lock().unwrap().is_empty());
+
+    // SystemSessionRuntime::kill_leftover_pids must reject out-of-range and protected UIDs.
+    assert!(matches!(
+        SystemSessionRuntime.kill_leftover_pids(&cfg, 0),
+        Err(NodeError::Permission(_))
+    ));
+    assert!(matches!(
+        SystemSessionRuntime.kill_leftover_pids(&cfg, cfg.uid_base - 1),
+        Err(NodeError::Permission(_))
+    ));
+    assert!(matches!(
+        SystemSessionRuntime.kill_leftover_pids(&cfg, cfg.uid_base + cfg.uid_range),
+        Err(NodeError::Permission(_))
+    ));
+
+    // Fake journalctl to test first-run cursor initialisation and subsequent counting.
+    let fake_jctl = tmp.path().join("fake-journalctl.sh");
+    fs::write(
+        &fake_jctl,
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"--show-cursor\" ]; then\n\
+             echo 'Accepted publickey for agent-0123456789 from 10.0.0.1 port 1234 ssh2'\n\
+             echo '-- cursor: s=initcursor123;i=1;b=beef'\n\
+             exit 0\n\
+           fi\n\
+         done\n\
+         echo 'Accepted publickey for agent-0123456789 from 10.0.0.1 port 2345 ssh2'\n\
+         echo 'Accepted publickey for agent-abcdef0123 from 10.0.0.1 port 3456 ssh2'\n\
+         echo 'Accepted publickey for root from 10.0.0.1 port 4567 ssh2'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_jctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cursor_path = cfg.state_dir.join("journal.cursor");
+    assert!(!cursor_path.exists());
+
+    // First run must initialise cursor (0600) and return 0 without replaying historical logins.
+    let first = count_accepted_logins_with_bin(&cfg, &fake_jctl).expect("first cursor init");
+    assert_eq!(first, 0);
+    assert!(cursor_path.exists());
+    assert_eq!(
+        fs::read_to_string(&cursor_path).unwrap().trim(),
+        "s=initcursor123;i=1;b=beef"
+    );
+    let cursor_mode = fs::symlink_metadata(&cursor_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(cursor_mode, 0o600);
+
+    // Second run reads new entries since cursor and counts only agent logins.
+    let second = count_accepted_logins_with_bin(&cfg, &fake_jctl).expect("second count");
+    assert_eq!(second, 2);
+}
+
+#[test]
+fn principals_handles_existing_valid_home_dir_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    let now = 1_750_000_000u64;
+    let user = "agent-0123456789";
+    let home = cfg.home_dir_for(user);
+
+    // Pre-create a valid home directory as if a concurrent first login created it first.
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    ensure_home_dir(&home, uid_for(user, &cfg), cfg.gid, false)
+        .expect("ensure_home_dir succeeds on existing valid directory");
+
+    let key_id = format!(
+        "v1,u={user},t=thr-1,p=pod-1,s=ses-1,a=apr-1,e={},n=node-alpha",
+        now + 600
+    );
+    let accepted = run_principals(&cfg, user, &key_id, "88", now, &TestHomeProvisioner)
+        .expect("run_principals succeeds on existing home dir");
+    assert_eq!(accepted.as_deref(), Some(user));
 }

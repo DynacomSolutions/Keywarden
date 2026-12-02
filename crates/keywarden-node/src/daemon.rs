@@ -17,6 +17,7 @@ use base64::Engine;
 use ed25519_dalek::SigningKey;
 use keywarden_signer::attestation::{sign_attestation, NodeAttestation};
 use keywarden_token::format_utc_rfc3339;
+use rustix::fs::{openat, Mode, OFlags, CWD};
 use serde::{Deserialize, Serialize};
 use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use time::OffsetDateTime;
@@ -24,6 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
+use crate::identity::is_valid_user;
 use crate::krl::{rebuild_and_install_krl, KrlRunner, SystemKrlRunner};
 use crate::reap::{SessionRuntime, SystemSessionRuntime};
 use crate::state::{
@@ -287,18 +289,25 @@ pub fn read_openssh_pubkey_fingerprint(path: &Path) -> Result<String, NodeError>
     Ok(pk.fingerprint(HashAlg::Sha256).to_string())
 }
 
-/// Loads the node's Ed25519 signing key from disk with strict `0600` permission check and
-/// zeroizing buffers.
+/// Loads the node's Ed25519 signing key from disk with symlink rejection, strict `0600`/`0400`
+/// permission check, and zeroizing buffers.
 ///
 /// Accepts 64-character hex, 43-character URL-safe base64 (no padding), or OpenSSH Ed25519
 /// private key format.
 pub fn load_node_signing_key(path: &Path, strict_perms: bool) -> Result<SigningKey, NodeError> {
-    let mut f = File::open(path).map_err(|e| {
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
         NodeError::Permission(format!(
             "failed to open node signing key {}: {e}",
             path.display()
         ))
     })?;
+    let mut f = File::from(fd);
     let meta = f
         .metadata()
         .map_err(|e| NodeError::Permission(e.to_string()))?;
@@ -308,9 +317,9 @@ pub fn load_node_signing_key(path: &Path, strict_perms: bool) -> Result<SigningK
         ));
     }
     let mode = meta.mode() & 0o7777;
-    if strict_perms && (mode & 0o077) != 0 {
+    if strict_perms && mode != 0o600 && mode != 0o400 {
         return Err(NodeError::Permission(format!(
-            "node signing key mode {mode:04o} is too permissive; expected 0600"
+            "node signing key mode {mode:04o} is not allowed; expected 0600 or 0400"
         )));
     }
 
@@ -387,8 +396,13 @@ pub fn sync_revocations_once(
                 state.revoked_serials.insert(entry.serial);
                 newly_revoked_serials.insert(entry.serial);
                 if let Some(user) = entry.user {
-                    if !user.is_empty() {
+                    if is_valid_user(&user) {
                         affected_users.insert(user);
+                    } else if !user.is_empty() {
+                        eprintln!(
+                            "keywarden-node: ignoring non-agent username '{user}' in revocation {}",
+                            entry.id
+                        );
                     }
                 }
                 applied_count += 1;
@@ -397,6 +411,9 @@ pub fn sync_revocations_once(
             if !newly_revoked_serials.is_empty() {
                 if let Ok(records) = list_user_records(cfg) {
                     for rec in records {
+                        if !is_valid_user(&rec.user) {
+                            continue;
+                        }
                         if let Ok(serial) = rec.serial.parse::<u64>() {
                             if newly_revoked_serials.contains(&serial) {
                                 affected_users.insert(rec.user);
@@ -422,6 +439,9 @@ pub fn sync_revocations_once(
     let mut terminated_users = Vec::new();
     let mut total_ended = 0u64;
     for user in affected_users {
+        if !is_valid_user(&user) {
+            continue;
+        }
         match session_runtime.terminate_user_sessions(&user) {
             Ok(ended) => {
                 total_ended = total_ended.saturating_add(ended);

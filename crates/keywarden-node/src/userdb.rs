@@ -6,9 +6,9 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use listenfd::ListenFd;
 use rustix::event::{poll, PollFd, PollFlags};
@@ -26,7 +26,47 @@ pub const MAX_VARLINK_MESSAGE_BYTES: usize = 64 * 1024;
 /// Per-connection read and write timeout (10 seconds).
 pub const VARLINK_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum total lifetime for a single Varlink connection (30 seconds).
+pub const VARLINK_CONN_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Maximum number of concurrent Varlink client connections.
+pub const MAX_CONNS: usize = 32;
+
 const POLL_TIMEOUT_MS: i32 = 250;
+
+struct ActiveConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ActiveConnGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct VarlinkRequest {
@@ -48,7 +88,6 @@ struct VarlinkUserRecord {
     shell: String,
     disposition: &'static str,
     service: String,
-    incomplete: bool,
 }
 
 /// Systemd Varlink user database server.
@@ -133,8 +172,10 @@ impl UserDbServer {
         Arc::clone(&self.shutdown)
     }
 
-    /// Serves Varlink requests until the shutdown flag is set.
+    /// Serves Varlink requests concurrently with bounded worker threads until shutdown is set.
     pub fn serve(&self) -> Result<(), NodeError> {
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let cfg = Arc::new(self.cfg.clone());
         while !self.shutdown.load(Ordering::Relaxed) {
             let mut fds = [PollFd::new(&self.listener, PollFlags::IN)];
             match poll(&mut fds, POLL_TIMEOUT_MS) {
@@ -145,7 +186,20 @@ impl UserDbServer {
             }
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = handle_connection(stream, &self.cfg);
+                    let Some(guard) = ActiveConnGuard::try_acquire(&active_conns, MAX_CONNS) else {
+                        drop(stream);
+                        continue;
+                    };
+                    let cfg_clone = Arc::clone(&cfg);
+                    let spawn_res = std::thread::Builder::new()
+                        .name("keywarden-userdb-conn".to_owned())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = handle_connection(stream, &cfg_clone);
+                        });
+                    if let Err(err) = spawn_res {
+                        eprintln!("keywarden-node: failed to spawn userdb worker: {err}");
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -158,14 +212,9 @@ impl UserDbServer {
 
 /// Handles a single Varlink Unix stream connection using NUL-delimited JSON frames.
 pub fn handle_connection(stream: UnixStream, cfg: &NodeConfig) -> Result<(), NodeError> {
+    let deadline = Instant::now() + VARLINK_CONN_LIFETIME;
     stream
         .set_nonblocking(false)
-        .map_err(|e| NodeError::Protocol(e.to_string()))?;
-    stream
-        .set_read_timeout(Some(VARLINK_CONN_TIMEOUT))
-        .map_err(|e| NodeError::Protocol(e.to_string()))?;
-    stream
-        .set_write_timeout(Some(VARLINK_CONN_TIMEOUT))
         .map_err(|e| NodeError::Protocol(e.to_string()))?;
 
     let mut writer = stream
@@ -173,7 +222,29 @@ pub fn handle_connection(stream: UnixStream, cfg: &NodeConfig) -> Result<(), Nod
         .map_err(|e| NodeError::Protocol(e.to_string()))?;
     let mut reader = BufReader::new(stream);
 
-    while let Some(frame) = read_varlink_frame(&mut reader)? {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let io_timeout = remaining.min(VARLINK_CONN_TIMEOUT);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(io_timeout))
+            .map_err(|e| NodeError::Protocol(e.to_string()))?;
+
+        let Some(frame) = read_varlink_frame(&mut reader)? else {
+            break;
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        writer
+            .set_write_timeout(Some(remaining.min(VARLINK_CONN_TIMEOUT)))
+            .map_err(|e| NodeError::Protocol(e.to_string()))?;
+
         let req: VarlinkRequest = match serde_json::from_slice(&frame) {
             Ok(r) => r,
             Err(_) => {
@@ -301,7 +372,6 @@ fn user_record_reply(user: &str, uid: u32, stored: Option<&UserRecord>, cfg: &No
         shell: cfg.shell.clone(),
         disposition: "regular",
         service: cfg.service_name.clone(),
-        incomplete: false,
     };
     json!({
         "parameters": {
