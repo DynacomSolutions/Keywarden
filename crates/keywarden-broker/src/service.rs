@@ -10,8 +10,9 @@ use keywarden_signer::{
     StaticTargets, DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
 use keywarden_token::{
-    verify_token, SpendOutcome, TokenError, TokenKind, TrustedKeyRing, VerifyOptions,
-    DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES,
+    derive_principal, verify_token, SpendOutcome, TokenError, TokenKind, TrustedKeyRing,
+    VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
+    DEFAULT_MAX_WINDOW_MINUTES,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -512,6 +513,13 @@ impl BrokerService {
         peer: &PeerIdentity,
         req: SshAccessRequest,
     ) -> Result<SshAccessResponse, BrokerError> {
+        let expected = derive_principal(&peer.pod_uid);
+        if req.principal != expected || req.user != expected {
+            return Err(BrokerError::UnauthorizedPeer(
+                "principal and user must match the principal derived from the peer pod UID"
+                    .to_owned(),
+            ));
+        }
         let now = self.now();
         if req.nodes.is_empty() {
             return Err(BrokerError::InvalidRequest(

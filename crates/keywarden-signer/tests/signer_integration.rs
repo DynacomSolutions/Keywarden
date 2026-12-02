@@ -208,9 +208,9 @@ impl TestHarness {
         SignRequest {
             pod: "pod-123".into(),
             session: "sess-abc".into(),
-            user: "alice".into(),
+            user: pod_principal(),
             thread: "thr-1".into(),
-            principal: "agent-0123456789".into(),
+            principal: pod_principal(),
             public_key: self.user_pub.clone(),
             nodes: nodes.iter().map(|s| (*s).to_owned()).collect(),
             minutes,
@@ -231,13 +231,14 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
     let req1 = h.base_req(&["node-a"], Some(60), Some(tok1));
     let resp1 = svc.sign(&req1).expect("first sign succeeds");
 
-    assert_eq!(resp1.principal, "agent-0123456789");
+    assert_eq!(resp1.principal, pod_principal());
     assert_eq!(resp1.approved_nodes, vec!["node-a"]);
     assert_eq!(resp1.valid_before - resp1.valid_after, 3600);
     assert_eq!(
         resp1.key_id,
         format!(
-            "v1,u=alice,t=thr-1,p=pod-123,s=sess-abc,a={jti1},e={},n=node-a",
+            "v1,u={},t=thr-1,p=pod-123,s=sess-abc,a={jti1},e={},n=node-a",
+            pod_principal(),
             resp1.valid_before
         )
     );
@@ -247,7 +248,7 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
     assert_eq!(parsed.cert_type(), CertType::User);
     assert_eq!(parsed.serial(), resp1.serial);
     assert_eq!(parsed.key_id(), resp1.key_id);
-    assert_eq!(parsed.valid_principals(), &["agent-0123456789"]);
+    assert_eq!(parsed.valid_principals(), &[pod_principal().as_str()]);
     assert_eq!(parsed.valid_after(), resp1.valid_after);
     assert_eq!(parsed.valid_before(), resp1.valid_before);
     assert_eq!(parsed.extensions().len(), 1);
@@ -273,7 +274,7 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("Type: ssh-ed25519-cert-v01@openssh.com user certificate"));
         assert!(stdout.contains(&resp1.key_id));
-        assert!(stdout.contains("agent-0123456789"));
+        assert!(stdout.contains(&pod_principal()));
         assert!(stdout.contains("permit-pty"));
         assert!(!stdout.contains("permit-agent-forwarding"));
     }
@@ -840,4 +841,59 @@ fn security_hardening_regression_checks() {
     let k8s_link = h._tmp.path().join("ca_ed25519_k8s_link");
     symlink(&key_file, &k8s_link).expect("symlink ca key");
     assert!(CaSigner::from_file(&k8s_link, true).is_ok());
+}
+
+fn pod_principal() -> String {
+    keywarden_token::derive_principal("pod-123")
+}
+
+#[test]
+fn sign_and_resign_reject_another_pods_principal_or_user() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let other = keywarden_token::derive_principal("pod-other");
+
+    // Initial sign with a valid token but the principal of another pod.
+    let tok = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        60,
+        "jti_principal_bind_000001",
+        false,
+    );
+    let mut bad = h.base_req(&["node-a"], Some(60), Some(tok.clone()));
+    bad.principal = other.clone();
+    bad.user = other.clone();
+    assert!(matches!(
+        svc.sign(&bad).expect_err("foreign principal"),
+        SignerError::InvalidRequest(_)
+    ));
+    // Only the user differs.
+    let mut bad_user = h.base_req(&["node-a"], Some(60), Some(tok.clone()));
+    bad_user.user = "alice".into();
+    assert!(matches!(
+        svc.sign(&bad_user).expect_err("free-form user"),
+        SignerError::InvalidRequest(_)
+    ));
+    // Only the principal differs.
+    let mut bad_principal = h.base_req(&["node-a"], Some(60), Some(tok.clone()));
+    bad_principal.principal = other.clone();
+    assert!(matches!(
+        svc.sign(&bad_principal)
+            .expect_err("foreign principal only"),
+        SignerError::InvalidRequest(_)
+    ));
+
+    // The honest request still works (the token was never spent) and enables re-sign.
+    svc.sign(&h.base_req(&["node-a"], Some(60), Some(tok)))
+        .expect("own principal succeeds");
+    let mut resign = h.base_req(&["node-a"], None, None);
+    resign.principal = other.clone();
+    resign.user = other;
+    assert!(matches!(
+        svc.sign(&resign).expect_err("foreign principal on re-sign"),
+        SignerError::InvalidRequest(_)
+    ));
+    svc.sign(&h.base_req(&["node-a"], None, None))
+        .expect("own principal re-sign succeeds");
 }

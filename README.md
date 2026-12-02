@@ -27,6 +27,15 @@ The three roles of `keywarden`:
 - A revoke needs no approval and no database. It works when the approval service or the database is down.
 - The database is PostgreSQL behind a `Store` trait. Another store can follow if it passes the same contract tests.
 
+## Broker hardening
+
+- The SSH principal and the SSH user are `agent-` plus the first 10 hex characters of the SHA-256 hash of the pod UID. The broker and the signer both compute it again and refuse any other value. See `keywarden_token::derive_principal`.
+- The broker closes the agent socket after one request. One pod may hold at most 8 connections at a time, inside the global limit of 128.
+- The broker refuses a peer when the kernel has no `SO_PEERPIDFD` (Linux 6.5 or later). It has no PID-based fallback.
+- `--require-sa-token --sa-audience <aud> --allowed-namespace <ns>` makes the broker check the projected service-account token of each caller with the Kubernetes `TokenReview` API. The token must name the same pod UID as the cgroup of the peer, and its namespace must be on the allow list.
+- `--enter-host-cgroup-ns` joins the cgroup namespace of PID 1 at start. Use it when the broker runs in a pod with `hostPID: true` and `CAP_SYS_ADMIN`. A private pod cgroup namespace shows relative cgroup paths, and the pod UID cannot be read from them.
+- The default `--node-socket` is `/run/keywarden-node/node.sock`. Keep it outside the socket folder that agent pods can read.
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE).

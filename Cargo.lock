@@ -704,6 +704,7 @@ dependencies = [
  "keywarden-node",
  "keywarden-signer",
  "keywarden-token",
+ "nix",
  "serde",
  "serde_json",
  "tokio",
@@ -819,6 +820,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "time",
 ]

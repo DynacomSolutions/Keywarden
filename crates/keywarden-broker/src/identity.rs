@@ -103,37 +103,30 @@ impl LinuxPeerIdentityResolver {
 impl PeerIdentityResolver for LinuxPeerIdentityResolver {
     fn resolve(&self, stream: &UnixStream) -> Result<PeerIdentity, BrokerError> {
         let cred_before = peer_credentials(stream)?;
-        resolve_with_pidfd_guard(
-            stream,
-            cred_before,
-            |pid| fs::read_to_string(format!("{}/{pid}/cgroup", self.proc_root)),
-            || peer_credentials(stream),
-        )
+        resolve_with_pidfd_guard(stream, cred_before, |pid| {
+            fs::read_to_string(format!("{}/{pid}/cgroup", self.proc_root))
+        })
     }
 }
 
 /// Core PID-reuse TOCTOU guard.
 ///
-/// Preferred path: take the kernel-provided `SO_PEERPIDFD` of the socket peer,
-/// confirm that it names the same PID as `SO_PEERCRED`, read the cgroup and
-/// then confirm that the pidfd has not signalled exit. Fallback for kernels
-/// without `SO_PEERPIDFD` (`ENOPROTOOPT`): `pidfd_open` plus a `starttime`
-/// comparison of `/proc/<pid>/stat` before and after the cgroup read.
+/// Takes the kernel-provided `SO_PEERPIDFD` of the socket peer, confirms that
+/// it names the same PID as `SO_PEERCRED`, reads the cgroup and then confirms
+/// that the pidfd has not signalled exit. The guard fails closed: a kernel
+/// without `SO_PEERPIDFD` (Linux 6.5 or later is required) rejects every
+/// connection, because a PID-based fallback cannot exclude PID reuse.
 #[cfg(target_os = "linux")]
-fn resolve_with_pidfd_guard<R, C>(
+fn resolve_with_pidfd_guard<R>(
     stream: &UnixStream,
     cred_before: PeerCredentials,
     read_cgroup: R,
-    recheck_cred: C,
 ) -> Result<PeerIdentity, BrokerError>
 where
     R: FnOnce(u32) -> std::io::Result<String>,
-    C: FnOnce() -> Result<PeerCredentials, BrokerError>,
 {
-    use nix::errno::Errno;
     use nix::sys::socket::{getsockopt, sockopt::PeerPidfd};
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
-    use rustix::process::{pidfd_open, Pid, PidfdFlags};
     use std::os::fd::{AsRawFd, OwnedFd};
 
     if cred_before.pid == 0 {
@@ -142,7 +135,7 @@ where
         ));
     }
 
-    let (pidfd, starttime_before): (OwnedFd, Option<u64>) = match getsockopt(stream, PeerPidfd) {
+    let pidfd: OwnedFd = match getsockopt(stream, PeerPidfd) {
         Ok(fd) => {
             // The pidfd is bound to the socket peer by the kernel. Its PID must
             // match SO_PEERCRED, otherwise the credentials are inconsistent.
@@ -158,33 +151,9 @@ where
                     "SO_PEERPIDFD does not match SO_PEERCRED".to_owned(),
                 ));
             }
-            (fd, None)
+            fd
         }
-        Err(Errno::ENOPROTOOPT) => {
-            let raw_pid = i32::try_from(cred_before.pid)
-                .map_err(|_| BrokerError::UnauthorizedPeer("peer PID out of range".to_owned()))?;
-            let pid = Pid::from_raw(raw_pid)
-                .ok_or_else(|| BrokerError::UnauthorizedPeer("invalid peer PID".to_owned()))?;
-            let fd = pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(|e| {
-                BrokerError::UnauthorizedPeer(format!(
-                    "pidfd_open({}) failed: {e}",
-                    cred_before.pid
-                ))
-            })?;
-            let cred_mid = recheck_cred()?;
-            if cred_mid != cred_before {
-                return Err(BrokerError::UnauthorizedPeer(
-                    "peer credentials changed before cgroup read".to_owned(),
-                ));
-            }
-            let start = read_proc_starttime(&format!("/proc/{}/stat", cred_before.pid))?;
-            (fd, Some(start))
-        }
-        Err(e) => {
-            return Err(BrokerError::UnauthorizedPeer(format!(
-                "SO_PEERPIDFD failed: {e}"
-            )));
-        }
+        Err(e) => return Err(peer_pidfd_error(e)),
     };
 
     // Read /proc/<pid>/cgroup while holding the pidfd.
@@ -216,15 +185,6 @@ where
         ));
     }
 
-    if let Some(before) = starttime_before {
-        let after = read_proc_starttime(&format!("/proc/{}/stat", cred_before.pid))?;
-        if after != before {
-            return Err(BrokerError::UnauthorizedPeer(
-                "peer start time changed during cgroup resolution (PID reuse)".to_owned(),
-            ));
-        }
-    }
-
     let pod_uid = parse_pod_uid_from_cgroup(&cgroup_contents).ok_or_else(|| {
         BrokerError::UnauthorizedPeer("could not extract Kubernetes pod UID from cgroup".to_owned())
     })?;
@@ -237,6 +197,19 @@ where
         namespace: None,
         pod_name: None,
     })
+}
+
+/// Maps a failed `SO_PEERPIDFD` lookup to a fail-closed rejection.
+#[cfg(target_os = "linux")]
+fn peer_pidfd_error(errno: nix::errno::Errno) -> BrokerError {
+    if errno == nix::errno::Errno::ENOPROTOOPT {
+        return BrokerError::UnauthorizedPeer(
+            "SO_PEERPIDFD is unavailable (Linux 6.5 or later is required); \
+             refusing the PID-reuse fallback"
+                .to_owned(),
+        );
+    }
+    BrokerError::UnauthorizedPeer(format!("SO_PEERPIDFD failed: {errno}"))
 }
 
 /// Extracts the `Pid:` value from `/proc/self/fdinfo/<pidfd>` content.
@@ -253,33 +226,14 @@ pub fn parse_fdinfo_pid(fdinfo: &str) -> Option<u32> {
     None
 }
 
-/// Parses field 22 (`starttime`) of a `/proc/<pid>/stat` line.
-#[must_use]
-pub fn parse_stat_starttime(stat: &str) -> Option<u64> {
-    // The comm field may contain spaces and parentheses; skip to the last ')'.
-    let after = &stat[stat.rfind(')')? + 1..];
-    // Fields after ')' start at field 3 (state); starttime is field 22.
-    after.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg(target_os = "linux")]
-fn read_proc_starttime(path: &str) -> Result<u64, BrokerError> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| BrokerError::UnauthorizedPeer(format!("read peer stat failed: {e}")))?;
-    parse_stat_starttime(&raw)
-        .ok_or_else(|| BrokerError::UnauthorizedPeer("cannot parse peer start time".to_owned()))
-}
-
 #[cfg(not(target_os = "linux"))]
-fn resolve_with_pidfd_guard<R, C>(
+fn resolve_with_pidfd_guard<R>(
     _stream: &UnixStream,
     _cred_before: PeerCredentials,
     _read_cgroup: R,
-    _recheck_cred: C,
 ) -> Result<PeerIdentity, BrokerError>
 where
     R: FnOnce(u32) -> std::io::Result<String>,
-    C: FnOnce() -> Result<PeerCredentials, BrokerError>,
 {
     Err(BrokerError::UnauthorizedPeer(
         "Linux cgroup peer identity resolution is only supported on Linux".to_owned(),
@@ -595,6 +549,16 @@ mod tests {
         assert_eq!(id.pid, 4242);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_peer_pidfd_support_fails_closed() {
+        let err = peer_pidfd_error(nix::errno::Errno::ENOPROTOOPT);
+        assert_eq!(err.code(), "unauthorized_peer");
+        assert!(err.to_string().contains("refusing"));
+        let other = peer_pidfd_error(nix::errno::Errno::EBADF);
+        assert_eq!(other.code(), "unauthorized_peer");
+    }
+
     #[test]
     fn parses_pidfd_fdinfo_pid() {
         assert_eq!(
@@ -604,12 +568,5 @@ mod tests {
         assert_eq!(parse_fdinfo_pid("pos:\t0\nPid:\t-1\n"), None);
         assert_eq!(parse_fdinfo_pid("Pid:\t0\n"), None);
         assert_eq!(parse_fdinfo_pid("pos:\t0\n"), None);
-    }
-
-    #[test]
-    fn parses_stat_starttime_with_hostile_comm() {
-        let stat = "42 (a) b) c) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10 18446744073709551615";
-        assert_eq!(parse_stat_starttime(stat), Some(987_654));
-        assert_eq!(parse_stat_starttime("garbage"), None);
     }
 }
