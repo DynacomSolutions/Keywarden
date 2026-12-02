@@ -1,0 +1,89 @@
+//! Error types and stable error codes for the Keywarden broker role.
+
+use keywarden_signer::SignerError;
+use keywarden_token::TokenError;
+use thiserror::Error;
+
+/// Errors returned by the Keywarden broker, store drivers and RPC servers.
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    /// Invalid broker configuration.
+    #[error("configuration error: {0}")]
+    Config(String),
+    /// Invalid client request payload or parameters.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    /// Caller failed Unix socket peer verification or pod mapping.
+    #[error("unauthorised peer: {0}")]
+    UnauthorizedPeer(String),
+    /// Approval token failed offline verification.
+    #[error("invalid approval token: {0}")]
+    InvalidToken(#[from] TokenError),
+    /// Approval token nonce was already spent.
+    #[error("approval token already spent")]
+    TokenSpent,
+    /// Approval token nonce was cancelled before use.
+    #[error("approval token cancelled")]
+    TokenCancelled,
+    /// Token claims do not match the caller identity or request.
+    #[error("claim mismatch: {0}")]
+    ClaimMismatch(String),
+    /// Requested node set violates grant rules or lacks fresh attestations.
+    #[error("node set error: {0}")]
+    NodeError(String),
+    /// Grant not found, expired, or violates window limits.
+    #[error("grant error: {0}")]
+    GrantError(String),
+    /// Node attestation failed verification.
+    #[error("invalid attestation: {0}")]
+    InvalidAttestation(#[from] SignerError),
+    /// Signer call failed or returned an error.
+    #[error("signer error ({code}): {message}")]
+    SignerFailed { code: String, message: String },
+    /// Signer socket is unreachable or failed peer UID check.
+    #[error("signer unavailable: {0}")]
+    SignerUnavailable(String),
+    /// Store is temporarily unavailable (transient or connection failure).
+    #[error("store unavailable: {0}")]
+    StoreUnavailable(String),
+    /// Non-transient store query or data error.
+    #[error("store error: {0}")]
+    Store(String),
+    /// Local revoke spool I/O failure.
+    #[error("spool error: {0}")]
+    Spool(String),
+    /// Socket or filesystem I/O error.
+    #[error("io error: {0}")]
+    Io(String),
+}
+
+impl BrokerError {
+    /// Returns a stable machine-readable error code for RPC responses and metrics.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Config(_) => "config_error",
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::UnauthorizedPeer(_) => "unauthorized_peer",
+            Self::InvalidToken(_) => "invalid_token",
+            Self::TokenSpent => "token_spent",
+            Self::TokenCancelled => "token_cancelled",
+            Self::ClaimMismatch(_) => "claim_mismatch",
+            Self::NodeError(_) => "node_error",
+            Self::GrantError(_) => "grant_error",
+            Self::InvalidAttestation(_) => "invalid_attestation",
+            Self::SignerFailed { code, .. } => code.as_str(),
+            Self::SignerUnavailable(_) => "signer_unavailable",
+            Self::StoreUnavailable(_) => "store_unavailable",
+            Self::Store(_) => "store_error",
+            Self::Spool(_) => "spool_error",
+            Self::Io(_) => "io_error",
+        }
+    }
+
+    /// Returns `true` when the caller may retry the operation (HTTP 503 semantics).
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::StoreUnavailable(_) | Self::SignerUnavailable(_))
+    }
+}

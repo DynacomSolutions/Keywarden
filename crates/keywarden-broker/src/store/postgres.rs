@@ -1,0 +1,888 @@
+//! PostgreSQL [`Store`] driver using `tokio-postgres` and `rustls` (`verify-full`).
+
+use std::fmt;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use keywarden_token::SpendOutcome;
+use rustls::RootCertStore;
+use time::OffsetDateTime;
+use tokio::sync::Mutex;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, Config as PgConfig, NoTls, Row};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::error::BrokerError;
+use crate::store::{
+    AuditRecord, GrantEvent, GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent,
+    NewRevocation, NodeAttestationRecord, RevocationRecord, Store, INIT_MIGRATION_SQL,
+};
+
+/// Connect timeout applied to every new PostgreSQL connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for one query attempt, so a hung store never blocks callers.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TLS configuration mode for [`PostgresConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresTlsMode {
+    /// Enforce TLS with full certificate chain and hostname verification (`verify-full`).
+    VerifyFull {
+        /// Path to PEM-encoded CA certificate bundle.
+        ca_cert_path: PathBuf,
+    },
+    /// Disable TLS (only for local development or loopback tests).
+    Disable,
+}
+
+/// Configuration for [`PostgresStore`].
+#[derive(Debug, Clone)]
+pub struct PostgresConfig {
+    /// PostgreSQL connection string (`postgres://...` or key=value format).
+    pub dsn: String,
+    /// TLS verification mode.
+    pub tls: PostgresTlsMode,
+    /// Maximum connection attempts per operation on transient errors.
+    pub max_retries: usize,
+    /// Base backoff delay between retries.
+    pub retry_base_delay: Duration,
+}
+
+impl PostgresConfig {
+    /// Creates a `verify-full` TLS PostgreSQL configuration with default retries.
+    #[must_use]
+    pub fn verify_full(dsn: impl Into<String>, ca_cert_path: impl Into<PathBuf>) -> Self {
+        Self {
+            dsn: dsn.into(),
+            tls: PostgresTlsMode::VerifyFull {
+                ca_cert_path: ca_cert_path.into(),
+            },
+            max_retries: 3,
+            retry_base_delay: Duration::from_millis(50),
+        }
+    }
+
+    /// Creates a non-TLS PostgreSQL configuration for local test databases.
+    #[must_use]
+    pub fn without_tls(dsn: impl Into<String>) -> Self {
+        Self {
+            dsn: dsn.into(),
+            tls: PostgresTlsMode::Disable,
+            max_retries: 3,
+            retry_base_delay: Duration::from_millis(50),
+        }
+    }
+}
+
+/// PostgreSQL [`Store`] with `rustls` TLS (`verify-full`) and automatic reconnect.
+pub struct PostgresStore {
+    cfg: PostgresConfig,
+    pg_config: PgConfig,
+    tls_connector: Option<MakeRustlsConnect>,
+    client: Mutex<Option<Arc<Client>>>,
+}
+
+impl fmt::Debug for PostgresStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresStore")
+            .field("tls", &self.cfg.tls)
+            .field("max_retries", &self.cfg.max_retries)
+            .finish()
+    }
+}
+
+impl PostgresStore {
+    /// Creates a [`PostgresStore`] and validates its TLS configuration.
+    pub fn new(cfg: PostgresConfig) -> Result<Self, BrokerError> {
+        let mut pg_config: PgConfig = cfg
+            .dsn
+            .parse()
+            .map_err(|e| BrokerError::Config(format!("invalid PostgreSQL DSN: {e}")))?;
+        pg_config.connect_timeout(CONNECT_TIMEOUT);
+        if matches!(cfg.tls, PostgresTlsMode::VerifyFull { .. }) {
+            if pg_config.get_ssl_mode() == SslMode::Disable {
+                return Err(BrokerError::Config(
+                    "PostgreSQL DSN sets sslmode=disable but TLS verify-full is required"
+                        .to_owned(),
+                ));
+            }
+            pg_config.ssl_mode(SslMode::Require);
+        }
+        let tls_connector = match &cfg.tls {
+            PostgresTlsMode::VerifyFull { ca_cert_path } => {
+                Some(build_rustls_connector(ca_cert_path)?)
+            }
+            PostgresTlsMode::Disable => None,
+        };
+        Ok(Self {
+            cfg,
+            pg_config,
+            tls_connector,
+            client: Mutex::new(None),
+        })
+    }
+
+    /// Connects immediately and applies the bundled `001_init.sql` migration.
+    pub async fn connect_and_migrate(cfg: PostgresConfig) -> Result<Self, BrokerError> {
+        let store = Self::new(cfg)?;
+        store.apply_migrations().await?;
+        Ok(store)
+    }
+
+    /// Runs the idempotent schema migration (`migrations/001_init.sql`).
+    pub async fn apply_migrations(&self) -> Result<(), BrokerError> {
+        let client = self.get_client().await?;
+        client
+            .batch_execute(INIT_MIGRATION_SQL)
+            .await
+            .map_err(|e| self.classify_pg_error(e))
+    }
+
+    async fn get_client(&self) -> Result<Arc<Client>, BrokerError> {
+        let mut guard = self.client.lock().await;
+        if let Some(ref existing) = *guard {
+            if !existing.is_closed() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let fresh = self.dial().await?;
+        *guard = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    async fn reset_client(&self) {
+        let mut guard = self.client.lock().await;
+        *guard = None;
+    }
+
+    async fn dial(&self) -> Result<Arc<Client>, BrokerError> {
+        // The outer timeout also covers TLS handshake and authentication.
+        let connect_err = |e: tokio_postgres::Error| {
+            BrokerError::StoreUnavailable(format!("postgres connect failed: {e}"))
+        };
+        let timeout_err = || BrokerError::StoreUnavailable("postgres connect timed out".to_owned());
+        let client = if let Some(ref tls) = self.tls_connector {
+            let (client, connection) =
+                tokio::time::timeout(CONNECT_TIMEOUT * 2, self.pg_config.connect(tls.clone()))
+                    .await
+                    .map_err(|_| timeout_err())?
+                    .map_err(connect_err)?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+        } else {
+            let (client, connection) =
+                tokio::time::timeout(CONNECT_TIMEOUT * 2, self.pg_config.connect(NoTls))
+                    .await
+                    .map_err(|_| timeout_err())?
+                    .map_err(connect_err)?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+        };
+        Ok(Arc::new(client))
+    }
+
+    fn classify_pg_error(&self, err: tokio_postgres::Error) -> BrokerError {
+        if err.is_closed() {
+            return BrokerError::StoreUnavailable(format!("postgres connection closed: {err}"));
+        }
+        if let Some(code) = err.code() {
+            let transient = matches!(
+                *code,
+                SqlState::CONNECTION_EXCEPTION
+                    | SqlState::CONNECTION_FAILURE
+                    | SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION
+                    | SqlState::SQLSERVER_REJECTED_ESTABLISHMENT_OF_SQLCONNECTION
+                    | SqlState::ADMIN_SHUTDOWN
+                    | SqlState::CRASH_SHUTDOWN
+                    | SqlState::CANNOT_CONNECT_NOW
+                    | SqlState::READ_ONLY_SQL_TRANSACTION
+                    | SqlState::T_R_SERIALIZATION_FAILURE
+                    | SqlState::T_R_DEADLOCK_DETECTED
+            );
+            if transient {
+                return BrokerError::StoreUnavailable(format!("transient postgres error: {err}"));
+            }
+            return BrokerError::Store(format!("postgres error ({}): {err}", code.code()));
+        }
+        BrokerError::StoreUnavailable(format!("postgres transport error: {err}"))
+    }
+
+    async fn run_with_retry<T, F, Fut>(&self, mut f: F) -> Result<T, BrokerError>
+    where
+        F: FnMut(Arc<Client>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BrokerError>>,
+    {
+        let attempts = self.cfg.max_retries.max(1);
+        for attempt in 1..=attempts {
+            let client = self.get_client().await?;
+            let outcome = match tokio::time::timeout(QUERY_TIMEOUT, f(client)).await {
+                Ok(res) => res,
+                Err(_) => Err(BrokerError::StoreUnavailable(
+                    "postgres query timed out".to_owned(),
+                )),
+            };
+            match outcome {
+                Ok(v) => return Ok(v),
+                Err(err) if err.is_retryable() && attempt < attempts => {
+                    self.reset_client().await;
+                    let shift = u32::try_from(attempt - 1).unwrap_or(4).min(4);
+                    tokio::time::sleep(self.cfg.retry_base_delay.saturating_mul(1u32 << shift))
+                        .await;
+                }
+                Err(err) => {
+                    if err.is_retryable() {
+                        self.reset_client().await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(BrokerError::StoreUnavailable(
+            "postgres retry budget exhausted".to_owned(),
+        ))
+    }
+
+    async fn spend_in_table(
+        &self,
+        table: &str,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        // Single atomic statement on the pooled client: insert unless cancelled,
+        // and report what was already there, so no per-call connection is needed.
+        let sql = format!(
+            "WITH cancelled AS (SELECT 1 FROM approval_cancel WHERE jti = $1), \
+             prior AS (SELECT 1 FROM {table} WHERE jti = $1), \
+             ins AS ( \
+               INSERT INTO {table} (jti, grant_id, spent_at) \
+               SELECT $1, $2, $3 \
+               WHERE NOT EXISTS (SELECT 1 FROM cancelled) \
+               ON CONFLICT (jti) DO NOTHING RETURNING 1) \
+             SELECT (SELECT count(*) FROM ins) AS inserted, \
+                    EXISTS (SELECT 1 FROM prior) AS prior, \
+                    EXISTS (SELECT 1 FROM cancelled) AS cancelled"
+        );
+        self.run_with_retry(|client| {
+            let sql = sql.clone();
+            async move {
+                let row = client
+                    .query_one(&sql, &[&jti, &grant_id, &at])
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                let inserted: i64 = row.get("inserted");
+                let prior: bool = row.get("prior");
+                let cancelled: bool = row.get("cancelled");
+                Ok(if inserted > 0 {
+                    SpendOutcome::Spent
+                } else if prior {
+                    SpendOutcome::AlreadySpent
+                } else if cancelled {
+                    SpendOutcome::Cancelled
+                } else {
+                    // Lost a concurrent insert race on the same jti.
+                    SpendOutcome::AlreadySpent
+                })
+            }
+        })
+        .await
+    }
+}
+
+fn build_rustls_connector(ca_cert_path: &PathBuf) -> Result<MakeRustlsConnect, BrokerError> {
+    let file = File::open(ca_cert_path).map_err(|e| {
+        BrokerError::Config(format!(
+            "failed to open PostgreSQL CA file '{}': {e}",
+            ca_cert_path.display()
+        ))
+    })?;
+    let mut reader = BufReader::new(file);
+    let mut roots = RootCertStore::empty();
+    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| BrokerError::Config(format!("invalid PEM in PostgreSQL CA file: {e}")))?;
+    if certs.is_empty() {
+        return Err(BrokerError::Config(
+            "PostgreSQL CA file contains no certificates".to_owned(),
+        ));
+    }
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(BrokerError::Config(
+            "PostgreSQL CA file contains no valid certificates".to_owned(),
+        ));
+    }
+
+    let provider = rustls::crypto::ring::default_provider();
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BrokerError::Config(format!("rustls protocol config error: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(MakeRustlsConnect::new(tls_cfg))
+}
+
+fn serials_to_i64(serials: &[u64]) -> Vec<i64> {
+    serials.iter().map(|s| *s as i64).collect()
+}
+
+fn serials_from_i64(serials: Vec<i64>) -> Vec<u64> {
+    serials.into_iter().map(|s| s as u64).collect()
+}
+
+fn row_to_grant(row: &Row) -> Result<GrantRecord, BrokerError> {
+    let kind_raw: String = row.get("kind");
+    let state_raw: String = row.get("state");
+    let serials_raw: Vec<i64> = row.get("serials");
+    Ok(GrantRecord {
+        id: row.get("id"),
+        kind: GrantKind::parse(&kind_raw)?,
+        pod: row.get("pod"),
+        session: row.get("session"),
+        principal: row.get("principal"),
+        key_fingerprint: row.get("key_fingerprint"),
+        nodes: row.get("nodes"),
+        first_grant_at: row.get("first_grant_at"),
+        expires_at: row.get("expires_at"),
+        state: GrantState::parse(&state_raw)?,
+        approver: row.get("approver"),
+        issuer: row.get("issuer"),
+        serials: serials_from_i64(serials_raw),
+        metadata: row.get("metadata"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
+}
+
+fn row_to_revocation(row: &Row) -> RevocationRecord {
+    let serial: Option<i64> = row.get("serial");
+    RevocationRecord {
+        id: row.get("id"),
+        tombstone_id: row.get("tombstone_id"),
+        serial: serial.map(|s| s as u64),
+        grant_id: row.get("grant_id"),
+        pod: row.get("pod"),
+        nodes: row.get("nodes"),
+        reason: row.get("reason"),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn row_to_attestation(row: &Row) -> NodeAttestationRecord {
+    NodeAttestationRecord {
+        node: row.get("node"),
+        token: row.get("token"),
+        ca_fingerprint: row.get("ca_fingerprint"),
+        attested_at: row.get("attested_at"),
+        expires_at: row.get("expires_at"),
+        sshd_config_ok: row.get("sshd_config_ok"),
+        revoked_keys_readable: row.get("revoked_keys_readable"),
+        loopback_test_ok: row.get("loopback_test_ok"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+#[async_trait]
+impl Store for PostgresStore {
+    async fn ping(&self) -> Result<(), BrokerError> {
+        self.run_with_retry(|client| async move {
+            client
+                .simple_query("SELECT 1")
+                .await
+                .map(|_| ())
+                .map_err(|e| self.classify_pg_error(e))
+        })
+        .await
+    }
+
+    async fn spend_nonce(
+        &self,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        self.spend_in_table("approval_spent", jti, grant_id, at)
+            .await
+    }
+
+    async fn spend_shadow_nonce(
+        &self,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        self.spend_in_table("shadow_approval_spent", jti, grant_id, at)
+            .await
+    }
+
+    async fn cancel_nonce(
+        &self,
+        jti: &str,
+        reason: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), BrokerError> {
+        self.run_with_retry(|client| async move {
+            client
+                .execute(
+                    "INSERT INTO approval_cancel (jti, cancelled_at, reason) \
+                     VALUES ($1, $2, $3) ON CONFLICT (jti) DO NOTHING",
+                    &[&jti, &at, &reason],
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| self.classify_pg_error(e))
+        })
+        .await
+    }
+
+    async fn insert_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+        let kind = grant.kind.as_str();
+        let state = grant.state.as_str();
+        let serials = serials_to_i64(&grant.serials);
+        self.run_with_retry(|client| {
+            let serials = serials.clone();
+            async move {
+                client
+                    .execute(
+                        "INSERT INTO \"grant\" \
+                         (id, kind, pod, session, principal, key_fingerprint, nodes, \
+                          first_grant_at, expires_at, state, approver, issuer, serials, \
+                          metadata, created_at, updated_at) \
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+                        &[
+                            &grant.id,
+                            &kind,
+                            &grant.pod,
+                            &grant.session,
+                            &grant.principal,
+                            &grant.key_fingerprint,
+                            &grant.nodes,
+                            &grant.first_grant_at,
+                            &grant.expires_at,
+                            &state,
+                            &grant.approver,
+                            &grant.issuer,
+                            &serials,
+                            &grant.metadata,
+                            &grant.created_at,
+                            &grant.updated_at,
+                        ],
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| self.classify_pg_error(e))
+            }
+        })
+        .await
+    }
+
+    async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+        let state = grant.state.as_str();
+        let serials = serials_to_i64(&grant.serials);
+        self.run_with_retry(|client| {
+            let serials = serials.clone();
+            async move {
+                let updated = client
+                    .execute(
+                        "UPDATE \"grant\" \
+                         SET principal = $2, key_fingerprint = $3, nodes = $4, \
+                             expires_at = $5, state = $6, serials = $7, metadata = $8, \
+                             updated_at = $9 \
+                         WHERE id = $1",
+                        &[
+                            &grant.id,
+                            &grant.principal,
+                            &grant.key_fingerprint,
+                            &grant.nodes,
+                            &grant.expires_at,
+                            &state,
+                            &serials,
+                            &grant.metadata,
+                            &grant.updated_at,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                if updated == 0 {
+                    return Err(BrokerError::Store(format!(
+                        "grant '{}' not found",
+                        grant.id
+                    )));
+                }
+                Ok(())
+            }
+        })
+        .await
+    }
+
+    async fn get_active_grant(
+        &self,
+        pod: &str,
+        session: &str,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Option<GrantRecord>, BrokerError> {
+        let kind_str = kind.as_str();
+        self.run_with_retry(|client| async move {
+            let row = client
+                .query_opt(
+                    "SELECT * FROM \"grant\" \
+                     WHERE pod = $1 AND session = $2 AND kind = $3 \
+                       AND state = 'active' AND expires_at > $4 \
+                     ORDER BY created_at DESC LIMIT 1",
+                    &[&pod, &session, &kind_str, &now],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            row.as_ref().map(row_to_grant).transpose()
+        })
+        .await
+    }
+
+    async fn list_active_grants_for_pod(
+        &self,
+        pod: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM \"grant\" \
+                     WHERE pod = $1 AND state = 'active' AND expires_at > $2 \
+                     ORDER BY created_at ASC",
+                    &[&pod, &now],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+
+    async fn count_active_grants_by_kind(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(GrantKind, u64)>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT kind, COUNT(*)::BIGINT AS cnt FROM \"grant\" \
+                     WHERE state = 'active' AND expires_at > $1 \
+                     GROUP BY kind",
+                    &[&now],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let kind_str: String = row.get("kind");
+                let cnt: i64 = row.get("cnt");
+                out.push((
+                    GrantKind::parse(&kind_str)?,
+                    u64::try_from(cnt).unwrap_or(0),
+                ));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn mark_grants_revoked(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        at: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = match session {
+                Some(sess) => {
+                    client
+                        .query(
+                            "UPDATE \"grant\" SET state = 'revoked', updated_at = $3 \
+                             WHERE pod = $1 AND session = $2 AND state = 'active' \
+                             RETURNING *",
+                            &[&pod, &sess, &at],
+                        )
+                        .await
+                }
+                None => {
+                    client
+                        .query(
+                            "UPDATE \"grant\" SET state = 'revoked', updated_at = $2 \
+                             WHERE pod = $1 AND state = 'active' \
+                             RETURNING *",
+                            &[&pod, &at],
+                        )
+                        .await
+                }
+            }
+            .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+
+    async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let row = client
+                .query_one(
+                    "INSERT INTO grant_event (grant_id, event_type, actor, details, created_at) \
+                     VALUES ($1, $2, $3, $4, $5) \
+                     RETURNING id, grant_id, event_type, actor, details, created_at",
+                    &[
+                        &event.grant_id,
+                        &event.event_type,
+                        &event.actor,
+                        &event.details,
+                        &event.created_at,
+                    ],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(GrantEvent {
+                id: row.get("id"),
+                grant_id: row.get("grant_id"),
+                event_type: row.get("event_type"),
+                actor: row.get("actor"),
+                details: row.get("details"),
+                created_at: row.get("created_at"),
+            })
+        })
+        .await
+    }
+
+    async fn list_grant_events(&self, grant_id: &str) -> Result<Vec<GrantEvent>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT id, grant_id, event_type, actor, details, created_at \
+                     FROM grant_event WHERE grant_id = $1 ORDER BY id ASC",
+                    &[&grant_id],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(rows
+                .into_iter()
+                .map(|row| GrantEvent {
+                    id: row.get("id"),
+                    grant_id: row.get("grant_id"),
+                    event_type: row.get("event_type"),
+                    actor: row.get("actor"),
+                    details: row.get("details"),
+                    created_at: row.get("created_at"),
+                })
+                .collect())
+        })
+        .await
+    }
+
+    async fn record_revocation(
+        &self,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        let serial = revocation.serial.map(|s| s as i64);
+        self.run_with_retry(|client| async move {
+            if let Some(ref tid) = revocation.tombstone_id {
+                let inserted = client
+                    .query_opt(
+                        "INSERT INTO revocation \
+                         (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                         ON CONFLICT (tombstone_id) DO NOTHING \
+                         RETURNING *",
+                        &[
+                            tid,
+                            &serial,
+                            &revocation.grant_id,
+                            &revocation.pod,
+                            &revocation.nodes,
+                            &revocation.reason,
+                            &revocation.created_at,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                if let Some(row) = inserted {
+                    return Ok(row_to_revocation(&row));
+                }
+                let existing = client
+                    .query_one("SELECT * FROM revocation WHERE tombstone_id = $1", &[tid])
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                return Ok(row_to_revocation(&existing));
+            }
+            let row = client
+                .query_one(
+                    "INSERT INTO revocation \
+                     (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                     VALUES (NULL, $1, $2, $3, $4, $5, $6) \
+                     RETURNING *",
+                    &[
+                        &serial,
+                        &revocation.grant_id,
+                        &revocation.pod,
+                        &revocation.nodes,
+                        &revocation.reason,
+                        &revocation.created_at,
+                    ],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(row_to_revocation(&row))
+        })
+        .await
+    }
+
+    async fn list_revocations_after(
+        &self,
+        last_id: i64,
+    ) -> Result<Vec<RevocationRecord>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM revocation WHERE id > $1 ORDER BY id ASC",
+                    &[&last_id],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(rows.iter().map(row_to_revocation).collect())
+        })
+        .await
+    }
+
+    async fn upsert_node_attestation(
+        &self,
+        attestation: &NodeAttestationRecord,
+    ) -> Result<(), BrokerError> {
+        self.run_with_retry(|client| async move {
+            client
+                .execute(
+                    "INSERT INTO node_attest \
+                     (node, token, ca_fingerprint, attested_at, expires_at, \
+                      sshd_config_ok, revoked_keys_readable, loopback_test_ok, updated_at) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+                     ON CONFLICT (node) DO UPDATE SET \
+                       token = EXCLUDED.token, \
+                       ca_fingerprint = EXCLUDED.ca_fingerprint, \
+                       attested_at = EXCLUDED.attested_at, \
+                       expires_at = EXCLUDED.expires_at, \
+                       sshd_config_ok = EXCLUDED.sshd_config_ok, \
+                       revoked_keys_readable = EXCLUDED.revoked_keys_readable, \
+                       loopback_test_ok = EXCLUDED.loopback_test_ok, \
+                       updated_at = EXCLUDED.updated_at",
+                    &[
+                        &attestation.node,
+                        &attestation.token,
+                        &attestation.ca_fingerprint,
+                        &attestation.attested_at,
+                        &attestation.expires_at,
+                        &attestation.sshd_config_ok,
+                        &attestation.revoked_keys_readable,
+                        &attestation.loopback_test_ok,
+                        &attestation.updated_at,
+                    ],
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| self.classify_pg_error(e))
+        })
+        .await
+    }
+
+    async fn get_node_attestation(
+        &self,
+        node: &str,
+    ) -> Result<Option<NodeAttestationRecord>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let row = client
+                .query_opt("SELECT * FROM node_attest WHERE node = $1", &[&node])
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(row.as_ref().map(row_to_attestation))
+        })
+        .await
+    }
+
+    async fn list_node_attestations(&self) -> Result<Vec<NodeAttestationRecord>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query("SELECT * FROM node_attest ORDER BY node ASC", &[])
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(rows.iter().map(row_to_attestation).collect())
+        })
+        .await
+    }
+
+    async fn append_audit(&self, audit: &NewAuditRecord) -> Result<AuditRecord, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let row = client
+                .query_one(
+                    "INSERT INTO audit \
+                     (kind, action, pod, session, issuer, approver, result, details, created_at) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+                     RETURNING id, kind, action, pod, session, issuer, approver, result, details, created_at",
+                    &[
+                        &audit.kind,
+                        &audit.action,
+                        &audit.pod,
+                        &audit.session,
+                        &audit.issuer,
+                        &audit.approver,
+                        &audit.result,
+                        &audit.details,
+                        &audit.created_at,
+                    ],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(AuditRecord {
+                id: row.get("id"),
+                kind: row.get("kind"),
+                action: row.get("action"),
+                pod: row.get("pod"),
+                session: row.get("session"),
+                issuer: row.get("issuer"),
+                approver: row.get("approver"),
+                result: row.get("result"),
+                details: row.get("details"),
+                created_at: row.get("created_at"),
+            })
+        })
+        .await
+    }
+
+    async fn list_audits(&self) -> Result<Vec<AuditRecord>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query("SELECT * FROM audit ORDER BY id ASC", &[])
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(rows
+                .into_iter()
+                .map(|row| AuditRecord {
+                    id: row.get("id"),
+                    kind: row.get("kind"),
+                    action: row.get("action"),
+                    pod: row.get("pod"),
+                    session: row.get("session"),
+                    issuer: row.get("issuer"),
+                    approver: row.get("approver"),
+                    result: row.get("result"),
+                    details: row.get("details"),
+                    created_at: row.get("created_at"),
+                })
+                .collect())
+        })
+        .await
+    }
+}

@@ -1,10 +1,18 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use keywarden_broker::{
+    AgentServer, AgentServerConfig, BrokerConfig, BrokerService, InMemoryStore,
+    LinuxPeerIdentityResolver, MetricsHttpServer, NodeServer, PostgresConfig, PostgresStore,
+    RevokeSpool, SignerClient, Store,
+};
 use keywarden_node::{
     run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
 };
@@ -65,14 +73,6 @@ impl Role {
             _ => None,
         }
     }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Broker => "broker",
-            Self::Signer => "signer",
-            Self::Node => "node",
-        }
-    }
 }
 
 fn usage() -> &'static str {
@@ -83,6 +83,14 @@ fn signer_usage() -> &'static str {
     "Usage: keywarden signer --socket <path> --state-dir <dir> --ca-key <path> \
      --deployment-id <id> --allowed-uid <uid> --issuer-keys <json> --node-keys <json> \
      [--max-grant-minutes <n>] [--max-window-minutes <n>] [--no-strict-perms] [--no-seccomp]"
+}
+
+fn broker_usage() -> &'static str {
+    "Usage: keywarden broker --socket-dir <dir> --node-socket <path> --signer-socket <path> \
+     --signer-uid <uid> --spool-dir <dir> --metrics-addr <host:port> --deployment-id <id> \
+     --issuer-keys <json> --node-keys <json> [--pod-uid <uid>] [--database-url <dsn>] \
+     [--pg-ca-cert <path>] [--pg-disable-tls] [--in-memory-store] [--migrate] \
+     [--allowed-node-uid <uid>] [--max-grant-minutes <n>] [--max-window-minutes <n>]"
 }
 
 fn node_usage() -> &'static str {
@@ -294,6 +302,236 @@ where
     Ok(String::new())
 }
 
+fn run_broker<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut socket_dir: Option<PathBuf> = None;
+    let mut pod_uid: Option<String> = env::var("POD_UID").ok();
+    let mut node_socket: Option<PathBuf> = None;
+    let mut signer_socket: Option<PathBuf> = None;
+    let mut signer_uid: Option<u32> = None;
+    let mut spool_dir: Option<PathBuf> = None;
+    let mut metrics_addr: Option<SocketAddr> = None;
+    let mut deployment_id: Option<String> = None;
+    let mut issuer_keys_path: Option<PathBuf> = None;
+    let mut node_keys_path: Option<PathBuf> = None;
+    let mut database_url: Option<String> = env::var("KEYWARDEN_DATABASE_URL").ok();
+    let mut pg_ca_cert: Option<PathBuf> = None;
+    let mut pg_disable_tls = false;
+    let mut in_memory_store = false;
+    let mut migrate = false;
+    let mut allowed_node_uid: u32 = 0;
+    let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
+    let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
+
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let mut next_val = |flag: &str| -> Result<String, String> {
+            iter.next()
+                .map(|v| v.as_ref().to_owned())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg.as_ref() {
+            "--socket-dir" => socket_dir = Some(PathBuf::from(next_val("--socket-dir")?)),
+            "--pod-uid" => pod_uid = Some(next_val("--pod-uid")?),
+            "--node-socket" => node_socket = Some(PathBuf::from(next_val("--node-socket")?)),
+            "--signer-socket" => signer_socket = Some(PathBuf::from(next_val("--signer-socket")?)),
+            "--signer-uid" => {
+                let raw = next_val("--signer-uid")?;
+                signer_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --signer-uid '{raw}'"))?,
+                );
+            }
+            "--spool-dir" => spool_dir = Some(PathBuf::from(next_val("--spool-dir")?)),
+            "--metrics-addr" => {
+                let raw = next_val("--metrics-addr")?;
+                metrics_addr = Some(
+                    raw.parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid --metrics-addr '{raw}'"))?,
+                );
+            }
+            "--deployment-id" => deployment_id = Some(next_val("--deployment-id")?),
+            "--issuer-keys" => issuer_keys_path = Some(PathBuf::from(next_val("--issuer-keys")?)),
+            "--node-keys" => node_keys_path = Some(PathBuf::from(next_val("--node-keys")?)),
+            "--database-url" => database_url = Some(next_val("--database-url")?),
+            "--pg-ca-cert" => pg_ca_cert = Some(PathBuf::from(next_val("--pg-ca-cert")?)),
+            "--pg-disable-tls" => pg_disable_tls = true,
+            "--in-memory-store" => in_memory_store = true,
+            "--migrate" => migrate = true,
+            "--allowed-node-uid" => {
+                let raw = next_val("--allowed-node-uid")?;
+                allowed_node_uid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --allowed-node-uid '{raw}'"))?;
+            }
+            "--max-grant-minutes" => {
+                let raw = next_val("--max-grant-minutes")?;
+                max_grant_minutes = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-grant-minutes '{raw}'"))?;
+            }
+            "--max-window-minutes" => {
+                let raw = next_val("--max-window-minutes")?;
+                max_window_minutes = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-window-minutes '{raw}'"))?;
+            }
+            "--help" | "-h" => return Ok(broker_usage().to_owned()),
+            other => return Err(format!("unknown broker flag '{other}'\n{}", broker_usage())),
+        }
+    }
+
+    let socket_dir = socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?;
+    let node_socket = node_socket.ok_or_else(|| "missing --node-socket".to_owned())?;
+    let signer_socket = signer_socket.ok_or_else(|| "missing --signer-socket".to_owned())?;
+    let signer_uid = signer_uid.ok_or_else(|| "missing --signer-uid".to_owned())?;
+    let spool_dir = spool_dir.ok_or_else(|| "missing --spool-dir".to_owned())?;
+    let metrics_addr = metrics_addr.ok_or_else(|| "missing --metrics-addr".to_owned())?;
+    let deployment_id = deployment_id.ok_or_else(|| "missing --deployment-id".to_owned())?;
+    let issuer_keys_path = issuer_keys_path.ok_or_else(|| "missing --issuer-keys".to_owned())?;
+    let node_keys_path = node_keys_path.ok_or_else(|| "missing --node-keys".to_owned())?;
+    let pod_uid = pod_uid.unwrap_or_else(|| format!("pid-{}", std::process::id()));
+
+    let issuer_keys = load_issuer_keys_file(&issuer_keys_path)?;
+    let node_keys = load_node_keys_file(&node_keys_path)?;
+    let spool = RevokeSpool::open(&spool_dir).map_err(|e| e.to_string())?;
+    let signer = SignerClient::new(signer_socket, signer_uid);
+
+    let mut broker_cfg = BrokerConfig::new(deployment_id, issuer_keys, node_keys);
+    broker_cfg.max_grant_minutes = max_grant_minutes;
+    broker_cfg.max_window_minutes = max_window_minutes;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let store: Arc<dyn Store> = if in_memory_store {
+            Arc::new(InMemoryStore::new())
+        } else {
+            let dsn = database_url.ok_or_else(|| {
+                "missing --database-url (or KEYWARDEN_DATABASE_URL, or --in-memory-store)"
+                    .to_owned()
+            })?;
+            let pg_cfg = if pg_disable_tls {
+                PostgresConfig::without_tls(dsn)
+            } else {
+                let ca = pg_ca_cert.ok_or_else(|| {
+                    "missing --pg-ca-cert for TLS verify-full (or pass --pg-disable-tls)".to_owned()
+                })?;
+                PostgresConfig::verify_full(dsn, ca)
+            };
+            let pg = PostgresStore::new(pg_cfg).map_err(|e| e.to_string())?;
+            if migrate {
+                pg.apply_migrations().await.map_err(|e| e.to_string())?;
+            }
+            Arc::new(pg)
+        };
+
+        let service = Arc::new(
+            BrokerService::new(broker_cfg, store, signer, spool).map_err(|e| e.to_string())?,
+        );
+        let ready = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let agent_cfg = AgentServerConfig::new(socket_dir, pod_uid);
+        let agent_server = AgentServer::bind(
+            &agent_cfg,
+            Arc::clone(&service),
+            Arc::new(LinuxPeerIdentityResolver::new()),
+            Arc::clone(&ready),
+        )
+        .map_err(|e| e.to_string())?;
+        let node_server = NodeServer::bind(node_socket, allowed_node_uid, Arc::clone(&service))
+            .map_err(|e| e.to_string())?;
+        let http_server =
+            MetricsHttpServer::bind(metrics_addr, Arc::clone(&service), Arc::clone(&ready))
+                .await
+                .map_err(|e| e.to_string())?;
+
+        // Publish keywarden.sock symlink only after warm readiness passes.
+        agent_server
+            .publish_after_warm_readiness()
+            .await
+            .map_err(|e| format!("warm readiness failed: {e}"))?;
+
+        // Background spool flush loop.
+        let flush_svc = Arc::clone(&service);
+        let mut flush_rx = shutdown_rx.clone();
+        let flush_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = flush_rx.changed() => {
+                        if *flush_rx.borrow() {
+                            let _ = flush_svc.flush_spool().await;
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let _ = flush_svc.flush_spool().await;
+                    }
+                }
+            }
+        });
+
+        // Graceful SIGTERM / SIGINT handler.
+        let sig_ready = Arc::clone(&ready);
+        let sig_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            sig_ready.store(false, Ordering::Release);
+            let _ = sig_tx.send(true);
+        });
+
+        let (agent_res, node_res, http_res) = tokio::join!(
+            agent_server.serve(shutdown_rx.clone()),
+            node_server.serve(shutdown_rx.clone()),
+            http_server.serve(shutdown_rx),
+        );
+        let _ = shutdown_tx.send(true);
+        let _ = flush_handle.await;
+
+        agent_res.map_err(|e| e.to_string())?;
+        node_res.map_err(|e| e.to_string())?;
+        http_res.map_err(|e| e.to_string())?;
+        Ok(String::new())
+    })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 fn run<I, S>(mut args: I) -> Result<String, String>
 where
     I: Iterator<Item = S>,
@@ -307,13 +545,9 @@ where
         "--help" | "-h" => Ok(usage().to_owned()),
         "--version" | "-V" => Ok(format!("keywarden {}", env!("CARGO_PKG_VERSION"))),
         other => match Role::parse(other) {
+            Some(Role::Broker) => run_broker(args),
             Some(Role::Signer) => run_signer(args),
             Some(Role::Node) => run_node(args),
-            Some(role) => Err(format!(
-                "role '{}' is not yet implemented in this scaffold (token crate version {})",
-                role.as_str(),
-                keywarden_token::SUPPORTED_VERSION
-            )),
             None => Err(format!("unknown role '{other}'\n{}", usage())),
         },
     }
@@ -357,6 +591,9 @@ mod tests {
         assert!(run(["keywarden", "signer", "--help"].into_iter())
             .expect("signer help succeeds")
             .contains("--socket"));
+        assert!(run(["keywarden", "broker", "--help"].into_iter())
+            .expect("broker help succeeds")
+            .contains("--socket-dir"));
         assert!(run(["keywarden", "node", "--help"].into_iter())
             .expect("node help succeeds")
             .contains("principals"));

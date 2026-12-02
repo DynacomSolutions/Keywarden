@@ -1,0 +1,1185 @@
+//! Core Keywarden broker service handling agent RPCs, node RPCs and spool flushes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
+
+use keywarden_signer::{
+    parse_ed25519_public_key, verify_attestation, NodeKeyRing, SignRequest, SignResponse,
+    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+};
+use keywarden_token::{
+    verify_token, SpendOutcome, TokenError, TokenKind, TrustedKeyRing, VerifyOptions,
+    DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES,
+};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::{Duration, OffsetDateTime, UtcOffset};
+use tokio::sync::broadcast;
+
+use crate::error::BrokerError;
+use crate::identity::{verify_secondary_sa_token, PeerIdentity, ServiceAccountVerifier};
+use crate::metrics::BrokerMetrics;
+use crate::signer_client::SignerClient;
+use crate::spool::{RevokeSpool, SpooledRevocation};
+use crate::store::{
+    GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent, NodeAttestationRecord,
+    RevocationRecord, Store,
+};
+
+/// Total budget for the inline store work (grant lookup plus flush) in `revoke`.
+const REVOKE_STORE_BUDGET: StdDuration = StdDuration::from_millis(500);
+/// Share of the budget for the grant ownership lookup.
+const REVOKE_LOOKUP_TIMEOUT: StdDuration = StdDuration::from_millis(250);
+
+/// Grant issued by this broker, remembered per pod so `revoke` never trusts
+/// caller-supplied serials or grant identifiers.
+#[derive(Debug, Clone)]
+struct LocalGrant {
+    grant_id: String,
+    session: String,
+    serials: Vec<u64>,
+    expires_at: OffsetDateTime,
+}
+
+type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+/// Static configuration for [`BrokerService`].
+#[derive(Clone)]
+pub struct BrokerConfig {
+    pub deployment_id: String,
+    pub issuer_keys: TrustedKeyRing,
+    pub node_keys: NodeKeyRing,
+    pub max_grant_minutes: u32,
+    pub max_window_minutes: u32,
+    pub token_clock_skew_seconds: i64,
+    pub attestation_max_age_seconds: i64,
+    pub attestation_clock_skew_seconds: i64,
+    pub sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
+}
+
+impl fmt::Debug for BrokerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrokerConfig")
+            .field("deployment_id", &self.deployment_id)
+            .field("max_grant_minutes", &self.max_grant_minutes)
+            .field("max_window_minutes", &self.max_window_minutes)
+            .field("has_sa_verifier", &self.sa_verifier.is_some())
+            .finish()
+    }
+}
+
+impl BrokerConfig {
+    /// Creates a broker configuration with specification defaults.
+    #[must_use]
+    pub fn new(
+        deployment_id: impl Into<String>,
+        issuer_keys: TrustedKeyRing,
+        node_keys: NodeKeyRing,
+    ) -> Self {
+        Self {
+            deployment_id: deployment_id.into(),
+            issuer_keys,
+            node_keys,
+            max_grant_minutes: DEFAULT_MAX_GRANT_MINUTES,
+            max_window_minutes: DEFAULT_MAX_WINDOW_MINUTES,
+            token_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECONDS,
+            attestation_max_age_seconds: DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+            attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
+            sa_verifier: None,
+        }
+    }
+}
+
+/// Request payload for `request_ssh`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshAccessRequest {
+    pub session: String,
+    pub user: String,
+    pub thread: String,
+    pub principal: String,
+    pub public_key: String,
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `request_ssh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshAccessResponse {
+    pub grant_id: String,
+    pub sign: SignResponse,
+}
+
+/// Request payload for `revoke`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeRequest {
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub grant_id: Option<String>,
+    #[serde(default)]
+    pub serial: Option<u64>,
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeResponse {
+    pub tombstone_id: String,
+    pub flushed: bool,
+    pub spool_depth: usize,
+}
+
+/// Summary of an attested node returned by `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedNodeStatus {
+    pub node: String,
+    pub ca_fingerprint: String,
+    pub attested_at: String,
+    pub expires_at: String,
+    pub fresh: bool,
+}
+
+/// Summary of an active grant returned by `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveGrantSummary {
+    pub id: String,
+    pub kind: GrantKind,
+    pub session: String,
+    pub nodes: Vec<String>,
+    pub expires_at: String,
+}
+
+/// Response payload for `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub pod_uid: String,
+    pub ca_fingerprint: String,
+    pub spool_depth: usize,
+    pub active_grants: Vec<ActiveGrantSummary>,
+    pub attested_nodes: Vec<AttestedNodeStatus>,
+}
+
+/// Request payload for Phase A `shadow_compare`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowCompareRequest {
+    pub observed_pod: String,
+    pub observed_nodes: Vec<String>,
+    pub observed_minutes: u32,
+    #[serde(default)]
+    pub observed_first_grant_epoch: Option<i64>,
+    #[serde(default)]
+    pub observed_allowed: bool,
+    #[serde(default)]
+    pub observed_revoke_ok: Option<bool>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for Phase A `shadow_compare`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowCompareResponse {
+    pub matched: bool,
+    pub mismatches: Vec<String>,
+    pub shadow_token_spent: bool,
+}
+
+/// Response payload for `submit_attestation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitAttestationResponse {
+    pub node: String,
+    pub expires_at: String,
+}
+
+/// Core Keywarden broker coordinating store, signer, spool and metrics.
+pub struct BrokerService {
+    cfg: BrokerConfig,
+    store: Arc<dyn Store>,
+    signer: SignerClient,
+    spool: RevokeSpool,
+    metrics: Arc<BrokerMetrics>,
+    revoke_tx: broadcast::Sender<SpooledRevocation>,
+    clock: ClockFn,
+    local_grants: Mutex<BTreeMap<String, Vec<LocalGrant>>>,
+}
+
+impl fmt::Debug for BrokerService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrokerService")
+            .field("cfg", &self.cfg)
+            .field("signer", &self.signer)
+            .field("spool", &self.spool)
+            .finish()
+    }
+}
+
+impl BrokerService {
+    /// Creates a new [`BrokerService`] using wall-clock UTC time.
+    pub fn new(
+        cfg: BrokerConfig,
+        store: Arc<dyn Store>,
+        signer: SignerClient,
+        spool: RevokeSpool,
+    ) -> Result<Self, BrokerError> {
+        Self::with_clock(cfg, store, signer, spool, Arc::new(OffsetDateTime::now_utc))
+    }
+
+    /// Creates a new [`BrokerService`] with an injectable UTC clock.
+    pub fn with_clock(
+        cfg: BrokerConfig,
+        store: Arc<dyn Store>,
+        signer: SignerClient,
+        spool: RevokeSpool,
+        clock: ClockFn,
+    ) -> Result<Self, BrokerError> {
+        if cfg.deployment_id.is_empty() || cfg.deployment_id.trim() != cfg.deployment_id {
+            return Err(BrokerError::Config("empty deployment_id".to_owned()));
+        }
+        let metrics = Arc::new(BrokerMetrics::new());
+        if let Ok(depth) = spool.depth() {
+            metrics.set_revoke_spool_depth(depth);
+        }
+        let (revoke_tx, _) = broadcast::channel(256);
+        Ok(Self {
+            cfg,
+            store,
+            signer,
+            spool,
+            metrics,
+            revoke_tx,
+            clock,
+            local_grants: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// Returns the shared metrics registry.
+    #[must_use]
+    pub fn metrics(&self) -> &Arc<BrokerMetrics> {
+        &self.metrics
+    }
+
+    /// Subscribes to immediate local revocation notifications.
+    #[must_use]
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<SpooledRevocation> {
+        self.revoke_tx.subscribe()
+    }
+
+    /// Records a serial issued to `pod` so a later `revoke` can verify ownership.
+    fn remember_grant(
+        &self,
+        pod: &str,
+        grant_id: &str,
+        session: &str,
+        serial: u64,
+        expires_at: OffsetDateTime,
+    ) {
+        let now = self.now();
+        let Ok(mut map) = self.local_grants.lock() else {
+            return;
+        };
+        let grants = map.entry(pod.to_owned()).or_default();
+        grants.retain(|g| g.expires_at >= now || g.grant_id == grant_id);
+        if let Some(existing) = grants.iter_mut().find(|g| g.grant_id == grant_id) {
+            if !existing.serials.contains(&serial) {
+                existing.serials.push(serial);
+            }
+            existing.expires_at = existing.expires_at.max(expires_at);
+        } else {
+            grants.push(LocalGrant {
+                grant_id: grant_id.to_owned(),
+                session: session.to_owned(),
+                serials: vec![serial],
+                expires_at,
+            });
+        }
+    }
+
+    /// Returns grants owned by `pod`, merged from the local registry and, when
+    /// reachable within a short timeout, the store.
+    async fn owned_grants(&self, pod: &str, now: OffsetDateTime) -> Vec<LocalGrant> {
+        let mut owned: BTreeMap<String, LocalGrant> = BTreeMap::new();
+        if let Ok(map) = self.local_grants.lock() {
+            for g in map.get(pod).into_iter().flatten() {
+                if g.expires_at >= now {
+                    owned.insert(g.grant_id.clone(), g.clone());
+                }
+            }
+        }
+        let stored = tokio::time::timeout(
+            REVOKE_LOOKUP_TIMEOUT,
+            self.store.list_active_grants_for_pod(pod, now),
+        )
+        .await;
+        if let Ok(Ok(grants)) = stored {
+            for g in grants.into_iter().filter(|g| g.pod == pod) {
+                let entry = owned.entry(g.id.clone()).or_insert_with(|| LocalGrant {
+                    grant_id: g.id.clone(),
+                    session: g.session.clone(),
+                    serials: Vec::new(),
+                    expires_at: g.expires_at,
+                });
+                for serial in g.serials {
+                    if !entry.serials.contains(&serial) {
+                        entry.serials.push(serial);
+                    }
+                }
+            }
+        }
+        owned.into_values().collect()
+    }
+
+    fn forget_grants(&self, pod: &str, grant_ids: &BTreeSet<String>) {
+        if let Ok(mut map) = self.local_grants.lock() {
+            if let Some(grants) = map.get_mut(pod) {
+                grants.retain(|g| !grant_ids.contains(&g.grant_id));
+                if grants.is_empty() {
+                    map.remove(pod);
+                }
+            }
+        }
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        (self.clock)().to_offset(UtcOffset::UTC)
+    }
+
+    /// Runs a warm readiness check against both the store and the signer.
+    pub async fn warm_readiness_check(&self) -> Result<String, BrokerError> {
+        self.store.ping().await.inspect_err(|_| {
+            self.metrics.record_store_error("ping");
+        })?;
+        let healthz = match self.signer.healthz().await {
+            Ok(h) => {
+                self.metrics.record_signer_call("healthz", "ok");
+                h
+            }
+            Err(e) => {
+                self.metrics.record_signer_call("healthz", "error");
+                return Err(e);
+            }
+        };
+        Ok(healthz.ca_fingerprint)
+    }
+
+    /// Renders combined broker and scraped signer Prometheus metrics.
+    pub async fn render_metrics(&self) -> String {
+        let now = self.now();
+        if let Ok(depth) = self.spool.depth() {
+            self.metrics.set_revoke_spool_depth(depth);
+        }
+        if let Ok(counts) = self.store.count_active_grants_by_kind(now).await {
+            // Kinds without active grants are absent from the store result:
+            // reset them explicitly so the gauge never keeps a stale value.
+            for kind in GrantKind::ALL {
+                let count = counts
+                    .iter()
+                    .find(|(k, _)| *k == kind)
+                    .map_or(0, |(_, c)| *c);
+                self.metrics.set_grants_active(kind.as_str(), count);
+            }
+        }
+        if let Ok(attestations) = self.store.list_node_attestations().await {
+            for att in attestations {
+                let age = (now - att.attested_at).as_seconds_f64();
+                self.metrics.set_node_attestation_age(&att.node, age);
+            }
+        }
+        let signer_text = match self.signer.metrics().await {
+            Ok(text) => {
+                self.metrics.record_signer_call("metrics", "ok");
+                Some(text)
+            }
+            Err(_) => {
+                self.metrics.record_signer_call("metrics", "error");
+                None
+            }
+        };
+        self.metrics.render_prometheus(signer_text.as_deref())
+    }
+
+    /// Handles `status` for a caller pod.
+    pub async fn status(
+        &self,
+        mut peer: PeerIdentity,
+        sa_token: Option<&str>,
+    ) -> Result<StatusResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(self.cfg.sa_verifier.as_deref(), sa_token, &mut peer)?;
+        let res = self.status_inner(&peer).await;
+        self.metrics
+            .observe_request("broker", "status", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn status_inner(&self, peer: &PeerIdentity) -> Result<StatusResponse, BrokerError> {
+        let now = self.now();
+        let ca_fingerprint = self.warm_readiness_check().await?;
+        let grants = self
+            .store
+            .list_active_grants_for_pod(&peer.pod_uid, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("list_active_grants");
+            })?;
+        let attestations = self.store.list_node_attestations().await.inspect_err(|_| {
+            self.metrics.record_store_error("list_node_attestations");
+        })?;
+        let spool_depth = self.spool.depth().unwrap_or(0);
+        self.metrics.set_revoke_spool_depth(spool_depth);
+
+        let active_grants = grants
+            .into_iter()
+            .map(|g| ActiveGrantSummary {
+                id: g.id,
+                kind: g.kind,
+                session: g.session,
+                nodes: g.nodes,
+                expires_at: keywarden_token::format_utc_rfc3339(g.expires_at).unwrap_or_default(),
+            })
+            .collect();
+
+        let attested_nodes = attestations
+            .into_iter()
+            .map(|a| {
+                let age = (now - a.attested_at).as_seconds_f64();
+                self.metrics.set_node_attestation_age(&a.node, age);
+                let fresh = a.expires_at >= now
+                    && a.ca_fingerprint == ca_fingerprint
+                    && a.sshd_config_ok
+                    && a.revoked_keys_readable
+                    && a.loopback_test_ok;
+                AttestedNodeStatus {
+                    node: a.node,
+                    ca_fingerprint: a.ca_fingerprint,
+                    attested_at: keywarden_token::format_utc_rfc3339(a.attested_at)
+                        .unwrap_or_default(),
+                    expires_at: keywarden_token::format_utc_rfc3339(a.expires_at)
+                        .unwrap_or_default(),
+                    fresh,
+                }
+            })
+            .collect();
+
+        Ok(StatusResponse {
+            pod_uid: peer.pod_uid.clone(),
+            ca_fingerprint,
+            spool_depth,
+            active_grants,
+            attested_nodes,
+        })
+    }
+
+    /// Handles `request_ssh` (first sign, extend, amend, or re-sign).
+    pub async fn request_ssh(
+        &self,
+        mut peer: PeerIdentity,
+        req: SshAccessRequest,
+    ) -> Result<SshAccessResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.request_ssh_inner(&peer, req).await;
+        self.metrics
+            .observe_request("ssh", "request_ssh", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn request_ssh_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: SshAccessRequest,
+    ) -> Result<SshAccessResponse, BrokerError> {
+        let now = self.now();
+        if req.nodes.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "nodes must not be empty".to_owned(),
+            ));
+        }
+        let (_, key_fp) = parse_ed25519_public_key(&req.public_key)?;
+
+        // Fetch fresh attestations for all requested nodes from store.
+        let mut att_tokens = Vec::with_capacity(req.nodes.len());
+        for node in &req.nodes {
+            let rec = self
+                .store
+                .get_node_attestation(node)
+                .await
+                .inspect_err(|_| {
+                    self.metrics.record_store_error("get_node_attestation");
+                })?
+                .ok_or_else(|| {
+                    BrokerError::NodeError(format!("node '{node}' has no attestation"))
+                })?;
+            if rec.expires_at < now
+                || !rec.sshd_config_ok
+                || !rec.revoked_keys_readable
+                || !rec.loopback_test_ok
+            {
+                return Err(BrokerError::NodeError(format!(
+                    "node '{node}' attestation is stale or failed readiness checks"
+                )));
+            }
+            att_tokens.push(rec.token);
+        }
+
+        if let Some(ref raw_token) = req.token {
+            // Verify token offline.
+            let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+            opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
+            opts.max_grant_minutes = self.cfg.max_grant_minutes;
+            opts.expected_key_fingerprint = Some(key_fp.clone());
+
+            let verified = match verify_token(raw_token, &self.cfg.issuer_keys, &opts) {
+                Ok(v) => v,
+                Err(err) => {
+                    let iss = match &err {
+                        TokenError::IssuerMismatch { actual, .. } => actual.as_str(),
+                        _ => "unknown",
+                    };
+                    self.metrics.record_approval_token(iss, "invalid");
+                    return Err(BrokerError::InvalidToken(err));
+                }
+            };
+
+            let claims = &verified.claims;
+            if !claims.kind.is_ssh() {
+                self.metrics
+                    .record_approval_token(&claims.iss, "invalid_kind");
+                return Err(BrokerError::ClaimMismatch(format!(
+                    "expected ssh token kind, got '{}'",
+                    claims.kind.as_str()
+                )));
+            }
+            if claims.pod != peer.pod_uid {
+                self.metrics
+                    .record_approval_token(&claims.iss, "pod_mismatch");
+                return Err(BrokerError::ClaimMismatch(format!(
+                    "token pod '{}' does not match caller pod '{}'",
+                    claims.pod, peer.pod_uid
+                )));
+            }
+            if claims.session != req.session {
+                self.metrics
+                    .record_approval_token(&claims.iss, "session_mismatch");
+                return Err(BrokerError::ClaimMismatch(
+                    "token session does not match request session".to_owned(),
+                ));
+            }
+
+            // Look up existing active grant when extending or amending.
+            let existing = self
+                .store
+                .get_active_grant(&peer.pod_uid, &req.session, GrantKind::Ssh, now)
+                .await
+                .inspect_err(|_| {
+                    self.metrics.record_store_error("get_active_grant");
+                })?;
+
+            let grant_id = match claims.kind {
+                TokenKind::Ssh => generate_grant_id(),
+                TokenKind::SshExtend | TokenKind::SshAmend => {
+                    existing.as_ref().map(|g| g.id.clone()).ok_or_else(|| {
+                        BrokerError::GrantError(
+                            "no active grant found for ssh-extend or ssh-amend".to_owned(),
+                        )
+                    })?
+                }
+                _ => unreachable!("checked is_ssh above"),
+            };
+
+            // Atomically spend jti and check approval_cancel in one transaction.
+            let spend = self
+                .store
+                .spend_nonce(&claims.jti, &grant_id, now)
+                .await
+                .inspect_err(|_| {
+                    self.metrics.record_store_error("spend_nonce");
+                })?;
+            match spend {
+                SpendOutcome::Spent => {
+                    self.metrics.record_approval_token(&claims.iss, "valid");
+                }
+                SpendOutcome::AlreadySpent => {
+                    self.metrics.record_approval_token(&claims.iss, "spent");
+                    return Err(BrokerError::TokenSpent);
+                }
+                SpendOutcome::Cancelled => {
+                    self.metrics.record_approval_token(&claims.iss, "cancelled");
+                    return Err(BrokerError::TokenCancelled);
+                }
+            }
+
+            // Call signer over Unix domain socket.
+            let sign_req = SignRequest {
+                pod: peer.pod_uid.clone(),
+                session: req.session.clone(),
+                user: req.user.clone(),
+                thread: req.thread.clone(),
+                principal: req.principal.clone(),
+                public_key: req.public_key.clone(),
+                nodes: req.nodes.clone(),
+                minutes: req.minutes,
+                token: Some(raw_token.clone()),
+                attestations: att_tokens,
+            };
+            let sign_resp = match self.signer.sign(sign_req).await {
+                Ok(resp) => {
+                    self.metrics.record_signer_call("sign", "ok");
+                    resp
+                }
+                Err(e) => {
+                    self.metrics.record_signer_call("sign", "error");
+                    return Err(e);
+                }
+            };
+
+            let valid_before = OffsetDateTime::from_unix_timestamp(
+                i64::try_from(sign_resp.valid_before).unwrap_or(i64::MAX),
+            )
+            .unwrap_or(now + Duration::minutes(i64::from(claims.minutes)));
+            self.remember_grant(
+                &peer.pod_uid,
+                &grant_id,
+                &req.session,
+                sign_resp.serial,
+                valid_before,
+            );
+
+            let action = match claims.kind {
+                TokenKind::Ssh => {
+                    let record = GrantRecord {
+                        id: grant_id.clone(),
+                        kind: GrantKind::Ssh,
+                        pod: peer.pod_uid.clone(),
+                        session: req.session.clone(),
+                        principal: Some(sign_resp.principal.clone()),
+                        key_fingerprint: Some(key_fp),
+                        nodes: sign_resp.approved_nodes.clone(),
+                        first_grant_at: now,
+                        expires_at: valid_before,
+                        state: GrantState::Active,
+                        approver: claims.approver.clone(),
+                        issuer: claims.iss.clone(),
+                        serials: vec![sign_resp.serial],
+                        metadata: json!({
+                            "user": req.user,
+                            "thread": req.thread,
+                            "jti": claims.jti,
+                        }),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    self.store.insert_grant(&record).await.inspect_err(|_| {
+                        self.metrics.record_store_error("insert_grant");
+                    })?;
+                    "issue"
+                }
+                TokenKind::SshExtend | TokenKind::SshAmend => {
+                    let mut record = existing.ok_or_else(|| {
+                        BrokerError::GrantError("grant vanished during update".to_owned())
+                    })?;
+                    record.nodes = sign_resp.approved_nodes.clone();
+                    record.expires_at = valid_before;
+                    record.serials.push(sign_resp.serial);
+                    record.updated_at = now;
+                    self.store.update_grant(&record).await.inspect_err(|_| {
+                        self.metrics.record_store_error("update_grant");
+                    })?;
+                    if claims.kind == TokenKind::SshExtend {
+                        "extend"
+                    } else {
+                        "amend"
+                    }
+                }
+                _ => unreachable!(),
+            };
+
+            let _ = self
+                .store
+                .append_grant_event(&NewGrantEvent {
+                    grant_id: grant_id.clone(),
+                    event_type: action.to_owned(),
+                    actor: claims.approver.clone(),
+                    details: json!({
+                        "serial": sign_resp.serial,
+                        "nodes": sign_resp.approved_nodes,
+                        "issuer": claims.iss,
+                    }),
+                    created_at: now,
+                })
+                .await;
+
+            let _ = self
+                .store
+                .append_audit(&NewAuditRecord {
+                    kind: GrantKind::Ssh.as_str().to_owned(),
+                    action: action.to_owned(),
+                    pod: Some(peer.pod_uid.clone()),
+                    session: Some(req.session.clone()),
+                    issuer: Some(claims.iss.clone()),
+                    approver: Some(claims.approver.clone()),
+                    result: "ok".to_owned(),
+                    details: json!({
+                        "grant_id": grant_id,
+                        "serial": sign_resp.serial,
+                        "break_glass": claims.iss == "break-glass",
+                    }),
+                    created_at: now,
+                })
+                .await;
+
+            self.metrics.record_grant(GrantKind::Ssh.as_str(), action);
+            Ok(SshAccessResponse {
+                grant_id,
+                sign: sign_resp,
+            })
+        } else {
+            // Re-sign without a new approval token within the active grant window.
+            let mut record = self
+                .store
+                .get_active_grant(&peer.pod_uid, &req.session, GrantKind::Ssh, now)
+                .await
+                .inspect_err(|_| {
+                    self.metrics.record_store_error("get_active_grant");
+                })?
+                .ok_or_else(|| {
+                    BrokerError::GrantError("no active grant found for re-sign".to_owned())
+                })?;
+
+            let sign_req = SignRequest {
+                pod: peer.pod_uid.clone(),
+                session: req.session.clone(),
+                user: req.user.clone(),
+                thread: req.thread.clone(),
+                principal: req.principal.clone(),
+                public_key: req.public_key.clone(),
+                nodes: req.nodes.clone(),
+                minutes: req.minutes,
+                token: None,
+                attestations: att_tokens,
+            };
+            let sign_resp = match self.signer.sign(sign_req).await {
+                Ok(resp) => {
+                    self.metrics.record_signer_call("sign", "ok");
+                    resp
+                }
+                Err(e) => {
+                    self.metrics.record_signer_call("sign", "error");
+                    return Err(e);
+                }
+            };
+
+            let sign_expiry = OffsetDateTime::from_unix_timestamp(
+                i64::try_from(sign_resp.valid_before).unwrap_or(i64::MAX),
+            )
+            .unwrap_or(record.expires_at);
+            self.remember_grant(
+                &peer.pod_uid,
+                &record.id,
+                &req.session,
+                sign_resp.serial,
+                sign_expiry,
+            );
+            record.serials.push(sign_resp.serial);
+            record.updated_at = now;
+            self.store.update_grant(&record).await.inspect_err(|_| {
+                self.metrics.record_store_error("update_grant");
+            })?;
+            let _ = self
+                .store
+                .append_grant_event(&NewGrantEvent {
+                    grant_id: record.id.clone(),
+                    event_type: "resign".to_owned(),
+                    actor: peer.pod_uid.clone(),
+                    details: json!({
+                        "serial": sign_resp.serial,
+                        "nodes": req.nodes,
+                    }),
+                    created_at: now,
+                })
+                .await;
+            self.metrics.record_grant(GrantKind::Ssh.as_str(), "resign");
+            Ok(SshAccessResponse {
+                grant_id: record.id,
+                sign: sign_resp,
+            })
+        }
+    }
+
+    /// Handles `revoke` without requiring PostgreSQL or an approval token.
+    ///
+    /// Writes the tombstone to the durable local spool first, notifies local
+    /// listeners immediately, and attempts a best-effort flush to the store.
+    pub async fn revoke(
+        &self,
+        mut peer: PeerIdentity,
+        req: RevokeRequest,
+    ) -> Result<RevokeResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let now = self.now();
+        let budget_start = Instant::now();
+        let reason = req
+            .reason
+            .clone()
+            .unwrap_or_else(|| "caller requested revoke".to_owned());
+
+        // Never trust caller-supplied serials or grant ids: resolve ownership from
+        // grants this broker issued to the caller pod (local registry plus store).
+        let owned = self.owned_grants(&peer.pod_uid, now).await;
+        let selected: Vec<&LocalGrant> = owned
+            .iter()
+            .filter(|g| req.session.as_deref().is_none_or(|s| g.session == s))
+            .filter(|g| req.grant_id.as_deref().is_none_or(|id| g.grant_id == id))
+            .filter(|g| req.serial.is_none_or(|s| g.serials.contains(&s)))
+            .collect();
+        let filtered = req.grant_id.is_some() || req.serial.is_some();
+        if filtered && !owned.is_empty() && selected.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "grant_id or serial is not owned by the calling pod".to_owned(),
+            ));
+        }
+
+        let mut targets: Vec<(Option<u64>, String)> = Vec::new();
+        for g in &selected {
+            let serials: Vec<u64> = match req.serial {
+                Some(s) => vec![s],
+                None => g.serials.clone(),
+            };
+            if serials.is_empty() {
+                targets.push((None, g.grant_id.clone()));
+            }
+            targets.extend(serials.into_iter().map(|s| (Some(s), g.grant_id.clone())));
+        }
+        if targets.is_empty() {
+            // No verified serial: record a pod-scoped tombstone that never
+            // carries caller-supplied identifiers.
+            targets.push((None, format!("pod:{}", peer.pod_uid)));
+        }
+
+        let mut first_id: Option<String> = None;
+        for (serial, grant_id) in targets {
+            let tombstone_id = RevokeSpool::new_tombstone_id();
+            let item = SpooledRevocation {
+                tombstone_id: tombstone_id.clone(),
+                serial,
+                grant_id,
+                pod: peer.pod_uid.clone(),
+                session: req.session.clone(),
+                nodes: req.nodes.clone(),
+                reason: reason.clone(),
+                created_at: now,
+            };
+            self.spool.enqueue(&item)?;
+            let _ = self.revoke_tx.send(item);
+            first_id.get_or_insert(tombstone_id);
+        }
+        let tombstone_id = first_id.unwrap_or_else(RevokeSpool::new_tombstone_id);
+        let revoked_ids: BTreeSet<String> = selected.iter().map(|g| g.grant_id.clone()).collect();
+        self.forget_grants(&peer.pod_uid, &revoked_ids);
+
+        // Bounded best-effort flush; failure or timeout leaves tombstones durably spooled.
+        let flush = tokio::time::timeout(
+            REVOKE_STORE_BUDGET.saturating_sub(budget_start.elapsed()),
+            self.spool.flush_to_store(self.store.as_ref()),
+        )
+        .await;
+        let (flushed, spool_depth) = match flush {
+            Ok(Ok((count, remaining))) => {
+                self.metrics.set_revoke_spool_depth(remaining);
+                self.metrics.record_revoke("ok");
+                (count > 0 && remaining == 0, remaining)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.metrics.record_store_error("flush_revocation");
+                let depth = self.spool.depth().unwrap_or(1);
+                self.metrics.set_revoke_spool_depth(depth);
+                self.metrics.record_revoke("spooled");
+                (false, depth)
+            }
+        };
+
+        self.metrics
+            .observe_request("ssh", "revoke", t0.elapsed().as_secs_f64());
+
+        Ok(RevokeResponse {
+            tombstone_id,
+            flushed,
+            spool_depth,
+        })
+    }
+
+    /// Flushes any pending spooled revocations to the store.
+    pub async fn flush_spool(&self) -> Result<(usize, usize), BrokerError> {
+        let res = self.spool.flush_to_store(self.store.as_ref()).await;
+        match &res {
+            Ok((_, remaining)) => self.metrics.set_revoke_spool_depth(*remaining),
+            Err(_) => {
+                self.metrics.record_store_error("flush_revocation");
+                if let Ok(depth) = self.spool.depth() {
+                    self.metrics.set_revoke_spool_depth(depth);
+                }
+            }
+        }
+        res
+    }
+
+    /// Handles Phase A `shadow_compare` without signing or writing real grants.
+    pub async fn shadow_compare(
+        &self,
+        mut peer: PeerIdentity,
+        req: ShadowCompareRequest,
+    ) -> Result<ShadowCompareResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let now = self.now();
+        let mut mismatches = Vec::new();
+        let mut shadow_token_spent = false;
+
+        // 1. Pod identity comparison.
+        if req.observed_pod != peer.pod_uid {
+            self.metrics.record_shadow_mismatch("pod");
+            mismatches.push("pod".to_owned());
+        }
+
+        // 2. Duration limits comparison.
+        let limits_ok =
+            req.observed_minutes >= 1 && req.observed_minutes <= self.cfg.max_grant_minutes;
+        if req.observed_allowed && !limits_ok {
+            self.metrics.record_shadow_mismatch("limits");
+            mismatches.push("limits".to_owned());
+        }
+
+        // 3. Extension window cap comparison.
+        if let Some(first_epoch) = req.observed_first_grant_epoch {
+            if let Ok(first_at) = OffsetDateTime::from_unix_timestamp(first_epoch) {
+                let candidate_end = now + Duration::minutes(i64::from(req.observed_minutes));
+                let max_end = first_at + Duration::minutes(i64::from(self.cfg.max_window_minutes));
+                if req.observed_allowed && candidate_end > max_end {
+                    self.metrics.record_shadow_mismatch("extension_cap");
+                    mismatches.push("extension_cap".to_owned());
+                }
+            }
+        }
+
+        // 4. Attestation check for observed nodes.
+        let mut all_attested = !req.observed_nodes.is_empty();
+        for node in &req.observed_nodes {
+            match self.store.get_node_attestation(node).await {
+                Ok(Some(att))
+                    if att.expires_at >= now
+                        && att.sshd_config_ok
+                        && att.revoked_keys_readable
+                        && att.loopback_test_ok => {}
+                _ => {
+                    all_attested = false;
+                }
+            }
+        }
+        if req.observed_allowed && !all_attested {
+            self.metrics.record_shadow_mismatch("attestation");
+            mismatches.push("attestation".to_owned());
+        }
+
+        // 5. Optional token verification + shadow-only nonce spend.
+        if let Some(ref raw_token) = req.token {
+            let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+            opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
+            opts.max_grant_minutes = self.cfg.max_grant_minutes;
+            match verify_token(raw_token, &self.cfg.issuer_keys, &opts) {
+                Ok(verified) => {
+                    let tok_nodes: BTreeSet<&str> = verified
+                        .claims
+                        .nodes
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let obs_nodes: BTreeSet<&str> =
+                        req.observed_nodes.iter().map(String::as_str).collect();
+                    if tok_nodes != obs_nodes {
+                        self.metrics.record_shadow_mismatch("nodes");
+                        mismatches.push("nodes".to_owned());
+                    }
+                    let outcome = self
+                        .store
+                        .spend_shadow_nonce(
+                            &verified.claims.jti,
+                            &format!("shadow:{}", peer.pod_uid),
+                            now,
+                        )
+                        .await
+                        .inspect_err(|_| {
+                            self.metrics.record_store_error("spend_shadow_nonce");
+                        })?;
+                    shadow_token_spent = outcome == SpendOutcome::Spent;
+                }
+                Err(_) => {
+                    if req.observed_allowed {
+                        self.metrics.record_shadow_mismatch("nodes");
+                        mismatches.push("nodes".to_owned());
+                    }
+                }
+            }
+        }
+
+        // 6. Optional revoke result comparison (Keywarden revoke always succeeds locally).
+        if req.observed_revoke_ok == Some(false) {
+            self.metrics.record_shadow_mismatch("revoke");
+            mismatches.push("revoke".to_owned());
+        }
+
+        self.metrics
+            .observe_request("shadow", "shadow_compare", t0.elapsed().as_secs_f64());
+
+        Ok(ShadowCompareResponse {
+            matched: mismatches.is_empty(),
+            mismatches,
+            shadow_token_spent,
+        })
+    }
+
+    /// Handles node-socket `submit_attestation` (root-only).
+    pub async fn submit_attestation(
+        &self,
+        raw_token: &str,
+    ) -> Result<SubmitAttestationResponse, BrokerError> {
+        let t0 = Instant::now();
+        let now = self.now();
+        let healthz = match self.signer.healthz().await {
+            Ok(h) => {
+                self.metrics.record_signer_call("healthz", "ok");
+                h
+            }
+            Err(e) => {
+                self.metrics.record_signer_call("healthz", "error");
+                return Err(e);
+            }
+        };
+
+        let verified = verify_attestation(
+            raw_token,
+            &self.cfg.node_keys,
+            &healthz.ca_fingerprint,
+            now,
+            self.cfg.attestation_max_age_seconds,
+            self.cfg.attestation_clock_skew_seconds,
+        )?;
+
+        let expires_at =
+            verified.timestamp + Duration::seconds(self.cfg.attestation_max_age_seconds);
+        let record = NodeAttestationRecord {
+            node: verified.payload.node.clone(),
+            token: raw_token.to_owned(),
+            ca_fingerprint: verified.payload.ca_fingerprint,
+            attested_at: verified.timestamp,
+            expires_at,
+            sshd_config_ok: verified.payload.sshd_config_ok,
+            revoked_keys_readable: verified.payload.revoked_keys_readable,
+            loopback_test_ok: verified.payload.loopback_test_ok,
+            updated_at: now,
+        };
+        self.store
+            .upsert_node_attestation(&record)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("upsert_node_attestation");
+            })?;
+
+        let age = (now - verified.timestamp).as_seconds_f64();
+        self.metrics.set_node_attestation_age(&record.node, age);
+        self.metrics
+            .observe_request("node", "submit_attestation", t0.elapsed().as_secs_f64());
+
+        Ok(SubmitAttestationResponse {
+            node: record.node,
+            expires_at: keywarden_token::format_utc_rfc3339(expires_at).unwrap_or_default(),
+        })
+    }
+
+    /// Handles node-socket `list_revocations` (root-only).
+    pub async fn list_revocations(
+        &self,
+        after_id: i64,
+        node: Option<&str>,
+    ) -> Result<Vec<RevocationRecord>, BrokerError> {
+        let t0 = Instant::now();
+        let now = self.now();
+        let mut records = match self.store.list_revocations_after(after_id).await {
+            Ok(recs) => recs,
+            Err(_) => {
+                self.metrics.record_store_error("list_revocations");
+                Vec::new()
+            }
+        };
+
+        // Include any locally spooled tombstones not yet flushed to PostgreSQL
+        // so the local node applies revocations even while PostgreSQL is down.
+        if let Ok(pending) = self.spool.list() {
+            for (_, item) in pending {
+                let already_present = records
+                    .iter()
+                    .any(|r| r.tombstone_id.as_deref() == Some(item.tombstone_id.as_str()));
+                if !already_present {
+                    records.push(RevocationRecord {
+                        id: 0,
+                        tombstone_id: Some(item.tombstone_id),
+                        serial: item.serial,
+                        grant_id: item.grant_id,
+                        pod: item.pod,
+                        nodes: item.nodes,
+                        reason: item.reason,
+                        created_at: item.created_at,
+                    });
+                }
+            }
+        }
+
+        if let Some(node_name) = node {
+            let lag = records
+                .iter()
+                .map(|r| (now - r.created_at).as_seconds_f64())
+                .fold(0.0_f64, f64::max);
+            self.metrics.set_tombstone_lag(node_name, lag);
+        }
+
+        self.metrics
+            .observe_request("node", "list_revocations", t0.elapsed().as_secs_f64());
+        Ok(records)
+    }
+}
+
+fn generate_grant_id() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    format!("grt-{}", hex::encode(bytes))
+}

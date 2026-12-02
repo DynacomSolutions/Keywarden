@@ -1,0 +1,583 @@
+//! Line-delimited JSON RPC servers for the agent socket and root-only node socket.
+//!
+//! The agent server binds `keywarden-<pod-uid>.sock` inside the socket folder,
+//! runs a warm readiness check against both the store and the signer, and only
+//! then atomically renames a temporary symlink over `keywarden.sock` (ADR 0001
+//! Section 10). On shutdown (`SIGTERM`), both servers stop accepting new
+//! connections, drain in-flight RPCs, and exit cleanly.
+
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::error::BrokerError;
+use crate::identity::{peer_credentials, PeerIdentity, PeerIdentityResolver};
+use crate::service::{
+    BrokerService, RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse,
+    SshAccessRequest, SshAccessResponse, StatusResponse, SubmitAttestationResponse,
+};
+use crate::store::RevocationRecord;
+
+const MAX_REQ_BYTES: u64 = 256 * 1024;
+const MAX_CONNS: usize = 128;
+const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+static LINK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Request envelope on the agent-facing Unix socket (`keywarden.sock`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AgentRequest {
+    Healthz,
+    Status {
+        #[serde(default)]
+        sa_token: Option<String>,
+    },
+    RequestSsh(Box<SshAccessRequest>),
+    Revoke(RevokeRequest),
+    ShadowCompare(Box<ShadowCompareRequest>),
+}
+
+/// Response envelope on the agent-facing Unix socket (`keywarden.sock`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentResponse {
+    Healthz {
+        ok: bool,
+        status: String,
+        pod_uid: String,
+    },
+    Status {
+        ok: bool,
+        status: StatusResponse,
+    },
+    RequestSsh {
+        ok: bool,
+        ssh: SshAccessResponse,
+    },
+    Revoke {
+        ok: bool,
+        revoke: RevokeResponse,
+    },
+    ShadowCompare {
+        ok: bool,
+        shadow: ShadowCompareResponse,
+    },
+    Error {
+        ok: bool,
+        code: String,
+        retryable: bool,
+        error: String,
+    },
+}
+
+/// Request envelope on the root-only node Unix socket (`keywarden-node.sock`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum NodeRequest {
+    SubmitAttestation {
+        token: String,
+    },
+    ListRevocations {
+        #[serde(default)]
+        after_id: i64,
+        #[serde(default)]
+        node: Option<String>,
+    },
+}
+
+/// Response envelope on the root-only node Unix socket (`keywarden-node.sock`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NodeResponse {
+    SubmitAttestation {
+        ok: bool,
+        attestation: SubmitAttestationResponse,
+    },
+    ListRevocations {
+        ok: bool,
+        revocations: Vec<RevocationRecord>,
+    },
+    Error {
+        ok: bool,
+        code: String,
+        retryable: bool,
+        error: String,
+    },
+}
+
+/// Configuration for [`AgentServer`].
+#[derive(Debug, Clone)]
+pub struct AgentServerConfig {
+    /// Directory holding `keywarden-<pod-uid>.sock` and the `keywarden.sock` symlink.
+    pub socket_dir: PathBuf,
+    /// Stable symlink filename inside `socket_dir` (default `keywarden.sock`).
+    pub stable_link_name: String,
+    /// Unique pod UID of this broker instance (`keywarden-<pod-uid>.sock`).
+    pub broker_pod_uid: String,
+}
+
+impl AgentServerConfig {
+    /// Creates an agent server configuration with the standard `keywarden.sock` symlink.
+    #[must_use]
+    pub fn new(socket_dir: impl Into<PathBuf>, broker_pod_uid: impl Into<String>) -> Self {
+        Self {
+            socket_dir: socket_dir.into(),
+            stable_link_name: "keywarden.sock".to_owned(),
+            broker_pod_uid: broker_pod_uid.into(),
+        }
+    }
+}
+
+/// Agent-facing Unix domain socket server with zero-downtime symlink handover.
+pub struct AgentServer {
+    listener: UnixListener,
+    pod_socket_path: PathBuf,
+    stable_link_path: PathBuf,
+    service: Arc<BrokerService>,
+    resolver: Arc<dyn PeerIdentityResolver>,
+    ready: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for AgentServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentServer")
+            .field("pod_socket_path", &self.pod_socket_path)
+            .field("stable_link_path", &self.stable_link_path)
+            .finish()
+    }
+}
+
+impl AgentServer {
+    /// Binds `keywarden-<pod-uid>.sock` inside `cfg.socket_dir` without publishing
+    /// the stable `keywarden.sock` symlink yet.
+    pub fn bind(
+        cfg: &AgentServerConfig,
+        service: Arc<BrokerService>,
+        resolver: Arc<dyn PeerIdentityResolver>,
+        ready: Arc<AtomicBool>,
+    ) -> Result<Self, BrokerError> {
+        fs::create_dir_all(&cfg.socket_dir).map_err(|e| {
+            BrokerError::Io(format!(
+                "create socket dir '{}': {e}",
+                cfg.socket_dir.display()
+            ))
+        })?;
+        let sock_name = format!("keywarden-{}.sock", cfg.broker_pod_uid);
+        let pod_socket_path = cfg.socket_dir.join(&sock_name);
+        let stable_link_path = cfg.socket_dir.join(&cfg.stable_link_name);
+        let _ = fs::remove_file(&pod_socket_path);
+        let listener = UnixListener::bind(&pod_socket_path).map_err(|e| {
+            BrokerError::Io(format!(
+                "bind agent socket '{}': {e}",
+                pod_socket_path.display()
+            ))
+        })?;
+        fs::set_permissions(&pod_socket_path, fs::Permissions::from_mode(0o666))
+            .map_err(|e| BrokerError::Io(format!("chmod agent socket: {e}")))?;
+
+        Ok(Self {
+            listener,
+            pod_socket_path,
+            stable_link_path,
+            service,
+            resolver,
+            ready,
+        })
+    }
+
+    /// Returns the per-pod socket path (`keywarden-<pod-uid>.sock`).
+    #[must_use]
+    pub fn pod_socket_path(&self) -> &Path {
+        &self.pod_socket_path
+    }
+
+    /// Returns the stable symlink path (`keywarden.sock`).
+    #[must_use]
+    pub fn stable_link_path(&self) -> &Path {
+        &self.stable_link_path
+    }
+
+    /// Runs a warm readiness check against both the store and the signer, and
+    /// atomically publishes `keywarden.sock` -> `keywarden-<pod-uid>.sock` only
+    /// when warm readiness passes.
+    pub async fn publish_after_warm_readiness(&self) -> Result<(), BrokerError> {
+        self.service.warm_readiness_check().await?;
+        publish_symlink_atomically(&self.pod_socket_path, &self.stable_link_path)?;
+        self.ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Accepts connections until `shutdown` fires, then finishes in-flight RPCs.
+    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
+        let mut tasks = JoinSet::new();
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        self.ready.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                accept_res = self.listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _)) => {
+                            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                // Bounded write in its own task so a slow peer cannot stall accept.
+                                tasks.spawn(async move {
+                                    let mut s = stream;
+                                    let _ = tokio::time::timeout(
+                                        BUSY_WRITE_TIMEOUT,
+                                        write_json_line(&mut s, &agent_err("too_many_connections", true, "connection limit reached")),
+                                    )
+                                    .await;
+                                });
+                                continue;
+                            };
+                            let svc = Arc::clone(&self.service);
+                            let resolver = Arc::clone(&self.resolver);
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                handle_agent_conn(stream, svc, resolver).await;
+                            });
+                        }
+                        Err(e) => return Err(BrokerError::Io(format!("agent accept error: {e}"))),
+                    }
+                }
+            }
+        }
+
+        // Stop accepting new connections and drain in-flight RPCs cleanly.
+        drop(self.listener);
+        while tasks.join_next().await.is_some() {}
+        let _ = fs::remove_file(&self.pod_socket_path);
+        Ok(())
+    }
+}
+
+/// Atomically updates `stable_link_path` to point to `target_socket_path` via
+/// temp symlink + `rename(2)`.
+pub fn publish_symlink_atomically(
+    target_socket_path: &Path,
+    stable_link_path: &Path,
+) -> Result<(), BrokerError> {
+    let dir = stable_link_path
+        .parent()
+        .ok_or_else(|| BrokerError::Config("stable link has no parent directory".to_owned()))?;
+    let target_name = target_socket_path
+        .file_name()
+        .ok_or_else(|| BrokerError::Config("target socket has no filename".to_owned()))?;
+    let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_link = dir.join(format!(".keywarden-link-{}-{seq}", std::process::id()));
+    let _ = fs::remove_file(&tmp_link);
+    symlink(target_name, &tmp_link)
+        .map_err(|e| BrokerError::Io(format!("create temp symlink: {e}")))?;
+    if let Err(e) = fs::rename(&tmp_link, stable_link_path) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(BrokerError::Io(format!("atomic symlink rename: {e}")));
+    }
+    Ok(())
+}
+
+/// Root-only Unix domain socket server (`keywarden-node.sock`) for `keywarden node`.
+pub struct NodeServer {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    allowed_uid: u32,
+    service: Arc<BrokerService>,
+}
+
+impl std::fmt::Debug for NodeServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeServer")
+            .field("socket_path", &self.socket_path)
+            .field("allowed_uid", &self.allowed_uid)
+            .finish()
+    }
+}
+
+impl NodeServer {
+    /// Binds `socket_path` with `0600` permissions and enforces `SO_PEERCRED` UID == `allowed_uid`.
+    ///
+    /// Production deployments pass `allowed_uid = 0` (root only).
+    pub fn bind(
+        socket_path: impl Into<PathBuf>,
+        allowed_uid: u32,
+        service: Arc<BrokerService>,
+    ) -> Result<Self, BrokerError> {
+        let socket_path = socket_path.into();
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| BrokerError::Io(format!("create node socket dir: {e}")))?;
+        }
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+            BrokerError::Io(format!("bind node socket '{}': {e}", socket_path.display()))
+        })?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| BrokerError::Io(format!("chmod node socket: {e}")))?;
+        Ok(Self {
+            listener,
+            socket_path,
+            allowed_uid,
+            service,
+        })
+    }
+
+    /// Returns the bound node socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Accepts connections until `shutdown` fires, then finishes in-flight RPCs.
+    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
+        let mut tasks = JoinSet::new();
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                accept_res = self.listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _)) => {
+                            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                // Bounded write in its own task so a slow peer cannot stall accept.
+                                tasks.spawn(async move {
+                                    let mut s = stream;
+                                    let _ = tokio::time::timeout(
+                                        BUSY_WRITE_TIMEOUT,
+                                        write_json_line(&mut s, &node_err("too_many_connections", true, "connection limit reached")),
+                                    )
+                                    .await;
+                                });
+                                continue;
+                            };
+                            let svc = Arc::clone(&self.service);
+                            let allowed_uid = self.allowed_uid;
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                handle_node_conn(stream, allowed_uid, svc).await;
+                            });
+                        }
+                        Err(e) => return Err(BrokerError::Io(format!("node accept error: {e}"))),
+                    }
+                }
+            }
+        }
+
+        drop(self.listener);
+        while tasks.join_next().await.is_some() {}
+        let _ = fs::remove_file(&self.socket_path);
+        Ok(())
+    }
+}
+
+async fn handle_agent_conn(
+    mut stream: UnixStream,
+    service: Arc<BrokerService>,
+    resolver: Arc<dyn PeerIdentityResolver>,
+) {
+    let peer = match resolver.resolve(&stream) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = write_json_line(
+                &mut stream,
+                &agent_err(err.code(), err.is_retryable(), err.to_string()),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    loop {
+        let mut line = String::new();
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(15),
+            (&mut reader).take(MAX_REQ_BYTES + 1).read_line(&mut line),
+        )
+        .await;
+        match read_res {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) if (n as u64) > MAX_REQ_BYTES => {
+                let _ = write_json_line(
+                    &mut write_half,
+                    &agent_err("invalid_request", false, "request exceeds maximum size"),
+                )
+                .await;
+                break;
+            }
+            Ok(Ok(_)) => {
+                let resp = dispatch_agent(line.trim(), peer.clone(), &service).await;
+                if write_json_line(&mut write_half, &resp).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_agent(line: &str, peer: PeerIdentity, service: &BrokerService) -> AgentResponse {
+    let req: AgentRequest = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => return agent_err("invalid_request", false, e.to_string()),
+    };
+    match req {
+        AgentRequest::Healthz => AgentResponse::Healthz {
+            ok: true,
+            status: "ok".to_owned(),
+            pod_uid: peer.pod_uid,
+        },
+        AgentRequest::Status { sa_token } => {
+            match service.status(peer, sa_token.as_deref()).await {
+                Ok(status) => AgentResponse::Status { ok: true, status },
+                Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+            }
+        }
+        AgentRequest::RequestSsh(req) => match service.request_ssh(peer, *req).await {
+            Ok(ssh) => AgentResponse::RequestSsh { ok: true, ssh },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+        AgentRequest::Revoke(req) => match service.revoke(peer, req).await {
+            Ok(revoke) => AgentResponse::Revoke { ok: true, revoke },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+        AgentRequest::ShadowCompare(req) => match service.shadow_compare(peer, *req).await {
+            Ok(shadow) => AgentResponse::ShadowCompare { ok: true, shadow },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+    }
+}
+
+async fn handle_node_conn(mut stream: UnixStream, allowed_uid: u32, service: Arc<BrokerService>) {
+    let cred = match peer_credentials(&stream) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = write_json_line(
+                &mut stream,
+                &node_err(err.code(), err.is_retryable(), err.to_string()),
+            )
+            .await;
+            return;
+        }
+    };
+    if cred.uid != allowed_uid {
+        let _ = write_json_line(
+            &mut stream,
+            &node_err(
+                "unauthorized_peer",
+                false,
+                format!(
+                    "node socket requires UID {allowed_uid}, got UID {}",
+                    cred.uid
+                ),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    loop {
+        let mut line = String::new();
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(15),
+            (&mut reader).take(MAX_REQ_BYTES + 1).read_line(&mut line),
+        )
+        .await;
+        match read_res {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) if (n as u64) > MAX_REQ_BYTES => {
+                let _ = write_json_line(
+                    &mut write_half,
+                    &node_err("invalid_request", false, "request exceeds maximum size"),
+                )
+                .await;
+                break;
+            }
+            Ok(Ok(_)) => {
+                let resp = dispatch_node(line.trim(), &service).await;
+                if write_json_line(&mut write_half, &resp).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_node(line: &str, service: &BrokerService) -> NodeResponse {
+    let req: NodeRequest = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => return node_err("invalid_request", false, e.to_string()),
+    };
+    match req {
+        NodeRequest::SubmitAttestation { token } => {
+            match service.submit_attestation(&token).await {
+                Ok(attestation) => NodeResponse::SubmitAttestation {
+                    ok: true,
+                    attestation,
+                },
+                Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
+            }
+        }
+        NodeRequest::ListRevocations { after_id, node } => {
+            match service.list_revocations(after_id, node.as_deref()).await {
+                Ok(revocations) => NodeResponse::ListRevocations {
+                    ok: true,
+                    revocations,
+                },
+                Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
+            }
+        }
+    }
+}
+
+fn agent_err(code: &str, retryable: bool, error: impl Into<String>) -> AgentResponse {
+    AgentResponse::Error {
+        ok: false,
+        code: code.to_owned(),
+        retryable,
+        error: error.into(),
+    }
+}
+
+fn node_err(code: &str, retryable: bool, error: impl Into<String>) -> NodeResponse {
+    NodeResponse::Error {
+        ok: false,
+        code: code.to_owned(),
+        retryable,
+        error: error.into(),
+    }
+}
+
+async fn write_json_line<W, T>(writer: &mut W, value: &T) -> std::io::Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+    T: Serialize,
+{
+    let mut buf = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    buf.push(b'\n');
+    writer.write_all(&buf).await?;
+    writer.flush().await
+}

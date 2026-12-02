@@ -1,0 +1,59 @@
+//! Keywarden `broker` role and PostgreSQL `Store` trait.
+
+pub mod error;
+pub mod http;
+pub mod identity;
+pub mod metrics;
+pub mod rpc;
+pub mod service;
+pub mod signer_client;
+pub mod spool;
+pub mod store;
+
+pub use error::BrokerError;
+pub use http::MetricsHttpServer;
+pub use identity::{
+    parse_pod_uid_from_cgroup, LinuxPeerIdentityResolver, PeerCredentials, PeerIdentity,
+    PeerIdentityResolver, ServiceAccountClaims, ServiceAccountVerifier, StaticPeerIdentityResolver,
+};
+pub use metrics::BrokerMetrics;
+pub use rpc::{
+    publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
+    NodeRequest, NodeResponse, NodeServer,
+};
+pub use service::{
+    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, RevokeRequest,
+    RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
+    SshAccessResponse, StatusResponse, SubmitAttestationResponse,
+};
+pub use signer_client::SignerClient;
+pub use spool::{RevokeSpool, SpooledRevocation};
+pub use store::memory::{InMemorySnapshot, InMemoryStore};
+pub use store::postgres::{PostgresConfig, PostgresStore, PostgresTlsMode};
+pub use store::{
+    retry_on_unavailable, AuditRecord, GrantEvent, GrantKind, GrantRecord, GrantState,
+    NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
+    INIT_MIGRATION_SQL,
+};
+
+pub(crate) mod rfc3339_utc {
+    use keywarden_token::{format_utc_rfc3339, parse_utc_rfc3339};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    pub fn serialize<S>(dt: &OffsetDateTime, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let s = format_utc_rfc3339(*dt).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&s)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<OffsetDateTime, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        parse_utc_rfc3339(&s, "timestamp").map_err(serde::de::Error::custom)
+    }
+}

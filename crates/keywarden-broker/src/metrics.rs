@@ -1,0 +1,353 @@
+//! Prometheus text exposition metrics for the Keywarden broker role.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Mutex;
+
+const BUCKETS: [f64; 12] = [
+    0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+];
+
+#[derive(Debug, Default)]
+struct Hist {
+    counts: [u64; 12],
+    total: u64,
+    sum: f64,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// Request latency histogram keyed by `(kind, op)`.
+    request_durations: BTreeMap<(String, String), Hist>,
+    /// Approval tokens checked keyed by `(issuer, result)`.
+    approval_tokens: BTreeMap<(String, String), u64>,
+    /// Grant lifecycle actions keyed by `(kind, action)`.
+    grants_total: BTreeMap<(String, String), u64>,
+    /// Current active grants gauge keyed by `kind`.
+    grants_active: BTreeMap<String, u64>,
+    /// Revocations keyed by `result`.
+    revokes_total: BTreeMap<String, u64>,
+    /// Current local revoke spool depth.
+    revoke_spool_depth: u64,
+    /// Latest attestation age in seconds per node.
+    node_attestation_age_seconds: BTreeMap<String, f64>,
+    /// Latest tombstone lag in seconds per node.
+    tombstone_lag_seconds: BTreeMap<String, f64>,
+    /// Store errors keyed by `op`.
+    store_errors: BTreeMap<String, u64>,
+    /// Signer calls keyed by `(op, result)`.
+    signer_calls: BTreeMap<(String, String), u64>,
+    /// Shadow compare mismatches keyed by `field`.
+    shadow_mismatches: BTreeMap<String, u64>,
+}
+
+/// Thread-safe Prometheus metrics registry for the broker.
+#[derive(Debug, Default)]
+pub struct BrokerMetrics {
+    inner: Mutex<Inner>,
+}
+
+impl BrokerMetrics {
+    /// Creates an empty broker metrics registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Observes a request duration for `(kind, op)`.
+    pub fn observe_request(&self, kind: &str, op: &str, secs: f64) {
+        let mut g = self.lock();
+        let h = g
+            .request_durations
+            .entry((kind.to_owned(), op.to_owned()))
+            .or_default();
+        h.total += 1;
+        h.sum += secs;
+        for (i, b) in BUCKETS.iter().enumerate() {
+            if secs <= *b {
+                h.counts[i] += 1;
+            }
+        }
+    }
+
+    /// Increments `keywarden_approval_tokens_total{issuer,result}`.
+    pub fn record_approval_token(&self, issuer: &str, result: &str) {
+        *self
+            .lock()
+            .approval_tokens
+            .entry((issuer.to_owned(), result.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_grants_total{kind,action}`.
+    pub fn record_grant(&self, kind: &str, action: &str) {
+        *self
+            .lock()
+            .grants_total
+            .entry((kind.to_owned(), action.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    /// Updates `keywarden_grants_active{kind}`.
+    pub fn set_grants_active(&self, kind: &str, count: u64) {
+        self.lock().grants_active.insert(kind.to_owned(), count);
+    }
+
+    /// Increments `keywarden_revokes_total{result}`.
+    pub fn record_revoke(&self, result: &str) {
+        *self
+            .lock()
+            .revokes_total
+            .entry(result.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    /// Sets `keywarden_revoke_spool_depth`.
+    pub fn set_revoke_spool_depth(&self, depth: usize) {
+        self.lock().revoke_spool_depth = depth as u64;
+    }
+
+    /// Sets `keywarden_node_attestation_age_seconds{node}`.
+    pub fn set_node_attestation_age(&self, node: &str, age_seconds: f64) {
+        self.lock()
+            .node_attestation_age_seconds
+            .insert(node.to_owned(), age_seconds.max(0.0));
+    }
+
+    /// Sets `keywarden_tombstone_lag_seconds{node}`.
+    pub fn set_tombstone_lag(&self, node: &str, lag_seconds: f64) {
+        self.lock()
+            .tombstone_lag_seconds
+            .insert(node.to_owned(), lag_seconds.max(0.0));
+    }
+
+    /// Increments `keywarden_store_errors_total{op}`.
+    pub fn record_store_error(&self, op: &str) {
+        *self.lock().store_errors.entry(op.to_owned()).or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_signer_calls_total{op,result}`.
+    pub fn record_signer_call(&self, op: &str, result: &str) {
+        *self
+            .lock()
+            .signer_calls
+            .entry((op.to_owned(), result.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_shadow_mismatch_total{field}`.
+    pub fn record_shadow_mismatch(&self, field: &str) {
+        *self
+            .lock()
+            .shadow_mismatches
+            .entry(field.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    /// Returns the shadow mismatch count for `field` (for assertions in tests).
+    #[must_use]
+    pub fn shadow_mismatch_count(&self, field: &str) -> u64 {
+        self.lock()
+            .shadow_mismatches
+            .get(field)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Renders broker metrics and optional scraped signer metrics in Prometheus text format.
+    #[must_use]
+    pub fn render_prometheus(&self, signer_metrics: Option<&str>) -> String {
+        let g = self.lock();
+        let mut o = String::with_capacity(4096);
+
+        let m = "keywarden_request_duration_seconds";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Broker request latency.\n# TYPE {m} histogram"
+        );
+        for ((kind, op), h) in &g.request_durations {
+            let (kind, op) = (esc(kind), esc(op));
+            for (i, b) in BUCKETS.iter().enumerate() {
+                let _ = writeln!(
+                    o,
+                    "{m}_bucket{{kind=\"{kind}\",op=\"{op}\",le=\"{b}\"}} {}",
+                    h.counts[i]
+                );
+            }
+            let _ = writeln!(
+                o,
+                "{m}_bucket{{kind=\"{kind}\",op=\"{op}\",le=\"+Inf\"}} {}\n\
+                 {m}_sum{{kind=\"{kind}\",op=\"{op}\"}} {:.9}\n\
+                 {m}_count{{kind=\"{kind}\",op=\"{op}\"}} {}",
+                h.total, h.sum, h.total
+            );
+        }
+
+        let m = "keywarden_approval_tokens_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Approval tokens checked by issuer and result.\n# TYPE {m} counter"
+        );
+        for ((issuer, result), c) in &g.approval_tokens {
+            let _ = writeln!(
+                o,
+                "{m}{{issuer=\"{}\",result=\"{}\"}} {c}",
+                esc(issuer),
+                esc(result)
+            );
+        }
+
+        let m = "keywarden_grants_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Grant lifecycle actions by kind and action.\n# TYPE {m} counter"
+        );
+        for ((kind, action), c) in &g.grants_total {
+            let _ = writeln!(
+                o,
+                "{m}{{kind=\"{}\",action=\"{}\"}} {c}",
+                esc(kind),
+                esc(action)
+            );
+        }
+
+        let m = "keywarden_grants_active";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Currently active grants by kind.\n# TYPE {m} gauge"
+        );
+        for (kind, c) in &g.grants_active {
+            let _ = writeln!(o, "{m}{{kind=\"{}\"}} {c}", esc(kind));
+        }
+
+        let m = "keywarden_revokes_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Revoke operations by result.\n# TYPE {m} counter"
+        );
+        for (result, c) in &g.revokes_total {
+            let _ = writeln!(o, "{m}{{result=\"{}\"}} {c}", esc(result));
+        }
+
+        let m = "keywarden_revoke_spool_depth";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Pending revocations waiting in the local spool.\n# TYPE {m} gauge\n{m} {}",
+            g.revoke_spool_depth
+        );
+
+        let m = "keywarden_node_attestation_age_seconds";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Age of the latest node attestation in seconds.\n# TYPE {m} gauge"
+        );
+        for (node, age) in &g.node_attestation_age_seconds {
+            let _ = writeln!(o, "{m}{{node=\"{}\"}} {age:.3}", esc(node));
+        }
+
+        let m = "keywarden_tombstone_lag_seconds";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Age of the newest unapplied revocation tombstone per node.\n# TYPE {m} gauge"
+        );
+        for (node, lag) in &g.tombstone_lag_seconds {
+            let _ = writeln!(o, "{m}{{node=\"{}\"}} {lag:.3}", esc(node));
+        }
+
+        let m = "keywarden_store_errors_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Store errors by operation.\n# TYPE {m} counter"
+        );
+        for (op, c) in &g.store_errors {
+            let _ = writeln!(o, "{m}{{op=\"{}\"}} {c}", esc(op));
+        }
+
+        let m = "keywarden_signer_calls_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Calls to keywarden-signer by op and result.\n# TYPE {m} counter"
+        );
+        for ((op, result), c) in &g.signer_calls {
+            let _ = writeln!(
+                o,
+                "{m}{{op=\"{}\",result=\"{}\"}} {c}",
+                esc(op),
+                esc(result)
+            );
+        }
+
+        let m = "keywarden_shadow_mismatch_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Phase A shadow compare mismatches by field.\n# TYPE {m} counter"
+        );
+        for (field, c) in &g.shadow_mismatches {
+            let _ = writeln!(o, "{m}{{field=\"{}\"}} {c}", esc(field));
+        }
+
+        let rss = read_process_rss_bytes();
+        let m = "keywarden_process_resident_memory_bytes";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Resident memory size of the broker process in bytes.\n# TYPE {m} gauge\n{m} {rss}"
+        );
+
+        drop(g);
+
+        if let Some(raw_signer) = signer_metrics {
+            append_signer_metrics(&mut o, raw_signer);
+        }
+
+        o
+    }
+}
+
+/// Appends scraped signer metrics while renaming `keywarden_approval_tokens_total`
+/// to `keywarden_signer_approval_tokens_total` so Prometheus never sees duplicate
+/// `# HELP` or `# TYPE` blocks for the same metric family.
+fn append_signer_metrics(out: &mut String, signer_text: &str) {
+    for line in signer_text.lines() {
+        if line.contains("keywarden_approval_tokens_total") {
+            let rewritten = line.replace(
+                "keywarden_approval_tokens_total",
+                "keywarden_signer_approval_tokens_total",
+            );
+            let _ = writeln!(out, "{rewritten}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+}
+
+/// Reads resident memory bytes from `/proc/self/statm` on Linux.
+#[must_use]
+pub fn read_process_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+            return 0;
+        };
+        let pages = statm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let page_size = rustix::param::page_size() as u64;
+        pages.saturating_mul(page_size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
