@@ -589,3 +589,282 @@ fn unix_socket_broker_client_round_trip() {
 
     server_thread.join().expect("server thread exits cleanly");
 }
+
+fn send_raw_http_bytes(addr: SocketAddr, raw_request: &[u8]) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect to test web server");
+    let _ = stream.write_all(raw_request);
+    let _ = stream.flush();
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read HTTP response");
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .expect("HTTP response contains header separator");
+    let status_line = head.lines().next().expect("status line present");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code present")
+        .parse()
+        .expect("numeric status code");
+    (status, head.to_owned(), resp_body.to_owned())
+}
+
+#[test]
+fn web_csrf_content_type_authority_and_id_validation() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: Some("agent-1".to_owned()),
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 20,
+            reason: "Test CSRF and validation".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+        })
+        .expect("seed req-0001");
+
+    let server = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            base_url: None,
+        },
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+    )
+    .expect("bind ephemeral port");
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+    let same_origin = format!("http://{addr}");
+
+    // 1. POST without Origin or Referer fails closed with 403 Forbidden.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[],
+        Some(r#"{"approver":"owner"}"#),
+    );
+    assert_eq!(status, 403);
+
+    // 2. POST with Sec-Fetch-Site: none (even with valid Origin) fails with 403.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[("Origin", &same_origin), ("Sec-Fetch-Site", "none")],
+        Some(r#"{"approver":"owner"}"#),
+    );
+    assert_eq!(status, 403);
+
+    // 3. POST without Content-Type: application/json returns 415 Unsupported Media Type.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[("Origin", &same_origin)],
+        None,
+    );
+    assert_eq!(status, 415);
+
+    let text_plain_req = format!(
+        "POST /api/grants/all/revoke HTTP/1.1\r\nHost: {addr}\r\nOrigin: {same_origin}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    let (status, _, _) = send_raw_http_bytes(addr, text_plain_req.as_bytes());
+    assert_eq!(status, 415);
+
+    // 4. Referer with user@host authority trick is rejected with 403.
+    let userinfo_referer = format!("http://attacker.example@{addr}/");
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[("Referer", &userinfo_referer)],
+        Some(r#"{"approver":"owner"}"#),
+    );
+    assert_eq!(status, 403);
+
+    // 5. Referer with ? authority trick (attacker.example?<host>) is rejected with 403.
+    let query_trick_referer = format!("http://attacker.example?{addr}");
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[("Referer", &query_trick_referer)],
+        Some(r#"{"approver":"owner"}"#),
+    );
+    assert_eq!(status, 403);
+
+    // 6. Content-Type: application/json; charset=utf-8 is accepted.
+    let charset_req = format!(
+        "POST /api/requests/req-0001/approve HTTP/1.1\r\nHost: {addr}\r\nOrigin: {same_origin}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{{\"approver\":\"owner\"}}"
+    );
+    let (status, _, _) = send_raw_http_bytes(addr, charset_req.as_bytes());
+    assert_eq!(status, 200);
+
+    // 7. Invalid grant_id on revoke (percent-encoded slash or traversal) returns 400 Bad Request.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/grants/grant%2F0001/revoke",
+        &[("Origin", &same_origin)],
+        Some("{}"),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/grants/../revoke",
+        &[("Origin", &same_origin)],
+        Some("{}"),
+    );
+    assert_eq!(status, 400);
+
+    // 8. Valid percent-encoded grant_id succeeds.
+    let (status, _, revoke_body) = send_http(
+        addr,
+        "POST",
+        "/api/grants/grant%2D0001/revoke",
+        &[("Origin", &same_origin)],
+        Some("{}"),
+    );
+    assert_eq!(status, 200);
+    let revoke_json: Value = serde_json::from_str(&revoke_body).expect("revoke JSON");
+    assert_eq!(
+        revoke_json["card"]["revoked_grant_ids"],
+        json!(["grant-0001"])
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn web_rejects_oversized_header_line_without_newline() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+
+    let server = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            base_url: None,
+        },
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+    )
+    .expect("bind ephemeral port");
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+
+    // Send a valid request line followed by a >16 KiB header line with NO newline.
+    let mut payload = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nX-Huge: ").into_bytes();
+    payload.resize(payload.len() + 20 * 1024, b'A');
+
+    let (status, _, _) = send_raw_http_bytes(addr, &payload);
+    assert_eq!(status, 431);
+
+    handle.shutdown();
+}
+
+#[test]
+fn mcp_bounded_stdio_jsonrpc_errors_null_id_and_bounded_metrics() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+    let server = McpServer::new(
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+        McpConfig::default(),
+    );
+
+    // 1. Oversized MCP stdio line (>1 MiB) is rejected cleanly with -32600 without OOM.
+    let mut huge_line = vec![b'a'; (1024 * 1024) + 64];
+    huge_line.push(b'\n');
+    let mut huge_out = Vec::new();
+    server
+        .serve_io(Cursor::new(huge_line), &mut huge_out)
+        .expect("serve_io handles oversized line cleanly");
+    let huge_resp: Value = serde_json::from_str(
+        String::from_utf8(huge_out)
+            .expect("UTF-8 output")
+            .lines()
+            .next()
+            .expect("error response emitted"),
+    )
+    .expect("valid JSON-RPC error response");
+    assert_eq!(huge_resp["id"], Value::Null);
+    assert_eq!(huge_resp["error"]["code"], -32600);
+
+    // 2. JSON syntax error -> -32700 with id: null.
+    // 3. Invalid JSON-RPC structure -> -32600 preserving valid id.
+    // 4. Explicit "id": null receives a response with "id": null.
+    // 5. Unknown tool and invalid kind map to bounded Prometheus labels ("unknown" / "invalid").
+    let wire_in = [
+        "{not valid json",
+        r#"{"jsonrpc":"2.0","id":42,"method":123}"#,
+        r#"{"jsonrpc":"1.0","id":"req-bad-ver","method":"ping"}"#,
+        r#"[1,2,3]"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"attacker_dynamic_tool_999","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"keywarden_request","arguments":{"kind":"attacker_dynamic_kind_999","minutes":5,"reason":"test"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut wire_out = Vec::new();
+    server
+        .serve_io(Cursor::new(wire_in.as_bytes()), &mut wire_out)
+        .expect("serve_io succeeds");
+
+    let responses: Vec<Value> = String::from_utf8(wire_out)
+        .expect("UTF-8 output")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON"))
+        .collect();
+    assert_eq!(responses.len(), 7);
+
+    // Syntax error -> -32700, id: null
+    assert_eq!(responses[0]["id"], Value::Null);
+    assert_eq!(responses[0]["error"]["code"], -32700);
+
+    // Non-string method -> -32600, id preserved as 42
+    assert_eq!(responses[1]["id"], 42);
+    assert_eq!(responses[1]["error"]["code"], -32600);
+
+    // Wrong jsonrpc version -> -32600, id preserved as "req-bad-ver"
+    assert_eq!(responses[2]["id"], "req-bad-ver");
+    assert_eq!(responses[2]["error"]["code"], -32600);
+
+    // Non-object JSON -> -32600, id: null
+    assert_eq!(responses[3]["id"], Value::Null);
+    assert_eq!(responses[3]["error"]["code"], -32600);
+
+    // Explicit "id": null -> valid ping response with "id": null
+    assert_eq!(responses[4]["id"], Value::Null);
+    assert_eq!(responses[4]["result"], json!({}));
+
+    // Unknown tool -> -32602
+    assert_eq!(responses[5]["id"], 7);
+    assert_eq!(responses[5]["error"]["code"], -32602);
+
+    // Invalid kind -> isError: true
+    assert_eq!(responses[6]["id"], 8);
+    assert_eq!(responses[6]["result"]["isError"], true);
+
+    // Verify bounded Prometheus labels (no untrusted strings in /metrics output).
+    let prom = metrics.render_prometheus();
+    assert!(prom.contains(
+        "keywarden_mcp_tool_calls_total{tool=\"unknown\",kind=\"none\",result=\"unknown_tool\"} 1"
+    ));
+    assert!(prom.contains(
+        "keywarden_mcp_tool_calls_total{tool=\"keywarden_request\",kind=\"invalid\",result=\"invalid_input\"} 1"
+    ));
+    assert!(!prom.contains("attacker_dynamic_tool_999"));
+    assert!(!prom.contains("attacker_dynamic_kind_999"));
+}

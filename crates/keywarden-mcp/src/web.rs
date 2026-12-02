@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -26,6 +26,8 @@ const APP_JS: &str = include_str!("assets/app.js");
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_CONNS: usize = 64;
+const MAX_ID_LEN: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -175,23 +177,74 @@ impl WebServer {
     }
 
     fn serve_until(self, stop: Arc<AtomicBool>) {
+        let active_conns = Arc::new(AtomicUsize::new(0));
         for incoming in self.listener.incoming() {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(stream) = incoming else {
+            let Ok(mut stream) = incoming else {
                 continue;
             };
             if stop.load(Ordering::SeqCst) {
                 break;
             }
+            let Some(guard) = ConnectionGuard::try_acquire(&active_conns, MAX_CONNS) else {
+                let resp = json_response(
+                    503,
+                    "Service Unavailable",
+                    &json!({ "error": "too many concurrent connections" }),
+                );
+                self.metrics.record_web_request("overloaded", resp.status);
+                let _ = write_http_response(&mut stream, &resp);
+                continue;
+            };
             let broker = Arc::clone(&self.broker);
             let metrics = Arc::clone(&self.metrics);
             let base_url = self.base_url.clone();
-            thread::spawn(move || {
-                handle_connection(stream, &broker, &metrics, base_url.as_deref());
-            });
+            let spawn_res = thread::Builder::new()
+                .name("keywarden-web-conn".to_owned())
+                .spawn(move || {
+                    let _guard = guard;
+                    handle_connection(stream, &broker, &metrics, base_url.as_deref());
+                });
+            if spawn_res.is_err() {
+                self.metrics.record_web_request("overloaded", 503);
+            }
         }
+    }
+}
+
+struct ConnectionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -315,7 +368,7 @@ fn handle_post_action(
     metrics: &Arc<Metrics>,
     base_url: Option<&str>,
 ) -> (&'static str, HttpResponse) {
-    if let Some(id) = strip_prefix_and_suffix(path, "/api/requests/", "/approve") {
+    if let Some(raw_id) = strip_prefix_and_suffix(path, "/api/requests/", "/approve") {
         if let Err(msg) = check_same_origin(req, base_url) {
             metrics.record_web_card_action("approve", "forbidden");
             return (
@@ -323,6 +376,23 @@ fn handle_post_action(
                 json_response(403, "Forbidden", &json!({ "error": msg })),
             );
         }
+        if let Err(msg) = check_json_content_type(req) {
+            metrics.record_web_card_action("approve", "unsupported_media_type");
+            return (
+                "/api/requests/:id/approve",
+                json_response(415, "Unsupported Media Type", &json!({ "error": msg })),
+            );
+        }
+        let id = match decode_and_validate_id(raw_id) {
+            Ok(valid) => valid,
+            Err(msg) => {
+                metrics.record_web_card_action("approve", "error");
+                return (
+                    "/api/requests/:id/approve",
+                    json_response(400, "Bad Request", &json!({ "error": msg })),
+                );
+            }
+        };
         let body: ApproveBody = match parse_optional_json(&req.body) {
             Ok(b) => b,
             Err(msg) => {
@@ -334,7 +404,7 @@ fn handle_post_action(
             }
         };
         let approve_req = ApprovePendingRequest {
-            request_id: id.to_owned(),
+            request_id: id,
             approver: body.approver.unwrap_or_else(|| "owner".to_owned()),
             minutes: body.minutes,
         };
@@ -361,7 +431,7 @@ fn handle_post_action(
         };
     }
 
-    if let Some(id) = strip_prefix_and_suffix(path, "/api/requests/", "/deny") {
+    if let Some(raw_id) = strip_prefix_and_suffix(path, "/api/requests/", "/deny") {
         if let Err(msg) = check_same_origin(req, base_url) {
             metrics.record_web_card_action("deny", "forbidden");
             return (
@@ -369,6 +439,23 @@ fn handle_post_action(
                 json_response(403, "Forbidden", &json!({ "error": msg })),
             );
         }
+        if let Err(msg) = check_json_content_type(req) {
+            metrics.record_web_card_action("deny", "unsupported_media_type");
+            return (
+                "/api/requests/:id/deny",
+                json_response(415, "Unsupported Media Type", &json!({ "error": msg })),
+            );
+        }
+        let id = match decode_and_validate_id(raw_id) {
+            Ok(valid) => valid,
+            Err(msg) => {
+                metrics.record_web_card_action("deny", "error");
+                return (
+                    "/api/requests/:id/deny",
+                    json_response(400, "Bad Request", &json!({ "error": msg })),
+                );
+            }
+        };
         let body: DenyBody = match parse_optional_json(&req.body) {
             Ok(b) => b,
             Err(msg) => {
@@ -380,7 +467,7 @@ fn handle_post_action(
             }
         };
         let deny_req = DenyPendingRequest {
-            request_id: id.to_owned(),
+            request_id: id,
             approver: body.approver.unwrap_or_else(|| "owner".to_owned()),
             reason: body.reason,
         };
@@ -400,7 +487,7 @@ fn handle_post_action(
         };
     }
 
-    if let Some(id) = strip_prefix_and_suffix(path, "/api/grants/", "/revoke") {
+    if let Some(raw_id) = strip_prefix_and_suffix(path, "/api/grants/", "/revoke") {
         if let Err(msg) = check_same_origin(req, base_url) {
             metrics.record_web_card_action("revoke", "forbidden");
             return (
@@ -408,11 +495,24 @@ fn handle_post_action(
                 json_response(403, "Forbidden", &json!({ "error": msg })),
             );
         }
-        let grant_id = if id == "all" {
-            None
-        } else {
-            Some(id.to_owned())
+        if let Err(msg) = check_json_content_type(req) {
+            metrics.record_web_card_action("revoke", "unsupported_media_type");
+            return (
+                "/api/grants/:id/revoke",
+                json_response(415, "Unsupported Media Type", &json!({ "error": msg })),
+            );
+        }
+        let id = match decode_and_validate_id(raw_id) {
+            Ok(valid) => valid,
+            Err(msg) => {
+                metrics.record_web_card_action("revoke", "error");
+                return (
+                    "/api/grants/:id/revoke",
+                    json_response(400, "Bad Request", &json!({ "error": msg })),
+                );
+            }
         };
+        let grant_id = if id == "all" { None } else { Some(id) };
         let revoke_req = RevokeRequest {
             grant_id,
             session: None,
@@ -440,11 +540,23 @@ fn handle_post_action(
     )
 }
 
-/// Validates that a mutating `POST` request comes from the same origin.
+/// Validates that a mutating `POST` request sends `Content-Type: application/json`.
+fn check_json_content_type(req: &HttpRequest) -> Result<(), &'static str> {
+    let Some(raw) = req.headers.get("content-type") else {
+        return Err("Content-Type header must be application/json");
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return Err("Content-Type media type must be application/json");
+    }
+    Ok(())
+}
+
+/// Validates that a mutating `POST` request comes from the same origin (fail-closed).
 fn check_same_origin(req: &HttpRequest, base_url: Option<&str>) -> Result<(), &'static str> {
     if let Some(sec_fetch_site) = req.headers.get("sec-fetch-site") {
         let lower = sec_fetch_site.trim().to_ascii_lowercase();
-        if lower != "same-origin" && lower != "none" {
+        if lower != "same-origin" {
             return Err("cross-site POST rejected by Sec-Fetch-Site check");
         }
     }
@@ -477,9 +589,10 @@ fn check_same_origin(req: &HttpRequest, base_url: Option<&str>) -> Result<(), &'
         ) {
             return Err("cross-origin POST rejected by Referer check");
         }
+        return Ok(());
     }
 
-    Ok(())
+    Err("missing Origin or Referer header")
 }
 
 fn authority_matches(candidate: &str, host: Option<&str>, base_host: Option<&str>) -> bool {
@@ -501,11 +614,60 @@ fn extract_authority(raw_url: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))?;
-    let authority = rest.split('/').next()?.trim();
-    if authority.is_empty() {
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
         return None;
     }
     Some(authority.to_ascii_lowercase())
+}
+
+fn decode_and_validate_id(raw: &str) -> Result<String, &'static str> {
+    let decoded = percent_decode(raw)?;
+    if !is_safe_id(&decoded) {
+        return Err("invalid identifier in request path");
+    }
+    Ok(decoded)
+}
+
+fn percent_decode(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid percent-encoding in path");
+            }
+            let hi = decode_hex_nibble(bytes[i + 1]).ok_or("invalid percent-encoding in path")?;
+            let lo = decode_hex_nibble(bytes[i + 2]).ok_or("invalid percent-encoding in path")?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in path identifier")
+}
+
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn strip_prefix_and_suffix<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
@@ -548,24 +710,56 @@ fn json_response(status: u16, reason: &'static str, value: &serde_json::Value) -
     }
 }
 
+enum BoundedLineError {
+    Io,
+    TooLarge,
+}
+
+fn read_bounded_http_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, BoundedLineError> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().map_err(|_| BoundedLineError::Io)?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |idx| idx + 1);
+        if total + take > max_bytes {
+            return Err(BoundedLineError::TooLarge);
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if newline_pos.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
 fn read_http_request(
     stream: &TcpStream,
 ) -> Result<Option<HttpRequest>, (u16, &'static str, &'static str)> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|_| (400, "Bad Request", "failed to read request line"))?;
+    let mut line_buf = Vec::new();
+    let n = match read_bounded_http_line(&mut reader, &mut line_buf, MAX_HEADER_BYTES) {
+        Ok(n) => n,
+        Err(BoundedLineError::TooLarge) => {
+            return Err((414, "URI Too Long", "request line too large"));
+        }
+        Err(BoundedLineError::Io) => {
+            return Err((400, "Bad Request", "failed to read request line"));
+        }
+    };
     if n == 0 {
         return Ok(None);
     }
-    if request_line.len() > MAX_HEADER_BYTES {
-        return Err((
-            431,
-            "Request Header Fields Too Large",
-            "request line too large",
-        ));
-    }
+    let request_line = std::str::from_utf8(&line_buf)
+        .map_err(|_| (400, "Bad Request", "invalid UTF-8 in request line"))?;
 
     let mut parts = request_line
         .trim_end_matches(['\r', '\n'])
@@ -590,19 +784,24 @@ fn read_http_request(
     }
 
     let mut headers = BTreeMap::new();
-    let mut total_header_bytes = request_line.len();
+    let mut total_header_bytes = n;
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|_| (400, "Bad Request", "failed to read HTTP header"))?;
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
+        let read = match read_bounded_http_line(&mut reader, &mut line_buf, remaining) {
+            Ok(read) => read,
+            Err(BoundedLineError::TooLarge) => {
+                return Err((431, "Request Header Fields Too Large", "headers too large"));
+            }
+            Err(BoundedLineError::Io) => {
+                return Err((400, "Bad Request", "failed to read HTTP header"));
+            }
+        };
         if read == 0 {
             break;
         }
         total_header_bytes += read;
-        if total_header_bytes > MAX_HEADER_BYTES {
-            return Err((431, "Request Header Fields Too Large", "headers too large"));
-        }
+        let line = std::str::from_utf8(&line_buf)
+            .map_err(|_| (400, "Bad Request", "invalid UTF-8 in HTTP header"))?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;

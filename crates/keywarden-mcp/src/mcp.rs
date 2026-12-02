@@ -20,6 +20,9 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// ACP manifest schema version.
 pub const ACP_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum JSON-RPC line size (in bytes) accepted over stdio.
+pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+
 const JSONRPC_VERSION: &str = "2.0";
 const ERR_PARSE: i32 = -32700;
 const ERR_INVALID_REQUEST: i32 = -32600;
@@ -39,16 +42,6 @@ pub struct McpServer {
     broker: Arc<dyn BrokerClient>,
     metrics: Arc<Metrics>,
     config: McpConfig,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    jsonrpc: String,
-    #[serde(default)]
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,22 +138,46 @@ impl McpServer {
         mut reader: R,
         mut writer: W,
     ) -> std::io::Result<()> {
-        let mut line = String::new();
+        let mut buf = Vec::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(resp) = self.handle_line(trimmed) {
-                let encoded =
-                    serde_json::to_string(&resp).expect("JSON-RPC response serializes cleanly");
-                writeln!(writer, "{encoded}")?;
-                writer.flush()?;
+            match read_bounded_rpc_line(&mut reader, &mut buf, MAX_RPC_LINE_BYTES)? {
+                RpcLine::Eof => break,
+                RpcLine::TooLarge => {
+                    let resp = error_value(
+                        Value::Null,
+                        ERR_INVALID_REQUEST,
+                        format!("JSON-RPC line exceeded {MAX_RPC_LINE_BYTES} bytes"),
+                    );
+                    let encoded =
+                        serde_json::to_string(&resp).expect("JSON-RPC response serializes cleanly");
+                    writeln!(writer, "{encoded}")?;
+                    writer.flush()?;
+                    break;
+                }
+                RpcLine::Line => {
+                    let Ok(line) = std::str::from_utf8(&buf) else {
+                        let resp = error_value(
+                            Value::Null,
+                            ERR_PARSE,
+                            "invalid UTF-8 in JSON-RPC payload",
+                        );
+                        let encoded = serde_json::to_string(&resp)
+                            .expect("JSON-RPC response serializes cleanly");
+                        writeln!(writer, "{encoded}")?;
+                        writer.flush()?;
+                        continue;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(resp) = self.handle_line(trimmed) {
+                        let encoded = serde_json::to_string(&resp)
+                            .expect("JSON-RPC response serializes cleanly");
+                        writeln!(writer, "{encoded}")?;
+                        writer.flush()?;
+                    }
+                }
             }
         }
         Ok(())
@@ -168,36 +185,77 @@ impl McpServer {
 
     /// Processes a single JSON-RPC request line and returns an optional response JSON value.
     ///
-    /// Notifications (requests without an `id`) return `None`.
+    /// Notifications (requests without an `id` key) return `None`. Requests with an explicit
+    /// `"id": null` receive a response with `"id": null`.
     #[must_use]
     pub fn handle_line(&self, line: &str) -> Option<Value> {
-        let req: JsonRpcRequest = match serde_json::from_str(line) {
-            Ok(r) => r,
+        let raw: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
             Err(e) => {
                 return Some(error_value(
                     Value::Null,
                     ERR_PARSE,
-                    format!("invalid JSON-RPC payload: {e}"),
+                    format!("invalid JSON payload: {e}"),
                 ));
             }
         };
 
-        if req.jsonrpc != JSONRPC_VERSION {
-            return req.id.map(|id| {
-                error_value(
-                    id,
-                    ERR_INVALID_REQUEST,
-                    format!("unsupported jsonrpc version '{}'", req.jsonrpc),
-                )
-            });
-        }
-
-        let Some(id) = req.id else {
-            // Notification: do not send a response.
-            return None;
+        let Some(obj) = raw.as_object() else {
+            return Some(error_value(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC request must be a JSON object",
+            ));
         };
 
-        let response = match req.method.as_str() {
+        let id_entry = obj.get("id");
+        let preserved_id = id_entry
+            .filter(|v| is_valid_jsonrpc_id(v))
+            .cloned()
+            .unwrap_or(Value::Null);
+
+        match obj.get("jsonrpc").and_then(Value::as_str) {
+            Some(JSONRPC_VERSION) => {}
+            Some(other) => {
+                return Some(error_value(
+                    preserved_id,
+                    ERR_INVALID_REQUEST,
+                    format!("unsupported jsonrpc version '{other}'"),
+                ));
+            }
+            None => {
+                return Some(error_value(
+                    preserved_id,
+                    ERR_INVALID_REQUEST,
+                    "missing or non-string jsonrpc field",
+                ));
+            }
+        }
+
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(error_value(
+                preserved_id,
+                ERR_INVALID_REQUEST,
+                "missing or non-string method field",
+            ));
+        };
+
+        let Some(raw_id) = id_entry else {
+            // Absent `id` key: JSON-RPC notification, do not send a response.
+            return None;
+        };
+        if !is_valid_jsonrpc_id(raw_id) {
+            return Some(error_value(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC id must be a string, number or null",
+            ));
+        }
+
+        let id = raw_id.clone();
+        let params = obj.get("params").filter(|v| !v.is_null()).cloned();
+
+        let response = match method {
             "initialize" => ok_value(
                 id,
                 json!({
@@ -213,7 +271,7 @@ impl McpServer {
             ),
             "ping" => ok_value(id, json!({})),
             "tools/list" => ok_value(id, json!({ "tools": tool_definitions() })),
-            "tools/call" => self.handle_tools_call(id, req.params),
+            "tools/call" => self.handle_tools_call(id, params),
             other => error_value(
                 id,
                 ERR_METHOD_NOT_FOUND,
@@ -246,8 +304,12 @@ impl McpServer {
             "keywarden_revoke" => self.call_keywarden_revoke(id, args, started),
             "keywarden_approval_card" => self.call_keywarden_approval_card(id, args, started),
             other => {
-                self.metrics
-                    .record_mcp_tool_call(other, "none", "unknown_tool", started.elapsed());
+                self.metrics.record_mcp_tool_call(
+                    "unknown",
+                    "none",
+                    "unknown_tool",
+                    started.elapsed(),
+                );
                 error_value(id, ERR_INVALID_PARAMS, format!("unknown tool '{other}'"))
             }
         }
@@ -257,15 +319,20 @@ impl McpServer {
         let kind_label = args
             .get("kind")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
+            .and_then(|raw| {
+                AccessKind::ALL
+                    .iter()
+                    .map(|k| k.as_str())
+                    .find(|&known| known == raw)
+            })
+            .unwrap_or("invalid");
 
         let parsed: KeywardenRequestArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(e) => {
                 self.metrics.record_mcp_tool_call(
                     "keywarden_request",
-                    &kind_label,
+                    kind_label,
                     "invalid_input",
                     started.elapsed(),
                 );
@@ -667,6 +734,46 @@ pub fn acp_manifest() -> Value {
         ],
         "tools": tool_definitions()
     })
+}
+
+enum RpcLine {
+    Eof,
+    Line,
+    TooLarge,
+}
+
+fn read_bounded_rpc_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<RpcLine> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if total == 0 {
+                Ok(RpcLine::Eof)
+            } else {
+                Ok(RpcLine::Line)
+            };
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |idx| idx + 1);
+        if total + take > max_bytes {
+            return Ok(RpcLine::TooLarge);
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if newline_pos.is_some() {
+            return Ok(RpcLine::Line);
+        }
+    }
+}
+
+const fn is_valid_jsonrpc_id(v: &Value) -> bool {
+    matches!(v, Value::Null | Value::Number(_) | Value::String(_))
 }
 
 fn ok_value(id: Value, result: Value) -> Value {
