@@ -105,7 +105,7 @@ fn default_revoked_keys_file() -> PathBuf {
 }
 
 fn default_broker_node_socket() -> PathBuf {
-    PathBuf::from("/run/keywarden/node.sock")
+    PathBuf::from("/run/keywarden-node/node.sock")
 }
 
 fn default_node_signing_key_file() -> PathBuf {
