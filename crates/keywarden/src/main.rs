@@ -603,10 +603,15 @@ where
         .map_err(|e| e.to_string())?;
         let node_server = NodeServer::bind(node_socket, allowed_node_uid, Arc::clone(&service))
             .map_err(|e| e.to_string())?;
+        let liveness_sockets = vec![
+            agent_server.pod_socket_path().to_path_buf(),
+            node_server.socket_path().to_path_buf(),
+        ];
         let http_server =
             MetricsHttpServer::bind(metrics_addr, Arc::clone(&service), Arc::clone(&ready))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .with_liveness_sockets(liveness_sockets);
 
         // Publish keywarden.sock symlink only after warm readiness passes.
         agent_server

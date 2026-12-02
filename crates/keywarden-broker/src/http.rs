@@ -1,12 +1,13 @@
-//! Lightweight HTTP/1.1 server for `/metrics`, `/readyz` and `/healthz`.
+//! Lightweight HTTP/1.1 server for `/metrics`, `/readyz`, `/healthz` and `/signer-healthz`.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
@@ -29,6 +30,53 @@ pub struct MetricsHttpServer {
     local_addr: SocketAddr,
     service: Arc<BrokerService>,
     ready: Arc<AtomicBool>,
+    liveness_sockets: Arc<Vec<PathBuf>>,
+}
+
+/// Deadline for one local listener round trip (connect, write, read).
+const LIVENESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum bytes read from a listener while it answers a liveness probe.
+const LIVENESS_MAX_RESPONSE: u64 = 4096;
+
+/// Sends one `healthz` line and returns true when the listener answers with one JSON line.
+///
+/// A connect alone proves nothing: the kernel completes it from the listen backlog even
+/// when the accept loop is hung. Any JSON reply, including an error reply, proves that the
+/// accept loop and the handler served the connection.
+async fn probe_socket(path: &PathBuf) -> bool {
+    let round_trip = async {
+        let mut stream = UnixStream::connect(path).await.ok()?;
+        stream.write_all(b"{\"op\":\"healthz\"}\n").await.ok()?;
+        let mut reader = BufReader::new(stream.take(LIVENESS_MAX_RESPONSE));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            if !line.trim().is_empty() {
+                return serde_json::from_str::<serde_json::Value>(line.trim())
+                    .ok()
+                    .map(|_| ());
+            }
+        }
+    };
+    matches!(
+        tokio::time::timeout(LIVENESS_CONNECT_TIMEOUT, round_trip).await,
+        Ok(Some(()))
+    )
+}
+
+/// Returns true when every socket answers a `healthz` line with a JSON reply.
+async fn listeners_alive(paths: &[PathBuf]) -> bool {
+    for path in paths {
+        if !probe_socket(path).await {
+            return false;
+        }
+    }
+    true
 }
 
 impl MetricsHttpServer {
@@ -49,7 +97,16 @@ impl MetricsHttpServer {
             local_addr,
             service,
             ready,
+            liveness_sockets: Arc::new(Vec::new()),
         })
+    }
+
+    /// Sets the local Unix sockets (agent and node listeners) that `/healthz`
+    /// must connect to. Liveness never depends on PostgreSQL.
+    #[must_use]
+    pub fn with_liveness_sockets(mut self, paths: Vec<PathBuf>) -> Self {
+        self.liveness_sockets = Arc::new(paths);
+        self
     }
 
     /// Returns the bound local socket address.
@@ -58,7 +115,7 @@ impl MetricsHttpServer {
         self.local_addr
     }
 
-    /// Serves `/metrics`, `/readyz` and `/healthz` until `shutdown` fires.
+    /// Serves `/metrics`, `/readyz`, `/healthz` and `/signer-healthz` until `shutdown` fires.
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let mut tasks = JoinSet::new();
         let sem = Arc::new(Semaphore::new(MAX_HTTP_CONNS));
@@ -81,9 +138,10 @@ impl MetricsHttpServer {
                             };
                             let svc = Arc::clone(&self.service);
                             let ready = Arc::clone(&self.ready);
+                            let socks = Arc::clone(&self.liveness_sockets);
                             tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_http_conn(stream, svc, ready).await;
+                                handle_http_conn(stream, svc, ready, socks).await;
                             });
                         }
                         Err(e) => return Err(BrokerError::Io(format!("HTTP accept error: {e}"))),
@@ -144,6 +202,7 @@ async fn handle_http_conn(
     mut stream: TcpStream,
     service: Arc<BrokerService>,
     ready: Arc<AtomicBool>,
+    liveness_sockets: Arc<Vec<PathBuf>>,
 ) {
     let request_line = {
         let mut reader = BufReader::new(&mut stream);
@@ -183,11 +242,36 @@ async fn handle_http_conn(
 
     match path {
         "/healthz" => {
+            // Client-path liveness: the agent and node listeners must accept a
+            // local connection. No PostgreSQL or signer dependency.
+            let (status, body) = if listeners_alive(&liveness_sockets).await {
+                ("200 OK", "ok\n")
+            } else {
+                ("503 Service Unavailable", "listener not accepting\n")
+            };
             let _ = write_response(
                 &mut stream,
-                "200 OK",
+                status,
                 "text/plain; charset=utf-8",
-                "ok\n",
+                body,
+                method == "HEAD",
+            )
+            .await;
+        }
+        "/signer-healthz" => {
+            // Signer healthz only. Never pings PostgreSQL.
+            let (status, body) = match service.signer_health_check().await {
+                Ok(_) => ("200 OK", "ok\n".to_owned()),
+                Err(err) => (
+                    "503 Service Unavailable",
+                    format!("signer unhealthy: {err}\n"),
+                ),
+            };
+            let _ = write_response(
+                &mut stream,
+                status,
+                "text/plain; charset=utf-8",
+                &body,
                 method == "HEAD",
             )
             .await;

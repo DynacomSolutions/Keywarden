@@ -1632,3 +1632,169 @@ async fn agent_socket_serves_one_request_per_connection() {
     let _ = tx.send(true);
     task.await.expect("join").expect("clean");
 }
+
+#[tokio::test]
+async fn old_node_server_drain_keeps_replacement_socket() {
+    let fx = Fixture::new().await;
+    let work = TempDir::new().expect("node tempdir");
+    let node_sock = work.path().join("node.sock");
+
+    let server_a = NodeServer::bind(&node_sock, current_uid(), Arc::clone(&fx.service))
+        .expect("bind node server A");
+    // Server B replaces the path, as a new pod does during a rolling update.
+    let server_b = NodeServer::bind(&node_sock, current_uid(), Arc::clone(&fx.service))
+        .expect("bind node server B");
+
+    let (tx_a, rx_a) = watch::channel(false);
+    let (tx_b, rx_b) = watch::channel(false);
+    let task_a = tokio::spawn(server_a.serve(rx_a));
+    let task_b = tokio::spawn(server_b.serve(rx_b));
+
+    // Drain the old server only.
+    let _ = tx_a.send(true);
+    task_a.await.expect("join A").expect("clean A");
+
+    assert!(node_sock.exists(), "node.sock must survive old pod drain");
+    let resp = node_rpc(
+        &node_sock,
+        &NodeRequest::ListRevocations {
+            after_id: 0,
+            node: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(resp, NodeResponse::ListRevocations { ok: true, .. }),
+        "server B must still answer: {resp:?}"
+    );
+
+    // The owner still removes its own socket on shutdown.
+    let _ = tx_b.send(true);
+    task_b.await.expect("join B").expect("clean B");
+    assert!(!node_sock.exists(), "server B removes its own socket");
+}
+
+#[tokio::test]
+async fn signer_healthz_is_independent_of_database() {
+    let fx = Fixture::new().await;
+    // The store hangs: PostgreSQL is "down". Signer is healthy.
+    fx.store.hang.store(true, Ordering::Release);
+    let (tx, rx) = watch::channel(false);
+    let http = MetricsHttpServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&fx.service),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await
+    .expect("bind http");
+    let addr = http.local_addr();
+    let task = tokio::spawn(http.serve(rx));
+
+    let (code, body) = http_get(addr, "/signer-healthz").await;
+    assert_eq!(code, 200, "body: {body}");
+    let (code, _) = http_get(addr, "/healthz").await;
+    assert_eq!(code, 200);
+
+    let _ = tx.send(true);
+    task.await.expect("join").expect("clean");
+}
+
+#[tokio::test]
+async fn signer_healthz_returns_503_when_signer_is_down() {
+    let work = TempDir::new().expect("tempdir");
+    let signer = TestSignerHarness::start("down-deploy", &["node-a"]);
+    let cfg = BrokerConfig::new(
+        "down-deploy",
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let service = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::new(InMemoryStore::new()),
+            SignerClient::new(work.path().join("missing-signer.sock"), current_uid()),
+            RevokeSpool::open(work.path().join("sp")).expect("spool"),
+        )
+        .expect("service"),
+    );
+    let (tx, rx) = watch::channel(false);
+    let http = MetricsHttpServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        service,
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await
+    .expect("bind http");
+    let addr = http.local_addr();
+    let task = tokio::spawn(http.serve(rx));
+
+    let (code, _) = http_get(addr, "/signer-healthz").await;
+    assert_eq!(code, 503);
+    // Broker liveness does not depend on the signer.
+    let (code, _) = http_get(addr, "/healthz").await;
+    assert_eq!(code, 200);
+
+    let _ = tx.send(true);
+    task.await.expect("join").expect("clean");
+}
+
+#[tokio::test]
+async fn healthz_requires_live_agent_and_node_listeners() {
+    let fx = Fixture::new().await;
+    let work = TempDir::new().expect("tempdir");
+    let node_sock = work.path().join("node.sock");
+    let node_server =
+        NodeServer::bind(&node_sock, current_uid(), Arc::clone(&fx.service)).expect("bind node");
+    let (node_tx, node_rx) = watch::channel(false);
+    let node_task = tokio::spawn(node_server.serve(node_rx));
+
+    let (tx, rx) = watch::channel(false);
+    let http = MetricsHttpServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&fx.service),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await
+    .expect("bind http")
+    .with_liveness_sockets(vec![node_sock.clone()]);
+    let addr = http.local_addr();
+    let task = tokio::spawn(http.serve(rx));
+
+    let (code, _) = http_get(addr, "/healthz").await;
+    assert_eq!(code, 200);
+
+    let _ = node_tx.send(true);
+    node_task.await.expect("join node").expect("clean node");
+    let (code, _) = http_get(addr, "/healthz").await;
+    assert_eq!(code, 503, "healthz must fail when a listener is gone");
+
+    let _ = tx.send(true);
+    task.await.expect("join").expect("clean");
+}
+
+#[tokio::test]
+async fn healthz_fails_when_listener_never_accepts() {
+    let fx = Fixture::new().await;
+    let work = TempDir::new().expect("tempdir");
+    let hung_sock = work.path().join("hung.sock");
+    // Bound but never accepted: connect succeeds from the backlog, no reply ever comes.
+    let _hung = tokio::net::UnixListener::bind(&hung_sock).expect("bind hung");
+
+    let (tx, rx) = watch::channel(false);
+    let http = MetricsHttpServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        Arc::clone(&fx.service),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await
+    .expect("bind http")
+    .with_liveness_sockets(vec![hung_sock.clone()]);
+    let addr = http.local_addr();
+    let task = tokio::spawn(http.serve(rx));
+
+    let (code, _) = http_get(addr, "/healthz").await;
+    assert_eq!(code, 503, "healthz must fail when the accept loop is hung");
+
+    let _ = tx.send(true);
+    task.await.expect("join").expect("clean");
+}

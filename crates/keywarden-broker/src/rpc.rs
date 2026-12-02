@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -362,6 +362,8 @@ pub fn publish_symlink_atomically(
 pub struct NodeServer {
     listener: UnixListener,
     socket_path: PathBuf,
+    /// `(dev, ino)` of the socket file that this server created.
+    socket_id: (u64, u64),
     allowed_uid: u32,
     service: Arc<BrokerService>,
 }
@@ -395,9 +397,12 @@ impl NodeServer {
         })?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
             .map_err(|e| BrokerError::Io(format!("chmod node socket: {e}")))?;
+        let meta = fs::symlink_metadata(&socket_path)
+            .map_err(|e| BrokerError::Io(format!("stat node socket: {e}")))?;
         Ok(Self {
             listener,
             socket_path,
+            socket_id: (meta.dev(), meta.ino()),
             allowed_uid,
             service,
         })
@@ -452,7 +457,13 @@ impl NodeServer {
 
         drop(self.listener);
         while tasks.join_next().await.is_some() {}
-        let _ = fs::remove_file(&self.socket_path);
+        // During a rolling update the new pod may already have replaced this path
+        // with its own socket. Remove the path only when it is still our inode.
+        if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
+            if (meta.dev(), meta.ino()) == self.socket_id {
+                let _ = fs::remove_file(&self.socket_path);
+            }
+        }
         Ok(())
     }
 }
