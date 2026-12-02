@@ -7,7 +7,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use keywarden_signer::{
     parse_ed25519_public_key, verify_attestation, NodeKeyRing, SignRequest, SignResponse,
-    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+    StaticTargets, DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
 use keywarden_token::{
     verify_token, SpendOutcome, TokenError, TokenKind, TrustedKeyRing, VerifyOptions,
@@ -58,6 +58,8 @@ pub struct BrokerConfig {
     pub attestation_max_age_seconds: i64,
     pub attestation_clock_skew_seconds: i64,
     pub sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
+    /// Declared targets without a node daemon. Empty by default: every target needs attestation.
+    pub static_targets: StaticTargets,
 }
 
 impl fmt::Debug for BrokerConfig {
@@ -89,6 +91,7 @@ impl BrokerConfig {
             attestation_max_age_seconds: DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
             attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
             sa_verifier: None,
+            static_targets: StaticTargets::default(),
         }
     }
 }
@@ -516,10 +519,19 @@ impl BrokerService {
             ));
         }
         let (_, key_fp) = parse_ed25519_public_key(&req.public_key)?;
+        let req_set: BTreeSet<String> = req.nodes.iter().cloned().collect();
+        self.cfg
+            .static_targets
+            .check_grant(&req_set, req.minutes)
+            .map_err(|e| BrokerError::TargetPolicy(e.to_string()))?;
 
-        // Fetch fresh attestations for all requested nodes from store.
+        // Fetch fresh attestations for all requested nodes from store. A declared static target
+        // has no node daemon and is the only kind that skips this step.
         let mut att_tokens = Vec::with_capacity(req.nodes.len());
         for node in &req.nodes {
+            if self.cfg.static_targets.contains(node) {
+                continue;
+            }
             let rec = self
                 .store
                 .get_node_attestation(node)
@@ -594,6 +606,20 @@ impl BrokerService {
                 .inspect_err(|_| {
                     self.metrics.record_store_error("get_active_grant");
                 })?;
+
+            let approved_set: BTreeSet<String> = match (&existing, claims.kind) {
+                (Some(g), TokenKind::SshAmend) => {
+                    g.nodes.iter().chain(req.nodes.iter()).cloned().collect()
+                }
+                _ => req_set.clone(),
+            };
+            let existing_nodes: Option<BTreeSet<String>> =
+                existing.as_ref().map(|g| g.nodes.iter().cloned().collect());
+            // Refuse before the nonce is spent, so a refused request does not burn the token.
+            self.cfg
+                .static_targets
+                .check_token(&approved_set, claims, existing_nodes.as_ref())
+                .map_err(|e| BrokerError::TargetPolicy(e.to_string()))?;
 
             let grant_id = match claims.kind {
                 TokenKind::Ssh => generate_grant_id(),

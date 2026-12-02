@@ -21,6 +21,7 @@ The three roles of `keywarden`:
 
 ## Design in short
 
+- Targets without a node daemon are configured as [static targets](docs/static-targets.md).
 - An owner or an approval service issues a signed, single-use approval token (PASETO v4.public). See [the token specification](docs/approval-token.md).
 - The agent presents the token. The broker and the signer check it offline. The broker spends its nonce once in the database.
 - A revoke needs no approval and no database. It works when the approval service or the database is down.
