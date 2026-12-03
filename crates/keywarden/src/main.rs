@@ -11,8 +11,8 @@ use std::time::Duration;
 use keywarden_broker::{
     AgentServer, AgentServerConfig, BrokerConfig, BrokerService, InMemoryStore,
     LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
-    PostgresConfig, PostgresStore, RevokeSpool, SignerClient, Store, TokenReviewVerifier,
-    DEFAULT_SA_DIR,
+    PostgresConfig, PostgresStore, RevokeSpool, ShadowServer, SignerClient, Store,
+    TokenReviewVerifier, DEFAULT_SA_DIR,
 };
 use keywarden_node::{
     run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
@@ -91,7 +91,8 @@ fn broker_usage() -> &'static str {
      --signer-uid <uid> --spool-dir <dir> --metrics-addr <host:port> --deployment-id <id> \
      --issuer-keys <json> --node-keys <json> [--pod-uid <uid>] [--database-url <dsn>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--in-memory-store] [--migrate] \
-     [--allowed-node-uid <uid>] [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--allowed-node-uid <uid>] [--shadow-socket <path> --allowed-shadow-uid <uid>] \
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -332,6 +333,8 @@ struct BrokerCli {
     in_memory_store: bool,
     migrate: bool,
     allowed_node_uid: u32,
+    shadow_socket: Option<PathBuf>,
+    allowed_shadow_uid: Option<u32>,
     static_targets_path: Option<PathBuf>,
     max_grant_minutes: u32,
     max_window_minutes: u32,
@@ -368,6 +371,8 @@ where
     let mut in_memory_store = false;
     let mut migrate = false;
     let mut allowed_node_uid: u32 = 0;
+    let mut shadow_socket: Option<PathBuf> = None;
+    let mut allowed_shadow_uid: Option<u32> = None;
     let mut static_targets_path: Option<PathBuf> = None;
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
@@ -417,6 +422,16 @@ where
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --allowed-node-uid '{raw}'"))?;
             }
+            "--shadow-socket" => {
+                shadow_socket = Some(PathBuf::from(next_val("--shadow-socket")?));
+            }
+            "--allowed-shadow-uid" => {
+                let raw = next_val("--allowed-shadow-uid")?;
+                allowed_shadow_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --allowed-shadow-uid '{raw}'"))?,
+                );
+            }
             "--max-grant-minutes" => {
                 let raw = next_val("--max-grant-minutes")?;
                 max_grant_minutes = raw
@@ -453,6 +468,10 @@ where
         }
     }
 
+    if shadow_socket.is_some() && allowed_shadow_uid.is_none() {
+        return Err("--shadow-socket requires --allowed-shadow-uid".to_owned());
+    }
+
     Ok(BrokerParse::Run(Box::new(BrokerCli {
         socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
         pod_uid: pod_uid.unwrap_or_else(|| format!("pid-{}", std::process::id())),
@@ -470,6 +489,8 @@ where
         in_memory_store,
         migrate,
         allowed_node_uid,
+        shadow_socket,
+        allowed_shadow_uid,
         static_targets_path,
         max_grant_minutes,
         max_window_minutes,
@@ -526,6 +547,8 @@ where
         in_memory_store,
         migrate,
         allowed_node_uid,
+        shadow_socket,
+        allowed_shadow_uid,
         static_targets_path,
         max_grant_minutes,
         max_window_minutes,
@@ -603,6 +626,17 @@ where
         .map_err(|e| e.to_string())?;
         let node_server = NodeServer::bind(node_socket, allowed_node_uid, Arc::clone(&service))
             .map_err(|e| e.to_string())?;
+        let shadow_server = match shadow_socket {
+            Some(path) => {
+                let uid = allowed_shadow_uid
+                    .ok_or_else(|| "--shadow-socket requires --allowed-shadow-uid".to_owned())?;
+                Some(
+                    ShadowServer::bind(path, uid, Arc::clone(&service))
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            None => None,
+        };
         let liveness_sockets = vec![
             agent_server.pod_socket_path().to_path_buf(),
             node_server.socket_path().to_path_buf(),
@@ -648,10 +682,18 @@ where
             let _ = sig_tx.send(true);
         });
 
-        let (agent_res, node_res, http_res) = tokio::join!(
+        let shadow_fut = async {
+            if let Some(srv) = shadow_server {
+                srv.serve(shutdown_rx.clone()).await
+            } else {
+                Ok(())
+            }
+        };
+        let (agent_res, node_res, http_res, shadow_res) = tokio::join!(
             agent_server.serve(shutdown_rx.clone()),
             node_server.serve(shutdown_rx.clone()),
-            http_server.serve(shutdown_rx),
+            http_server.serve(shutdown_rx.clone()),
+            shadow_fut,
         );
         let _ = shutdown_tx.send(true);
         let _ = flush_handle.await;
@@ -659,6 +701,7 @@ where
         agent_res.map_err(|e| e.to_string())?;
         node_res.map_err(|e| e.to_string())?;
         http_res.map_err(|e| e.to_string())?;
+        shadow_res.map_err(|e| e.to_string())?;
         Ok(String::new())
     })
 }
@@ -804,6 +847,32 @@ mod tests {
         assert!(run(["keywarden", "broker", "--help"].into_iter())
             .expect("help")
             .contains("--enter-host-cgroup-ns"));
+    }
+
+    #[test]
+    fn broker_shadow_socket_flags_are_validated() {
+        let cli = parse_run(&[]).expect("parse without shadow flags");
+        assert!(cli.shadow_socket.is_none());
+        assert!(cli.allowed_shadow_uid.is_none());
+
+        assert!(
+            parse_run(&["--shadow-socket", "/run/shadow.sock"]).is_err(),
+            "shadow socket without allowed UID must fail closed"
+        );
+
+        let cli = parse_run(&[
+            "--shadow-socket",
+            "/run/shadow.sock",
+            "--allowed-shadow-uid",
+            "1000",
+        ])
+        .expect("parse with shadow flags");
+        assert_eq!(cli.shadow_socket, Some(PathBuf::from("/run/shadow.sock")));
+        assert_eq!(cli.allowed_shadow_uid, Some(1000));
+
+        let help = run(["keywarden", "broker", "--help"].into_iter()).expect("help");
+        assert!(help.contains("--shadow-socket"));
+        assert!(help.contains("--allowed-shadow-uid"));
     }
 
     #[test]
