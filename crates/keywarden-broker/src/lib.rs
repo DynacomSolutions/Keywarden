@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod rpc;
 pub mod sa_verifier;
 pub mod service;
+pub mod shadow;
 pub mod signer_client;
 pub mod spool;
 pub mod store;
@@ -26,8 +27,10 @@ pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_
 pub use service::{
     ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, RevokeRequest,
     RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
-    SshAccessResponse, StatusResponse, SubmitAttestationResponse,
+    SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
+    TeeShadowLimits, TeeShadowPayload, TeeShadowPod,
 };
+pub use shadow::ShadowServer;
 pub use signer_client::SignerClient;
 pub use spool::{RevokeSpool, SpooledRevocation};
 pub use store::memory::{InMemorySnapshot, InMemoryStore};

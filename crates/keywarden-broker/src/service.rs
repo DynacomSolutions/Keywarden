@@ -205,6 +205,82 @@ pub struct ShadowCompareResponse {
     pub shadow_token_spent: bool,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Pod identity fields from a shadow tee payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeeShadowPod {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub thread: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+/// Effective limits reported in a shadow tee payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeeShadowLimits {
+    #[serde(default)]
+    pub max_minutes: Option<u32>,
+    #[serde(default)]
+    pub extend_cap_minutes: Option<u32>,
+    #[serde(default)]
+    pub per_hour: Option<u32>,
+}
+
+/// Observed decision reported in a shadow tee payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeeShadowDecision {
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub granted: bool,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub nodes: Option<Vec<String>>,
+    #[serde(default)]
+    pub serial: Option<u64>,
+    #[serde(default)]
+    pub expires: Option<String>,
+    #[serde(default)]
+    pub revoked: Option<bool>,
+}
+
+/// Phase A shadow tee payload matching the external issuer JSON schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeeShadowPayload {
+    pub version: u32,
+    pub time: String,
+    pub source: String,
+    pub action: String,
+    pub pod: TeeShadowPod,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub minutes: u32,
+    #[serde(default)]
+    pub limits: Option<TeeShadowLimits>,
+    pub decision: TeeShadowDecision,
+}
+
 /// Response payload for `submit_attestation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitAttestationResponse {
@@ -1113,6 +1189,71 @@ impl BrokerService {
             matched: mismatches.is_empty(),
             mismatches,
             shadow_token_spent,
+        })
+    }
+
+    /// Handles Phase A shadow tee payloads without signing certificates or writing grants.
+    pub async fn shadow_compare_tee(
+        &self,
+        payload: TeeShadowPayload,
+    ) -> Result<ShadowCompareResponse, BrokerError> {
+        let t0 = Instant::now();
+        let now = self.now();
+        let mut mismatches = Vec::new();
+
+        if payload.pod.uid.trim().is_empty() {
+            self.metrics.record_shadow_mismatch("pod");
+            mismatches.push("pod".to_owned());
+        }
+
+        match payload.action.as_str() {
+            "ssh" | "ssh-extend" => {
+                let limits_ok =
+                    payload.minutes >= 1 && payload.minutes <= self.cfg.max_grant_minutes;
+                if payload.decision.granted && !limits_ok {
+                    self.metrics.record_shadow_mismatch("limits");
+                    mismatches.push("limits".to_owned());
+                }
+
+                let mut all_attested = !payload.nodes.is_empty();
+                for node in &payload.nodes {
+                    if self.cfg.static_targets.contains(node) {
+                        continue;
+                    }
+                    match self.store.get_node_attestation(node).await {
+                        Ok(Some(att))
+                            if att.expires_at >= now
+                                && att.sshd_config_ok
+                                && att.revoked_keys_readable
+                                && att.loopback_test_ok => {}
+                        Ok(Some(_)) | Ok(None) => {
+                            all_attested = false;
+                        }
+                        Err(_) => {
+                            self.metrics.record_store_error("get_node_attestation");
+                            all_attested = false;
+                        }
+                    }
+                }
+                if payload.decision.granted && !all_attested {
+                    self.metrics.record_shadow_mismatch("attestation");
+                    mismatches.push("attestation".to_owned());
+                }
+            }
+            "ssh-revoke" if payload.decision.revoked == Some(false) => {
+                self.metrics.record_shadow_mismatch("revoke");
+                mismatches.push("revoke".to_owned());
+            }
+            _ => {}
+        }
+
+        self.metrics
+            .observe_request("shadow", "shadow_compare", t0.elapsed().as_secs_f64());
+
+        Ok(ShadowCompareResponse {
+            matched: mismatches.is_empty(),
+            mismatches,
+            shadow_token_spent: false,
         })
     }
 
