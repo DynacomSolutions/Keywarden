@@ -11,7 +11,7 @@ use keywarden_signer::{
 };
 use keywarden_token::{
     derive_principal, verify_token, SpendOutcome, TokenError, TokenKind, TrustedKeyRing,
-    VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
+    VerifyOptions, AGENT_PRINCIPAL_PREFIX, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
     DEFAULT_MAX_WINDOW_MINUTES,
 };
 use rand_core::{OsRng, RngCore};
@@ -20,6 +20,7 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use tokio::sync::broadcast;
 
+use crate::db_gate_client::DbGateTransport;
 use crate::error::BrokerError;
 use crate::identity::{verify_secondary_sa_token, PeerIdentity, ServiceAccountVerifier};
 use crate::metrics::BrokerMetrics;
@@ -89,6 +90,8 @@ pub struct BrokerConfig {
     pub access_label_prefix: String,
     /// Pod labeler hook that applies and removes per-grant access labels.
     pub pod_labeler: Arc<dyn PodLabeler>,
+    /// Optional client for the isolated `keywarden-db-gate` role.
+    pub db_gate: Option<Arc<dyn DbGateTransport>>,
 }
 
 impl fmt::Debug for BrokerConfig {
@@ -98,6 +101,7 @@ impl fmt::Debug for BrokerConfig {
             .field("max_grant_minutes", &self.max_grant_minutes)
             .field("max_window_minutes", &self.max_window_minutes)
             .field("has_sa_verifier", &self.sa_verifier.is_some())
+            .field("has_db_gate", &self.db_gate.is_some())
             .field("metrics_targets", &self.metrics_targets)
             .field("metrics_default_minutes", &self.metrics_default_minutes)
             .field("metrics_max_minutes", &self.metrics_max_minutes)
@@ -134,6 +138,7 @@ impl BrokerConfig {
             metrics_per_hour: DEFAULT_METRICS_PER_HOUR,
             access_label_prefix: DEFAULT_ACCESS_LABEL_PREFIX.to_owned(),
             pod_labeler: Arc::new(NoopPodLabeler),
+            db_gate: None,
         }
     }
 }
@@ -209,6 +214,47 @@ pub struct MetricsScrapeResponse {
     pub ports: Vec<u16>,
     pub expires_at: String,
     pub label_key: String,
+}
+
+/// Request payload for owner-approved `db-read` access.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbReadRequest {
+    pub session: String,
+    pub tenant: String,
+    pub token: String,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `db-read` access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbReadResponse {
+    pub grant_id: String,
+    pub tenant: String,
+    pub role: String,
+    pub group: String,
+    pub expires_at: String,
+}
+
+/// Request payload for executing a read-only SQL query under an active `db-read` grant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbReadQueryRequest {
+    pub tenant: String,
+    pub sql: String,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `query_db_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbReadQueryResponse {
+    #[serde(default)]
+    pub columns: Vec<String>,
+    pub rows: Vec<serde_json::Value>,
+    pub truncated: bool,
+    pub bytes: usize,
 }
 
 /// Request payload for `revoke_access`.
@@ -1235,6 +1281,288 @@ impl BrokerService {
         })
     }
 
+    /// Handles owner-approved `db-read` access requests.
+    ///
+    /// Verifies the PASETO v4.public `db-read` approval token, spends its
+    /// single-use nonce, mints an ephemeral PostgreSQL read-only role via
+    /// `db-gate`, persists the grant, and writes an audit record.
+    pub async fn request_db_read(
+        &self,
+        mut peer: PeerIdentity,
+        req: DbReadRequest,
+    ) -> Result<DbReadResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.request_db_read_inner(&peer, req).await;
+        self.metrics
+            .observe_request("broker", "db_read_grant", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn request_db_read_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: DbReadRequest,
+    ) -> Result<DbReadResponse, BrokerError> {
+        let db_gate = self.cfg.db_gate.as_ref().ok_or_else(|| {
+            BrokerError::Config("db-gate is not configured on this broker".to_owned())
+        })?;
+
+        if req.session.is_empty() || req.session.trim() != req.session {
+            return Err(BrokerError::InvalidRequest(
+                "session must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.tenant.is_empty() || req.tenant.trim() != req.tenant {
+            return Err(BrokerError::InvalidRequest(
+                "tenant must be non-empty and trimmed".to_owned(),
+            ));
+        }
+
+        let now = self.now();
+        let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+        opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
+        opts.max_grant_minutes = self.cfg.max_grant_minutes;
+
+        let verified = match verify_token(&req.token, &self.cfg.issuer_keys, &opts) {
+            Ok(v) => v,
+            Err(err) => {
+                let iss = match &err {
+                    TokenError::IssuerMismatch { actual, .. } => actual.as_str(),
+                    _ => "unknown",
+                };
+                self.metrics.record_approval_token(iss, "invalid");
+                return Err(BrokerError::InvalidToken(err));
+            }
+        };
+
+        let claims = &verified.claims;
+        if claims.kind != TokenKind::DbRead {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_kind");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "expected db-read token kind, got '{}'",
+                claims.kind.as_str()
+            )));
+        }
+        if claims.pod != peer.pod_uid {
+            self.metrics
+                .record_approval_token(&claims.iss, "pod_mismatch");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token pod '{}' does not match caller pod '{}'",
+                claims.pod, peer.pod_uid
+            )));
+        }
+        if claims.session != req.session {
+            self.metrics
+                .record_approval_token(&claims.iss, "session_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token session does not match request session".to_owned(),
+            ));
+        }
+        if claims.tenant.as_deref() != Some(req.tenant.as_str()) {
+            self.metrics
+                .record_approval_token(&claims.iss, "tenant_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token tenant does not match request tenant".to_owned(),
+            ));
+        }
+        if claims.minutes == 0 || claims.minutes > self.cfg.max_grant_minutes {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_minutes");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token minutes must be between 1 and {}",
+                self.cfg.max_grant_minutes
+            )));
+        }
+
+        let grant_id = generate_grant_id();
+        let spend = self
+            .store
+            .spend_nonce(&claims.jti, &grant_id, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("spend_nonce");
+            })?;
+        match spend {
+            SpendOutcome::Spent => {
+                self.metrics.record_approval_token(&claims.iss, "valid");
+            }
+            SpendOutcome::AlreadySpent => {
+                self.metrics.record_approval_token(&claims.iss, "spent");
+                return Err(BrokerError::TokenSpent);
+            }
+            SpendOutcome::Cancelled => {
+                self.metrics.record_approval_token(&claims.iss, "cancelled");
+                return Err(BrokerError::TokenCancelled);
+            }
+        }
+
+        let pod_hash = derive_pod_hash(&peer.pod_uid);
+        let expires_at = now + Duration::minutes(i64::from(claims.minutes));
+        let mint = db_gate.mint(&pod_hash, &req.tenant, expires_at).await?;
+
+        let record = GrantRecord {
+            id: grant_id.clone(),
+            kind: GrantKind::DbRead,
+            pod: peer.pod_uid.clone(),
+            session: req.session.clone(),
+            principal: Some(mint.role.clone()),
+            key_fingerprint: None,
+            nodes: vec![req.tenant.clone()],
+            first_grant_at: now,
+            expires_at: mint.not_after,
+            state: GrantState::Active,
+            approver: claims.approver.clone(),
+            issuer: claims.iss.clone(),
+            serials: Vec::new(),
+            metadata: json!({
+                "tenant": req.tenant,
+                "role": mint.role,
+                "group": mint.group,
+                "jti": claims.jti,
+            }),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.insert_grant(&record).await.inspect_err(|_| {
+            self.metrics.record_store_error("insert_grant");
+        })?;
+
+        let _ = self
+            .store
+            .append_grant_event(&NewGrantEvent {
+                grant_id: grant_id.clone(),
+                event_type: "issue".to_owned(),
+                actor: claims.approver.clone(),
+                details: json!({
+                    "tenant": req.tenant,
+                    "role": mint.role,
+                    "group": mint.group,
+                    "minutes": claims.minutes,
+                    "issuer": claims.iss,
+                }),
+                created_at: now,
+            })
+            .await;
+
+        let _ = self
+            .store
+            .append_audit(&NewAuditRecord {
+                kind: GrantKind::DbRead.as_str().to_owned(),
+                action: "issue".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session.clone()),
+                issuer: Some(claims.iss.clone()),
+                approver: Some(claims.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "grant_id": grant_id,
+                    "tenant": req.tenant,
+                    "role": mint.role,
+                    "group": mint.group,
+                    "minutes": claims.minutes,
+                }),
+                created_at: now,
+            })
+            .await;
+
+        self.metrics
+            .record_grant(GrantKind::DbRead.as_str(), "issue");
+
+        Ok(DbReadResponse {
+            grant_id,
+            tenant: req.tenant,
+            role: mint.role,
+            group: mint.group,
+            expires_at: keywarden_token::format_utc_rfc3339(mint.not_after).unwrap_or_default(),
+        })
+    }
+
+    /// Executes a read-only SQL query via `db-gate` when the calling pod holds
+    /// an active, non-expired `db-read` grant for `req.tenant`.
+    pub async fn query_db_read(
+        &self,
+        mut peer: PeerIdentity,
+        req: DbReadQueryRequest,
+    ) -> Result<DbReadQueryResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.query_db_read_inner(&peer, req).await;
+        self.metrics
+            .observe_request("broker", "db_read_query", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn query_db_read_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: DbReadQueryRequest,
+    ) -> Result<DbReadQueryResponse, BrokerError> {
+        let db_gate = self.cfg.db_gate.as_ref().ok_or_else(|| {
+            BrokerError::Config("db-gate is not configured on this broker".to_owned())
+        })?;
+
+        if req.tenant.is_empty() || req.tenant.trim() != req.tenant {
+            return Err(BrokerError::InvalidRequest(
+                "tenant must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.sql.trim().is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "sql must not be empty".to_owned(),
+            ));
+        }
+
+        let now = self.now();
+        let active_grants = self
+            .store
+            .list_active_grants_for_pod(&peer.pod_uid, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("list_active_grants");
+            })?;
+
+        let grant = active_grants
+            .into_iter()
+            .filter(|g| {
+                g.kind == GrantKind::DbRead
+                    && g.state == GrantState::Active
+                    && g.expires_at > now
+                    && g.nodes.iter().any(|t| t == &req.tenant)
+            })
+            .max_by_key(|g| g.expires_at)
+            .ok_or_else(|| {
+                BrokerError::GrantError(format!(
+                    "no active db-read grant for tenant '{}'",
+                    req.tenant
+                ))
+            })?;
+
+        let pod_hash = derive_pod_hash(&peer.pod_uid);
+        let result = db_gate
+            .query(&pod_hash, &req.tenant, grant.expires_at, &req.sql)
+            .await?;
+        let bytes = serde_json::to_vec(&result.rows)
+            .map(|v| v.len())
+            .unwrap_or(0);
+
+        Ok(DbReadQueryResponse {
+            columns: result.columns,
+            rows: result.rows,
+            truncated: result.truncated,
+            bytes,
+        })
+    }
+
     /// Revokes active access grants of `req.kind` (optionally filtered by `req.target`)
     /// for the calling pod and removes only the specific access labels owned by those grants.
     pub async fn revoke_access(
@@ -1340,6 +1668,13 @@ impl BrokerService {
                     .pod_labeler
                     .remove_access_label(namespace, &peer.pod_uid, &label_key)
                     .await?;
+            }
+        }
+
+        if kind == GrantKind::DbRead {
+            if let Some(ref db_gate) = self.cfg.db_gate {
+                let pod_hash = derive_pod_hash(&peer.pod_uid);
+                db_gate.drop_pod(&pod_hash).await?;
             }
         }
 
@@ -1783,6 +2118,14 @@ impl BrokerService {
             .observe_request("node", "list_revocations", t0.elapsed().as_secs_f64());
         Ok(records)
     }
+}
+
+fn derive_pod_hash(pod_uid: &str) -> String {
+    let principal = derive_principal(pod_uid);
+    principal
+        .strip_prefix(AGENT_PRINCIPAL_PREFIX)
+        .unwrap_or(&principal)
+        .to_owned()
 }
 
 fn generate_grant_id() -> String {

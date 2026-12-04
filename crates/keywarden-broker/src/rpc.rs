@@ -23,10 +23,10 @@ use tokio::task::JoinSet;
 use crate::error::BrokerError;
 use crate::identity::{peer_credentials, PeerIdentity, PeerIdentityResolver};
 use crate::service::{
-    BrokerService, MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest,
-    RevokeAccessResponse, RevokeRequest, RevokeResponse, ShadowCompareRequest,
-    ShadowCompareResponse, SshAccessRequest, SshAccessResponse, StatusResponse,
-    SubmitAttestationResponse,
+    BrokerService, DbReadQueryRequest, DbReadQueryResponse, DbReadRequest, DbReadResponse,
+    MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse,
+    RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
+    SshAccessResponse, StatusResponse, SubmitAttestationResponse,
 };
 use crate::store::RevocationRecord;
 
@@ -111,6 +111,8 @@ pub enum AgentRequest {
     },
     RequestSsh(Box<SshAccessRequest>),
     RequestMetricsScrape(MetricsScrapeRequest),
+    RequestDbRead(DbReadRequest),
+    QueryDbRead(DbReadQueryRequest),
     Revoke(RevokeRequest),
     RevokeAccess(RevokeAccessRequest),
     ShadowCompare(Box<ShadowCompareRequest>),
@@ -136,6 +138,14 @@ pub enum AgentResponse {
     RequestMetricsScrape {
         ok: bool,
         metrics_scrape: MetricsScrapeResponse,
+    },
+    RequestDbRead {
+        ok: bool,
+        db_read: DbReadResponse,
+    },
+    QueryDbRead {
+        ok: bool,
+        query: DbReadQueryResponse,
     },
     Revoke {
         ok: bool,
@@ -572,6 +582,14 @@ async fn dispatch_agent(line: &str, peer: PeerIdentity, service: &BrokerService)
                 Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
             }
         }
+        AgentRequest::RequestDbRead(req) => match service.request_db_read(peer, req).await {
+            Ok(db_read) => AgentResponse::RequestDbRead { ok: true, db_read },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+        AgentRequest::QueryDbRead(req) => match service.query_db_read(peer, req).await {
+            Ok(query) => AgentResponse::QueryDbRead { ok: true, query },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
         AgentRequest::Revoke(req) => match service.revoke(peer, req).await {
             Ok(revoke) => AgentResponse::Revoke { ok: true, revoke },
             Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),

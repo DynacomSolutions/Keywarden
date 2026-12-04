@@ -216,7 +216,7 @@ fn mcp_stdio_round_trip_all_tools_and_access_kinds() {
     let tools = responses[2]["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 8);
 
     // ssh -> RequestCard with deep link
     let ssh_card = &responses[3]["result"]["structuredContent"];
@@ -315,7 +315,11 @@ fn acp_manifest_is_valid_and_complete() {
             "keywarden_request",
             "keywarden_status",
             "keywarden_revoke",
-            "keywarden_approval_card"
+            "keywarden_approval_card",
+            "keywarden_request_metrics_scrape",
+            "keywarden_request_db_read",
+            "keywarden_query_db_read",
+            "keywarden_revoke_access",
         ]
     );
     for tool in tools {
@@ -867,4 +871,260 @@ fn mcp_bounded_stdio_jsonrpc_errors_null_id_and_bounded_metrics() {
     ));
     assert!(!prom.contains("attacker_dynamic_tool_999"));
     assert!(!prom.contains("attacker_dynamic_kind_999"));
+}
+
+#[test]
+fn mcp_tools_for_metrics_scrape_db_read_query_and_revoke_access() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+    let server = McpServer::new(
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+        McpConfig::default(),
+    );
+
+    let input_lines = vec![
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request_metrics_scrape",
+                "arguments": {
+                    "target": "app",
+                    "minutes": 10,
+                    "reason": "Inspect exporter latency"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "keywarden_query_db_read",
+                "arguments": {
+                    "tenant": "billing",
+                    "sql": "SELECT 1"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request_db_read",
+                "arguments": {
+                    "session": "sess-1",
+                    "tenant": "billing",
+                    "token": "v4.public.test-token"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "keywarden_query_db_read",
+                "arguments": {
+                    "tenant": "billing",
+                    "sql": "SELECT 1"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "keywarden_revoke_access",
+                "arguments": {
+                    "kind": "db-read",
+                    "target": "billing"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "keywarden_query_db_read",
+                "arguments": {
+                    "tenant": "billing",
+                    "sql": "SELECT 1"
+                }
+            }
+        }),
+    ];
+
+    let mut wire_in = String::new();
+    for line in &input_lines {
+        wire_in.push_str(&serde_json::to_string(line).expect("serialize"));
+        wire_in.push('\n');
+    }
+    let mut wire_out = Vec::new();
+    server
+        .serve_io(Cursor::new(wire_in.as_bytes()), &mut wire_out)
+        .expect("serve_io succeeds");
+
+    let responses: Vec<Value> = String::from_utf8(wire_out)
+        .expect("UTF-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON"))
+        .collect();
+    assert_eq!(responses.len(), 6);
+
+    // 1. metrics-scrape granted
+    assert_eq!(responses[0]["result"]["isError"], false);
+    assert_eq!(responses[0]["result"]["structuredContent"]["target"], "app");
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["label_key"],
+        "keywarden.io/access-metrics-app"
+    );
+
+    // 2. query_db_read before grant fails
+    assert_eq!(responses[1]["result"]["isError"], true);
+
+    // 3. request_db_read succeeds
+    assert_eq!(responses[2]["result"]["isError"], false);
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["tenant"],
+        "billing"
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["group"],
+        "agent_ro_billing"
+    );
+
+    // 4. query_db_read after grant succeeds
+    assert_eq!(responses[3]["result"]["isError"], false);
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["rows"]
+            .as_array()
+            .expect("rows")
+            .len(),
+        1
+    );
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["truncated"],
+        false
+    );
+
+    // 5. revoke_access removes grant
+    assert_eq!(responses[4]["result"]["isError"], false);
+    assert_eq!(
+        responses[4]["result"]["structuredContent"]["revoked_count"],
+        1
+    );
+
+    // 6. query_db_read after revoke fails
+    assert_eq!(responses[5]["result"]["isError"], true);
+}
+
+#[test]
+fn unix_socket_broker_client_forwards_new_access_ops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("keywarden.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+    let server_thread = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            reader.read_line(&mut line).expect("read rpc line");
+            let req: Value = serde_json::from_str(&line).expect("parse rpc request");
+
+            let resp = match req["op"].as_str().expect("op field") {
+                "request_metrics_scrape" => {
+                    assert_eq!(req["target"], "app");
+                    json!({
+                        "ok": true,
+                        "metrics_scrape": {
+                            "grant_id": "grt-m1",
+                            "target": "app",
+                            "ports": [9090],
+                            "expires_at": "2027-01-01T00:15:00Z",
+                            "label_key": "keywarden.io/access-metrics-app"
+                        }
+                    })
+                }
+                "request_db_read" => {
+                    assert_eq!(req["tenant"], "billing");
+                    assert_eq!(req["session"], "sess-1");
+                    json!({
+                        "ok": true,
+                        "db_read": {
+                            "grant_id": "grt-d1",
+                            "tenant": "billing",
+                            "role": "agro_0123456789_billing",
+                            "group": "agent_ro_billing",
+                            "expires_at": "2027-01-01T00:15:00Z"
+                        }
+                    })
+                }
+                "query_db_read" => {
+                    assert_eq!(req["tenant"], "billing");
+                    assert_eq!(req["sql"], "SELECT 1");
+                    json!({
+                        "ok": true,
+                        "query": {
+                            "columns": ["one"],
+                            "rows": [{"one": 1}],
+                            "truncated": false,
+                            "bytes": 11
+                        }
+                    })
+                }
+                "revoke_access" => {
+                    assert_eq!(req["kind"], "db-read");
+                    assert_eq!(req["target"], "billing");
+                    json!({
+                        "ok": true,
+                        "revoke_access": {
+                            "revoked_count": 1
+                        }
+                    })
+                }
+                other => panic!("unexpected op '{other}'"),
+            };
+
+            let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
+            writeln!(stream, "{encoded}").expect("write rpc response");
+            stream.flush().expect("flush rpc response");
+        }
+    });
+
+    let client = UnixSocketBrokerClient::new(&sock_path);
+    let ms = client
+        .request_metrics_scrape(&keywarden_mcp::MetricsScrapeRequest {
+            target: "app".to_owned(),
+            minutes: Some(15),
+            reason: "check metrics".to_owned(),
+            sa_token: None,
+        })
+        .expect("request_metrics_scrape");
+    assert_eq!(ms.grant_id, "grt-m1");
+
+    let db = client
+        .request_db_read(&keywarden_mcp::DbReadRequest {
+            session: "sess-1".to_owned(),
+            tenant: "billing".to_owned(),
+            token: "v4.public.tok".to_owned(),
+            sa_token: None,
+        })
+        .expect("request_db_read");
+    assert_eq!(db.role, "agro_0123456789_billing");
+
+    let q = client
+        .query_db_read(&keywarden_mcp::DbReadQueryRequest {
+            tenant: "billing".to_owned(),
+            sql: "SELECT 1".to_owned(),
+            sa_token: None,
+        })
+        .expect("query_db_read");
+    assert_eq!(q.rows.len(), 1);
+    assert_eq!(q.bytes, 11);
+
+    let rev = client
+        .revoke_access(&keywarden_mcp::RevokeAccessRequest {
+            kind: "db-read".to_owned(),
+            target: Some("billing".to_owned()),
+            sa_token: None,
+        })
+        .expect("revoke_access");
+    assert_eq!(rev.revoked_count, 1);
+
+    server_thread.join().expect("server thread exits cleanly");
 }

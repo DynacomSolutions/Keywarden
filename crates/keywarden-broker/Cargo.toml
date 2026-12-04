@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 async-trait = "0.1"
 hex.workspace = true
+keywarden-db-gate = { path = "../keywarden-db-gate" }
 keywarden-signer = { path = "../keywarden-signer" }
 keywarden-token = { path = "../keywarden-token" }
 nix = { version = "0.32", default-features = false, features = ["sched", "socket"] }

@@ -1,5 +1,6 @@
 //! Keywarden `broker` role and PostgreSQL `Store` trait.
 
+pub mod db_gate_client;
 pub mod error;
 pub mod http;
 pub mod identity;
@@ -13,6 +14,7 @@ pub mod signer_client;
 pub mod spool;
 pub mod store;
 
+pub use db_gate_client::{DbGateClient, DbGateTransport};
 pub use error::BrokerError;
 pub use http::MetricsHttpServer;
 pub use identity::{
@@ -27,7 +29,8 @@ pub use rpc::{
 };
 pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_SA_DIR};
 pub use service::{
-    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, MetricsScrapeRequest,
+    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, DbReadQueryRequest,
+    DbReadQueryResponse, DbReadRequest, DbReadResponse, MetricsScrapeRequest,
     MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse, RevokeRequest,
     RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
     SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
