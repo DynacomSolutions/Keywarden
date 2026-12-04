@@ -122,6 +122,15 @@ struct IssueArgs {
     /// Target Google Workspace scope (required for gws-token).
     #[arg(long, value_enum)]
     scope: Option<CliGwsScope>,
+    /// Target 12-digit AWS account ID (required for aws-sso-read).
+    #[arg(long)]
+    aws_account_id: Option<String>,
+    /// Target AWS SSO role or permission-set name (required for aws-sso-read).
+    #[arg(long)]
+    aws_role: Option<String>,
+    /// Optional target AWS region (allowed for aws-sso-read).
+    #[arg(long)]
+    aws_region: Option<String>,
     /// Optional JSONL audit log file with a monotonic counter.
     #[arg(long)]
     audit_file: Option<PathBuf>,
@@ -144,6 +153,8 @@ enum CliTokenKind {
     CloudwardenSecret,
     #[value(name = "gws-token")]
     GwsToken,
+    #[value(name = "aws-sso-read")]
+    AwsSsoRead,
 }
 
 impl From<CliTokenKind> for TokenKind {
@@ -155,6 +166,7 @@ impl From<CliTokenKind> for TokenKind {
             CliTokenKind::DbRead => Self::DbRead,
             CliTokenKind::CloudwardenSecret => Self::CloudwardenSecret,
             CliTokenKind::GwsToken => Self::GwsToken,
+            CliTokenKind::AwsSsoRead => Self::AwsSsoRead,
         }
     }
 }
@@ -303,6 +315,9 @@ fn run(cli: Cli) -> Result<(), IssuerError> {
                 secret,
                 account,
                 scope,
+                aws_account_id,
+                aws_role,
+                aws_region,
                 audit_file,
                 passphrase_stdin,
             } = *args;
@@ -328,6 +343,9 @@ fn run(cli: Cli) -> Result<(), IssuerError> {
             req.secret = secret;
             req.account = account;
             req.scope = scope.map(Into::into);
+            req.aws_account_id = aws_account_id;
+            req.aws_role = aws_role;
+            req.aws_region = aws_region;
 
             let issued = issue_token(&backend, &req, audit_file.as_deref())?;
             let audit_json = serde_json::to_string(&issued.audit)

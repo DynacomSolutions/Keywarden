@@ -83,6 +83,9 @@ fn make_gws_token(
         secret: None,
         account: Some(account.to_owned()),
         scope: Some(scope),
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
     };
     sign_token(signing_key, "k1", &claims).expect("sign gws-token")
 }

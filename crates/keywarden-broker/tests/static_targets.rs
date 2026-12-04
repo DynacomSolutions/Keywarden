@@ -192,6 +192,9 @@ impl Env {
             secret: None,
             account: None,
             scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
         };
         sign_token(&self.issuer_sk, "issuer-1", &claims).expect("token")
     }

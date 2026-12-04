@@ -728,6 +728,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "keywarden-aws-gate"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "keywarden-broker"
 version = "0.1.0"
 dependencies = [

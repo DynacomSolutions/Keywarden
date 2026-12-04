@@ -162,6 +162,9 @@ impl H {
             secret: None,
             account: None,
             scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
         };
         sign_token(sk, kid, &claims).expect("token")
     }

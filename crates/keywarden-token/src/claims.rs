@@ -45,6 +45,9 @@ pub enum TokenKind {
     /// Short-lived Google Workspace access token for one account and scope.
     #[serde(rename = "gws-token")]
     GwsToken,
+    /// Short-lived read-only AWS SSO temporary credentials for one account and role.
+    #[serde(rename = "aws-sso-read")]
+    AwsSsoRead,
 }
 
 impl TokenKind {
@@ -64,6 +67,7 @@ impl TokenKind {
             Self::DbRead => "db-read",
             Self::CloudwardenSecret => "cloudwarden-secret",
             Self::GwsToken => "gws-token",
+            Self::AwsSsoRead => "aws-sso-read",
         }
     }
 }
@@ -142,6 +146,15 @@ pub struct TokenClaims {
     /// Target Google Workspace scope (required for `gws-token` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<GwsScope>,
+    /// Target 12-digit AWS account ID (required for `aws-sso-read` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_account_id: Option<String>,
+    /// Target AWS SSO role or permission-set name (required for `aws-sso-read` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_role: Option<String>,
+    /// Optional target AWS region (allowed for `aws-sso-read` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_region: Option<String>,
 }
 
 /// Verification options for [`crate::verify_token`].
@@ -229,6 +242,36 @@ fn validate_jti(jti: &str) -> Result<(), TokenError> {
     Ok(())
 }
 
+fn is_valid_aws_account_id(value: &str) -> bool {
+    value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_aws_role(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes.iter().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'=' | b',' | b'.' | b'@' | b'-')
+    })
+}
+
+fn is_valid_aws_region(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 6 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() || !bytes[1].is_ascii_lowercase() || bytes[2] != b'-' {
+        return false;
+    }
+    if bytes[bytes.len() - 2] != b'-' || !bytes[bytes.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    bytes[3..bytes.len() - 2]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
 /// Validates structural and semantic claim rules independent of `now` and `aud`.
 pub(crate) fn validate_claims_structure(
     claims: &TokenClaims,
@@ -268,12 +311,16 @@ pub(crate) fn validate_claims_structure(
         return Err(TokenError::InvalidExpiry);
     }
 
+    let has_aws_claims =
+        claims.aws_account_id.is_some() || claims.aws_role.is_some() || claims.aws_region.is_some();
+
     match claims.kind {
         TokenKind::Ssh | TokenKind::SshExtend | TokenKind::SshAmend => {
             if claims.tenant.is_some()
                 || claims.secret.is_some()
                 || claims.account.is_some()
                 || claims.scope.is_some()
+                || has_aws_claims
             {
                 return Err(TokenError::InvalidClaim(
                     "non-ssh target claim present on ssh token",
@@ -312,6 +359,7 @@ pub(crate) fn validate_claims_structure(
                 || claims.secret.is_some()
                 || claims.account.is_some()
                 || claims.scope.is_some()
+                || has_aws_claims
             {
                 return Err(TokenError::InvalidClaim(
                     "unexpected target claim present on db-read token",
@@ -335,6 +383,7 @@ pub(crate) fn validate_claims_structure(
                 || claims.tenant.is_some()
                 || claims.account.is_some()
                 || claims.scope.is_some()
+                || has_aws_claims
             {
                 return Err(TokenError::InvalidClaim(
                     "unexpected target claim present on cloudwarden-secret token",
@@ -353,7 +402,11 @@ pub(crate) fn validate_claims_structure(
             }
         }
         TokenKind::GwsToken => {
-            if claims.nodes.is_some() || claims.tenant.is_some() || claims.secret.is_some() {
+            if claims.nodes.is_some()
+                || claims.tenant.is_some()
+                || claims.secret.is_some()
+                || has_aws_claims
+            {
                 return Err(TokenError::InvalidClaim(
                     "unexpected target claim present on gws-token",
                 ));
@@ -371,6 +424,50 @@ pub(crate) fn validate_claims_structure(
             if claims.minutes == 0 || claims.minutes > max_grant_minutes {
                 return Err(TokenError::InvalidClaim(
                     "minutes must be between 1 and max_grant_minutes",
+                ));
+            }
+        }
+        TokenKind::AwsSsoRead => {
+            if claims.nodes.is_some()
+                || claims.tenant.is_some()
+                || claims.secret.is_some()
+                || claims.account.is_some()
+                || claims.scope.is_some()
+            {
+                return Err(TokenError::InvalidClaim(
+                    "unexpected target claim present on aws-sso-read token",
+                ));
+            }
+            let account_id = claims
+                .aws_account_id
+                .as_deref()
+                .ok_or(TokenError::InvalidClaim(
+                    "aws-sso-read token requires aws_account_id",
+                ))?;
+            if !is_valid_aws_account_id(account_id) {
+                return Err(TokenError::InvalidClaim(
+                    "aws_account_id must be exactly 12 ASCII digits",
+                ));
+            }
+            let role = claims.aws_role.as_deref().ok_or(TokenError::InvalidClaim(
+                "aws-sso-read token requires aws_role",
+            ))?;
+            if !is_valid_aws_role(role) {
+                return Err(TokenError::InvalidClaim(
+                    "aws_role must be 1..=64 characters matching [A-Za-z0-9_+=,.@-]",
+                ));
+            }
+            if let Some(ref region) = claims.aws_region {
+                if !is_valid_aws_region(region) {
+                    return Err(TokenError::InvalidClaim(
+                        "aws_region must match ^[a-z]{2}-[a-z0-9-]+-[0-9]$",
+                    ));
+                }
+            }
+            let aws_max_minutes = max_grant_minutes.min(DEFAULT_MAX_GRANT_MINUTES);
+            if claims.minutes == 0 || claims.minutes > aws_max_minutes {
+                return Err(TokenError::InvalidClaim(
+                    "minutes must be between 1 and 60 for aws-sso-read",
                 ));
             }
         }

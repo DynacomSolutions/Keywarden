@@ -11,6 +11,7 @@ members = [
     "crates/keywarden-db-gate",
     "crates/keywarden-secrets-gate",
     "crates/keywarden-gws-gate",
+    "crates/keywarden-aws-gate",
 ]
 
 [workspace.package]

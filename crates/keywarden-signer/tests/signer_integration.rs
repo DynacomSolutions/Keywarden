@@ -198,6 +198,9 @@ impl TestHarness {
             secret: None,
             account: None,
             scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
         };
         sign_token(sk, kid, &claims).expect("sign token")
     }
@@ -510,6 +513,9 @@ fn rollout_state_persistence_and_concurrent_flock_race() {
                 secret: None,
                 account: None,
                 scope: None,
+                aws_account_id: None,
+                aws_role: None,
+                aws_region: None,
             },
         )
         .expect("race token")

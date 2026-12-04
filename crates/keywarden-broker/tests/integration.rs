@@ -69,6 +69,9 @@ fn make_token(
         secret: None,
         account: None,
         scope: None,
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
     };
     sign_token(issuer_sk, kid, &claims).expect("sign approval token")
 }

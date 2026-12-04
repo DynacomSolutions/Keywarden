@@ -70,6 +70,9 @@ fn make_db_read_token(
         secret: None,
         account: None,
         scope: None,
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
     };
     sign_token(signing_key, "k1", &claims).expect("sign db-read token")
 }

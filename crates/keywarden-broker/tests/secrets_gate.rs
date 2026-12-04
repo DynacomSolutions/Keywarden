@@ -70,6 +70,9 @@ fn make_secret_token(
         secret: Some(secret_claim.to_owned()),
         account: None,
         scope: None,
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
     };
     sign_token(signing_key, "k1", &claims).expect("sign cloudwarden-secret token")
 }
