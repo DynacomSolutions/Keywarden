@@ -9,6 +9,7 @@ members = [
     "crates/keywarden-mcp",
     "crates/keywarden-issuer",
     "crates/keywarden-db-gate",
+    "crates/keywarden-secrets-gate",
 ]
 
 [workspace.package]
