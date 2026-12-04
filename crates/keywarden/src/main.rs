@@ -12,7 +12,7 @@ use keywarden_broker::{
     AgentServer, AgentServerConfig, BrokerConfig, BrokerService, InMemoryStore,
     LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
     PostgresConfig, PostgresStore, RevokeSpool, ShadowServer, SignerClient, Store,
-    TokenReviewVerifier, DEFAULT_SA_DIR,
+    TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
 };
 use keywarden_node::{
     run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
@@ -92,7 +92,7 @@ fn broker_usage() -> &'static str {
      --issuer-keys <json> --node-keys <json> [--pod-uid <uid>] [--database-url <dsn>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--in-memory-store] [--migrate] \
      [--allowed-node-uid <uid>] [--shadow-socket <path> --allowed-shadow-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -336,12 +336,35 @@ struct BrokerCli {
     shadow_socket: Option<PathBuf>,
     allowed_shadow_uid: Option<u32>,
     static_targets_path: Option<PathBuf>,
+    metrics_targets: BTreeMap<String, Vec<u16>>,
+    access_label_prefix: String,
     max_grant_minutes: u32,
     max_window_minutes: u32,
     require_sa_token: bool,
     sa_audience: Option<String>,
     allowed_namespaces: Vec<String>,
     enter_host_cgroup_ns: bool,
+}
+
+fn parse_metrics_targets_json(raw: &str) -> Result<BTreeMap<String, Vec<u16>>, String> {
+    let map: BTreeMap<String, Vec<u16>> =
+        serde_json::from_str(raw).map_err(|e| format!("invalid --metrics-targets JSON: {e}"))?;
+    for (target, ports) in &map {
+        if target.trim().is_empty() || target.trim() != target {
+            return Err(format!("invalid --metrics-targets target name '{target}'"));
+        }
+        if ports.is_empty() {
+            return Err(format!(
+                "invalid --metrics-targets entry '{target}': port list must not be empty"
+            ));
+        }
+        if ports.contains(&0) {
+            return Err(format!(
+                "invalid --metrics-targets entry '{target}': port must be non-zero"
+            ));
+        }
+    }
+    Ok(map)
 }
 
 #[derive(Debug)]
@@ -374,6 +397,8 @@ where
     let mut shadow_socket: Option<PathBuf> = None;
     let mut allowed_shadow_uid: Option<u32> = None;
     let mut static_targets_path: Option<PathBuf> = None;
+    let mut metrics_targets: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
     let mut require_sa_token = false;
@@ -447,6 +472,17 @@ where
             "--static-targets" => {
                 static_targets_path = Some(PathBuf::from(next_val("--static-targets")?));
             }
+            "--metrics-targets" => {
+                let raw = next_val("--metrics-targets")?;
+                metrics_targets = parse_metrics_targets_json(&raw)?;
+            }
+            "--access-label-prefix" => {
+                let val = next_val("--access-label-prefix")?;
+                if val.trim().is_empty() || val.trim() != val {
+                    return Err(format!("invalid --access-label-prefix '{val}'"));
+                }
+                access_label_prefix = val;
+            }
             "--require-sa-token" => require_sa_token = true,
             "--sa-audience" => sa_audience = Some(next_val("--sa-audience")?),
             "--allowed-namespace" => allowed_namespaces.push(next_val("--allowed-namespace")?),
@@ -492,6 +528,8 @@ where
         shadow_socket,
         allowed_shadow_uid,
         static_targets_path,
+        metrics_targets,
+        access_label_prefix,
         max_grant_minutes,
         max_window_minutes,
         require_sa_token,
@@ -550,6 +588,8 @@ where
         shadow_socket,
         allowed_shadow_uid,
         static_targets_path,
+        metrics_targets,
+        access_label_prefix,
         max_grant_minutes,
         max_window_minutes,
         require_sa_token,
@@ -570,6 +610,8 @@ where
     let mut broker_cfg = BrokerConfig::new(deployment_id, issuer_keys, node_keys);
     broker_cfg.max_grant_minutes = max_grant_minutes;
     broker_cfg.max_window_minutes = max_window_minutes;
+    broker_cfg.metrics_targets = metrics_targets;
+    broker_cfg.access_label_prefix = access_label_prefix;
     if let Some(p) = &static_targets_path {
         broker_cfg.static_targets = StaticTargets::from_json_file(p).map_err(|e| e.to_string())?;
     }
@@ -873,6 +915,55 @@ mod tests {
         let help = run(["keywarden", "broker", "--help"].into_iter()).expect("help");
         assert!(help.contains("--shadow-socket"));
         assert!(help.contains("--allowed-shadow-uid"));
+    }
+
+    #[test]
+    fn broker_metrics_targets_and_label_prefix_flags_are_validated() {
+        let cli = parse_run(&[]).expect("parse defaults");
+        assert!(cli.metrics_targets.is_empty());
+        assert_eq!(cli.access_label_prefix, DEFAULT_ACCESS_LABEL_PREFIX);
+
+        let cli = parse_run(&[
+            "--metrics-targets",
+            r#"{"app":[9090,9100],"db":[9187]}"#,
+            "--access-label-prefix",
+            "example.io/access",
+        ])
+        .expect("parse valid metrics flags");
+        assert_eq!(
+            cli.metrics_targets.get("app").map(Vec::as_slice),
+            Some(&[9090, 9100][..])
+        );
+        assert_eq!(
+            cli.metrics_targets.get("db").map(Vec::as_slice),
+            Some(&[9187][..])
+        );
+        assert_eq!(cli.access_label_prefix, "example.io/access");
+
+        assert!(
+            parse_run(&["--metrics-targets", "not-json"]).is_err(),
+            "malformed JSON must fail closed"
+        );
+        assert!(
+            parse_run(&["--metrics-targets", r#"{"app":[]}"#]).is_err(),
+            "empty port list must fail closed"
+        );
+        assert!(
+            parse_run(&["--metrics-targets", r#"{"app":[0]}"#]).is_err(),
+            "port 0 must fail closed"
+        );
+        assert!(
+            parse_run(&["--metrics-targets", r#"{"":[9090]}"#]).is_err(),
+            "empty target name must fail closed"
+        );
+        assert!(
+            parse_run(&["--access-label-prefix", "   "]).is_err(),
+            "blank label prefix must fail closed"
+        );
+
+        let help = run(["keywarden", "broker", "--help"].into_iter()).expect("help");
+        assert!(help.contains("--metrics-targets"));
+        assert!(help.contains("--access-label-prefix"));
     }
 
     #[test]

@@ -23,8 +23,10 @@ use tokio::task::JoinSet;
 use crate::error::BrokerError;
 use crate::identity::{peer_credentials, PeerIdentity, PeerIdentityResolver};
 use crate::service::{
-    BrokerService, RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse,
-    SshAccessRequest, SshAccessResponse, StatusResponse, SubmitAttestationResponse,
+    BrokerService, MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest,
+    RevokeAccessResponse, RevokeRequest, RevokeResponse, ShadowCompareRequest,
+    ShadowCompareResponse, SshAccessRequest, SshAccessResponse, StatusResponse,
+    SubmitAttestationResponse,
 };
 use crate::store::RevocationRecord;
 
@@ -108,7 +110,9 @@ pub enum AgentRequest {
         sa_token: Option<String>,
     },
     RequestSsh(Box<SshAccessRequest>),
+    RequestMetricsScrape(MetricsScrapeRequest),
     Revoke(RevokeRequest),
+    RevokeAccess(RevokeAccessRequest),
     ShadowCompare(Box<ShadowCompareRequest>),
 }
 
@@ -129,9 +133,17 @@ pub enum AgentResponse {
         ok: bool,
         ssh: SshAccessResponse,
     },
+    RequestMetricsScrape {
+        ok: bool,
+        metrics_scrape: MetricsScrapeResponse,
+    },
     Revoke {
         ok: bool,
         revoke: RevokeResponse,
+    },
+    RevokeAccess {
+        ok: bool,
+        revoke_access: RevokeAccessResponse,
     },
     ShadowCompare {
         ok: bool,
@@ -551,8 +563,24 @@ async fn dispatch_agent(line: &str, peer: PeerIdentity, service: &BrokerService)
             Ok(ssh) => AgentResponse::RequestSsh { ok: true, ssh },
             Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
         },
+        AgentRequest::RequestMetricsScrape(req) => {
+            match service.request_metrics_scrape(peer, req).await {
+                Ok(metrics_scrape) => AgentResponse::RequestMetricsScrape {
+                    ok: true,
+                    metrics_scrape,
+                },
+                Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+            }
+        }
         AgentRequest::Revoke(req) => match service.revoke(peer, req).await {
             Ok(revoke) => AgentResponse::Revoke { ok: true, revoke },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+        AgentRequest::RevokeAccess(req) => match service.revoke_access(peer, req).await {
+            Ok(revoke_access) => AgentResponse::RevokeAccess {
+                ok: true,
+                revoke_access,
+            },
             Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
         },
         AgentRequest::ShadowCompare(req) => match service.shadow_compare(peer, *req).await {

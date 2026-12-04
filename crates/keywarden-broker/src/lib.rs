@@ -4,6 +4,7 @@ pub mod error;
 pub mod http;
 pub mod identity;
 pub mod metrics;
+pub mod pod_labeler;
 pub mod rpc;
 pub mod sa_verifier;
 pub mod service;
@@ -19,16 +20,20 @@ pub use identity::{
     PeerIdentityResolver, ServiceAccountClaims, ServiceAccountVerifier, StaticPeerIdentityResolver,
 };
 pub use metrics::BrokerMetrics;
+pub use pod_labeler::{LabelOp, NoopPodLabeler, PodLabeler, RecordingPodLabeler};
 pub use rpc::{
     publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
     NodeRequest, NodeResponse, NodeServer,
 };
 pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_SA_DIR};
 pub use service::{
-    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, RevokeRequest,
+    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, MetricsScrapeRequest,
+    MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse, RevokeRequest,
     RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
     SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
-    TeeShadowLimits, TeeShadowPayload, TeeShadowPod,
+    TeeShadowLimits, TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX,
+    DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS,
+    DEFAULT_METRICS_PER_HOUR,
 };
 pub use shadow::ShadowServer;
 pub use signer_client::SignerClient;
