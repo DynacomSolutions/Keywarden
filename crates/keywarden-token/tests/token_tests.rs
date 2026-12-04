@@ -50,6 +50,9 @@ fn valid_ssh_claims() -> TokenClaims {
         secret: None,
         account: None,
         scope: None,
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
     }
 }
 
@@ -114,6 +117,177 @@ fn round_trip_all_supported_kinds() {
     let tok = sign_token(&sk, "approval-2026-12", &gws).expect("sign gws-token");
     let verified = verify_token(&tok, &ring, &opts).expect("verify gws-token");
     assert_eq!(verified.claims.scope, Some(GwsScope::ReadOnly));
+
+    // 7. aws-sso-read
+    let mut aws = valid_ssh_claims();
+    aws.kind = TokenKind::AwsSsoRead;
+    aws.nodes = None;
+    aws.aws_account_id = Some("123456789012".to_owned());
+    aws.aws_role = Some("ReadOnlyAudit".to_owned());
+    aws.aws_region = Some("us-east-1".to_owned());
+    aws.minutes = 30;
+    let tok = sign_token(&sk, "approval-2026-12", &aws).expect("sign aws-sso-read");
+    let verified = verify_token(&tok, &ring, &opts).expect("verify aws-sso-read");
+    assert_eq!(verified.claims.kind, TokenKind::AwsSsoRead);
+    assert_eq!(verified.claims.kind.as_str(), "aws-sso-read");
+    assert_eq!(
+        verified.claims.aws_account_id.as_deref(),
+        Some("123456789012")
+    );
+    assert_eq!(verified.claims.aws_role.as_deref(), Some("ReadOnlyAudit"));
+    assert_eq!(verified.claims.aws_region.as_deref(), Some("us-east-1"));
+}
+
+#[test]
+fn aws_sso_read_claim_validation() {
+    let (sk, ring) = keyring_with_primary();
+    let opts = VerifyOptions::new("prod-cluster", base_time() + Duration::seconds(5));
+
+    let valid_aws = || {
+        let mut c = valid_ssh_claims();
+        c.kind = TokenKind::AwsSsoRead;
+        c.nodes = None;
+        c.aws_account_id = Some("123456789012".to_owned());
+        c.aws_role = Some("ReadOnlyAudit".to_owned());
+        c.aws_region = None;
+        c.minutes = 15;
+        c
+    };
+
+    // Valid without optional aws_region.
+    let tok = sign_token(&sk, "approval-2026-12", &valid_aws()).expect("sign without region");
+    let verified = verify_token(&tok, &ring, &opts).expect("verify without region");
+    assert_eq!(verified.claims.aws_region, None);
+
+    // Valid with optional aws_region and permitted role punctuation.
+    let mut with_region = valid_aws();
+    with_region.aws_role = Some("Audit_Role+=,.@-1".to_owned());
+    with_region.aws_region = Some("ap-southeast-1".to_owned());
+    with_region.minutes = 60;
+    let tok = sign_token(&sk, "approval-2026-12", &with_region).expect("sign with region");
+    verify_token(&tok, &ring, &opts).expect("verify with region");
+
+    // Missing or malformed aws_account_id rejected.
+    for bad_id in [
+        None,
+        Some(""),
+        Some("12345678901"),
+        Some("1234567890123"),
+        Some("12345678901a"),
+    ] {
+        let mut c = valid_aws();
+        c.aws_account_id = bad_id.map(str::to_owned);
+        assert_eq!(
+            sign_token(&sk, "approval-2026-12", &c)
+                .expect_err("bad aws_account_id")
+                .code(),
+            "invalid_claim"
+        );
+    }
+
+    // Missing or malformed aws_role rejected.
+    let long_role = "R".repeat(65);
+    for bad_role in [
+        None,
+        Some(""),
+        Some("bad role"),
+        Some("bad/role"),
+        Some(long_role.as_str()),
+    ] {
+        let mut c = valid_aws();
+        c.aws_role = bad_role.map(str::to_owned);
+        assert_eq!(
+            sign_token(&sk, "approval-2026-12", &c)
+                .expect_err("bad aws_role")
+                .code(),
+            "invalid_claim"
+        );
+    }
+
+    // Malformed aws_region rejected.
+    for bad_region in [
+        "",
+        "US-EAST-1",
+        "us-east",
+        "us-east-10",
+        "u1-east-1",
+        "us-east-a",
+    ] {
+        let mut c = valid_aws();
+        c.aws_region = Some(bad_region.to_owned());
+        assert_eq!(
+            sign_token(&sk, "approval-2026-12", &c)
+                .expect_err("bad aws_region")
+                .code(),
+            "invalid_claim"
+        );
+    }
+
+    // Minutes out of 1..=60 rejected.
+    for bad_minutes in [0, 61] {
+        let mut c = valid_aws();
+        c.minutes = bad_minutes;
+        assert_eq!(
+            sign_token(&sk, "approval-2026-12", &c)
+                .expect_err("bad minutes")
+                .code(),
+            "invalid_claim"
+        );
+    }
+
+    // Unexpected non-aws target claims on aws-sso-read rejected.
+    let mut with_nodes = valid_aws();
+    with_nodes.nodes = Some(vec!["node-a".to_owned()]);
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &with_nodes)
+            .expect_err("nodes on aws-sso-read")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut with_tenant = valid_aws();
+    with_tenant.tenant = Some("billing".to_owned());
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &with_tenant)
+            .expect_err("tenant on aws-sso-read")
+            .code(),
+        "invalid_claim"
+    );
+
+    // aws_* claims forbidden on other token kinds.
+    let mut ssh_with_aws = valid_ssh_claims();
+    ssh_with_aws.aws_account_id = Some("123456789012".to_owned());
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &ssh_with_aws)
+            .expect_err("aws_account_id on ssh")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut db_with_aws = valid_ssh_claims();
+    db_with_aws.kind = TokenKind::DbRead;
+    db_with_aws.nodes = None;
+    db_with_aws.tenant = Some("billing".to_owned());
+    db_with_aws.aws_role = Some("ReadOnlyAudit".to_owned());
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &db_with_aws)
+            .expect_err("aws_role on db-read")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut gws_with_aws = valid_ssh_claims();
+    gws_with_aws.kind = TokenKind::GwsToken;
+    gws_with_aws.nodes = None;
+    gws_with_aws.account = Some("ops@example.com".to_owned());
+    gws_with_aws.scope = Some(GwsScope::ReadOnly);
+    gws_with_aws.aws_region = Some("us-east-1".to_owned());
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &gws_with_aws)
+            .expect_err("aws_region on gws-token")
+            .code(),
+        "invalid_claim"
+    );
 }
 
 #[test]

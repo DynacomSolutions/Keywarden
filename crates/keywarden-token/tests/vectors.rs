@@ -61,6 +61,9 @@ fn base_claims() -> TokenClaims {
         secret: None,
         account: None,
         scope: None,
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
     }
 }
 

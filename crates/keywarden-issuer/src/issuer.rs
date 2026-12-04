@@ -33,7 +33,7 @@ pub struct IssueRequest {
     pub pod: String,
     /// Agent session ID.
     pub session: String,
-    /// Access kind (`ssh`, `ssh-extend`, `ssh-amend`, `db-read`, `cloudwarden-secret`, `gws-token`).
+    /// Access kind (`ssh`, `ssh-extend`, `ssh-amend`, `db-read`, `cloudwarden-secret`, `gws-token`, `aws-sso-read`).
     pub kind: TokenKind,
     /// Approved nodes (required for SSH kinds only).
     pub nodes: Option<Vec<String>>,
@@ -49,6 +49,12 @@ pub struct IssueRequest {
     pub account: Option<String>,
     /// Target Google Workspace scope (required for `gws-token` only).
     pub scope: Option<GwsScope>,
+    /// Target 12-digit AWS account ID (required for `aws-sso-read` only).
+    pub aws_account_id: Option<String>,
+    /// Target AWS SSO role or permission-set name (required for `aws-sso-read` only).
+    pub aws_role: Option<String>,
+    /// Optional target AWS region (allowed for `aws-sso-read` only).
+    pub aws_region: Option<String>,
     /// Optional explicit timestamp (defaults to current UTC time truncated to whole seconds).
     pub now: Option<OffsetDateTime>,
     /// Maximum single-grant duration in minutes (defaults to 60).
@@ -79,6 +85,9 @@ impl IssueRequest {
             secret: None,
             account: None,
             scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
             now: None,
             max_grant_minutes: DEFAULT_MAX_GRANT_MINUTES,
         }
@@ -162,6 +171,9 @@ pub fn issue_token(
         secret: req.secret.clone(),
         account: req.account.clone(),
         scope: req.scope,
+        aws_account_id: req.aws_account_id.clone(),
+        aws_role: req.aws_role.clone(),
+        aws_region: req.aws_region.clone(),
     };
 
     let token = backend.sign_claims(&claims, req.max_grant_minutes)?;

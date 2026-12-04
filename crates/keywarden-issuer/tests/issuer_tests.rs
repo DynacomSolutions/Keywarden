@@ -240,6 +240,21 @@ fn issue_and_verify_all_six_token_kinds_with_monotonic_audit() {
     gws_req.now = Some(now);
     requests.push(gws_req);
 
+    // 7. aws-sso-read
+    let mut aws_req = IssueRequest::new(
+        aud.to_owned(),
+        "owner-1".to_owned(),
+        "pod-005".to_owned(),
+        "sess-005".to_owned(),
+        TokenKind::AwsSsoRead,
+        30,
+    );
+    aws_req.aws_account_id = Some("123456789012".to_owned());
+    aws_req.aws_role = Some("ReadOnlyAudit".to_owned());
+    aws_req.aws_region = Some("us-east-1".to_owned());
+    aws_req.now = Some(now);
+    requests.push(aws_req);
+
     for (idx, req) in requests.iter().enumerate() {
         let expected_counter = (idx + 1) as u64;
         let issued = issue_token(&backend, req, Some(&audit_path)).expect("issue token");
@@ -256,14 +271,14 @@ fn issue_and_verify_all_six_token_kinds_with_monotonic_audit() {
         assert_eq!(verified.claims, issued.claims);
     }
 
-    // Check the JSONL audit file has 6 lines with counters 1..=6 and no passphrase.
+    // Check the JSONL audit file has 7 lines with counters 1..=7 and no passphrase.
     let audit_content = fs::read_to_string(&audit_path).expect("read audit log");
     assert!(!audit_content.contains(passphrase));
     let events: Vec<AuditEvent> = audit_content
         .lines()
         .map(|line| serde_json::from_str(line).expect("parse audit event"))
         .collect();
-    assert_eq!(events.len(), 6);
+    assert_eq!(events.len(), 7);
     for (idx, event) in events.iter().enumerate() {
         assert_eq!(event.counter, (idx + 1) as u64);
     }
