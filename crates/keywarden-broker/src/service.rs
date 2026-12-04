@@ -23,12 +23,26 @@ use tokio::sync::broadcast;
 use crate::error::BrokerError;
 use crate::identity::{verify_secondary_sa_token, PeerIdentity, ServiceAccountVerifier};
 use crate::metrics::BrokerMetrics;
+use crate::pod_labeler::{NoopPodLabeler, PodLabeler};
 use crate::signer_client::SignerClient;
 use crate::spool::{RevokeSpool, SpooledRevocation};
 use crate::store::{
     GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent, NodeAttestationRecord,
     RevocationRecord, Store,
 };
+
+/// Default duration in minutes for an auto-approved `metrics-scrape` grant.
+pub const DEFAULT_METRICS_DEFAULT_MINUTES: u32 = 15;
+/// Default maximum duration in minutes for a `metrics-scrape` grant.
+pub const DEFAULT_METRICS_MAX_MINUTES: u32 = 60;
+/// Default maximum concurrent `metrics-scrape` targets per pod UID.
+pub const DEFAULT_METRICS_MAX_TARGETS: usize = 4;
+/// Default maximum `metrics-scrape` grants per hour per pod UID.
+pub const DEFAULT_METRICS_PER_HOUR: usize = 20;
+/// Default Kubernetes label prefix for per-grant access labels.
+pub const DEFAULT_ACCESS_LABEL_PREFIX: &str = "keywarden.io/access";
+/// Maximum allowed character length for a `metrics-scrape` reason.
+const MAX_METRICS_REASON_CHARS: usize = 256;
 
 /// Total budget for the inline store work (grant lookup plus flush) in `revoke`.
 const REVOKE_STORE_BUDGET: StdDuration = StdDuration::from_millis(500);
@@ -61,6 +75,20 @@ pub struct BrokerConfig {
     pub sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
     /// Declared targets without a node daemon. Empty by default: every target needs attestation.
     pub static_targets: StaticTargets,
+    /// Allowed `metrics-scrape` targets mapped to their permitted TCP ports.
+    pub metrics_targets: BTreeMap<String, Vec<u16>>,
+    /// Default grant duration in minutes for `metrics-scrape`.
+    pub metrics_default_minutes: u32,
+    /// Maximum grant duration in minutes for `metrics-scrape`.
+    pub metrics_max_minutes: u32,
+    /// Maximum concurrent active `metrics-scrape` targets per pod UID.
+    pub metrics_max_targets: usize,
+    /// Maximum `metrics-scrape` grants per hour per pod UID.
+    pub metrics_per_hour: usize,
+    /// Prefix used to construct per-grant Kubernetes pod access labels.
+    pub access_label_prefix: String,
+    /// Pod labeler hook that applies and removes per-grant access labels.
+    pub pod_labeler: Arc<dyn PodLabeler>,
 }
 
 impl fmt::Debug for BrokerConfig {
@@ -70,6 +98,12 @@ impl fmt::Debug for BrokerConfig {
             .field("max_grant_minutes", &self.max_grant_minutes)
             .field("max_window_minutes", &self.max_window_minutes)
             .field("has_sa_verifier", &self.sa_verifier.is_some())
+            .field("metrics_targets", &self.metrics_targets)
+            .field("metrics_default_minutes", &self.metrics_default_minutes)
+            .field("metrics_max_minutes", &self.metrics_max_minutes)
+            .field("metrics_max_targets", &self.metrics_max_targets)
+            .field("metrics_per_hour", &self.metrics_per_hour)
+            .field("access_label_prefix", &self.access_label_prefix)
             .finish()
     }
 }
@@ -93,6 +127,13 @@ impl BrokerConfig {
             attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
             sa_verifier: None,
             static_targets: StaticTargets::default(),
+            metrics_targets: BTreeMap::new(),
+            metrics_default_minutes: DEFAULT_METRICS_DEFAULT_MINUTES,
+            metrics_max_minutes: DEFAULT_METRICS_MAX_MINUTES,
+            metrics_max_targets: DEFAULT_METRICS_MAX_TARGETS,
+            metrics_per_hour: DEFAULT_METRICS_PER_HOUR,
+            access_label_prefix: DEFAULT_ACCESS_LABEL_PREFIX.to_owned(),
+            pod_labeler: Arc::new(NoopPodLabeler),
         }
     }
 }
@@ -146,6 +187,45 @@ pub struct RevokeResponse {
     pub tombstone_id: String,
     pub flushed: bool,
     pub spool_depth: usize,
+}
+
+/// Request payload for auto-approved `metrics-scrape` access.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsScrapeRequest {
+    pub target: String,
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    pub reason: String,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `metrics-scrape` access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsScrapeResponse {
+    pub grant_id: String,
+    pub target: String,
+    pub ports: Vec<u16>,
+    pub expires_at: String,
+    pub label_key: String,
+}
+
+/// Request payload for `revoke_access`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeAccessRequest {
+    pub kind: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `revoke_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAccessResponse {
+    pub revoked_count: usize,
 }
 
 /// Summary of an attested node returned by `status`.
@@ -298,6 +378,7 @@ pub struct BrokerService {
     revoke_tx: broadcast::Sender<SpooledRevocation>,
     clock: ClockFn,
     local_grants: Mutex<BTreeMap<String, Vec<LocalGrant>>>,
+    metrics_rate: Mutex<BTreeMap<String, Vec<OffsetDateTime>>>,
 }
 
 impl fmt::Debug for BrokerService {
@@ -332,6 +413,13 @@ impl BrokerService {
         if cfg.deployment_id.is_empty() || cfg.deployment_id.trim() != cfg.deployment_id {
             return Err(BrokerError::Config("empty deployment_id".to_owned()));
         }
+        if cfg.access_label_prefix.is_empty()
+            || cfg.access_label_prefix.trim() != cfg.access_label_prefix
+        {
+            return Err(BrokerError::Config(
+                "empty or untrimmed access_label_prefix".to_owned(),
+            ));
+        }
         let metrics = Arc::new(BrokerMetrics::new());
         if let Ok(depth) = spool.depth() {
             metrics.set_revoke_spool_depth(depth);
@@ -346,6 +434,7 @@ impl BrokerService {
             revoke_tx,
             clock,
             local_grants: Mutex::new(BTreeMap::new()),
+            metrics_rate: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -948,6 +1037,335 @@ impl BrokerService {
                 sign: sign_resp,
             })
         }
+    }
+
+    /// Handles auto-approved `metrics-scrape` access requests.
+    ///
+    /// No PASETO approval token is required, but target allowlist, reason,
+    /// duration cap, concurrent target cap, and hourly rate limit are strictly
+    /// enforced before persisting the grant and applying its per-target pod label.
+    pub async fn request_metrics_scrape(
+        &self,
+        mut peer: PeerIdentity,
+        req: MetricsScrapeRequest,
+    ) -> Result<MetricsScrapeResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.request_metrics_scrape_inner(&peer, req).await;
+        self.metrics
+            .observe_request("broker", "metrics_scrape", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn request_metrics_scrape_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: MetricsScrapeRequest,
+    ) -> Result<MetricsScrapeResponse, BrokerError> {
+        let ports = self
+            .cfg
+            .metrics_targets
+            .get(&req.target)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                BrokerError::InvalidRequest(format!("unknown metrics target '{}'", req.target))
+            })?
+            .clone();
+
+        let reason = req.reason.trim();
+        if reason.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "reason must not be empty".to_owned(),
+            ));
+        }
+        if reason.chars().count() > MAX_METRICS_REASON_CHARS {
+            return Err(BrokerError::InvalidRequest(format!(
+                "reason must not exceed {MAX_METRICS_REASON_CHARS} characters"
+            )));
+        }
+
+        let minutes = req.minutes.unwrap_or(self.cfg.metrics_default_minutes);
+        if minutes < 1 || minutes > self.cfg.metrics_max_minutes {
+            return Err(BrokerError::InvalidRequest(format!(
+                "minutes must be between 1 and {}",
+                self.cfg.metrics_max_minutes
+            )));
+        }
+
+        let now = self.now();
+        let active_grants = self
+            .store
+            .list_active_grants_for_pod(&peer.pod_uid, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("list_active_grants");
+            })?;
+        let active_targets: BTreeSet<&str> = active_grants
+            .iter()
+            .filter(|g| g.kind == GrantKind::MetricsScrape)
+            .flat_map(|g| g.nodes.iter().map(String::as_str))
+            .collect();
+        if self.cfg.metrics_max_targets == 0
+            || (!active_targets.contains(req.target.as_str())
+                && active_targets.len() >= self.cfg.metrics_max_targets)
+        {
+            return Err(BrokerError::GrantError(format!(
+                "metrics-scrape concurrent target limit ({}) reached for pod",
+                self.cfg.metrics_max_targets
+            )));
+        }
+
+        let cutoff = now - Duration::hours(1);
+        {
+            let mut rates = self.metrics_rate.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = rates.entry(peer.pod_uid.clone()).or_default();
+            entry.retain(|ts| *ts > cutoff);
+            if entry.len() >= self.cfg.metrics_per_hour {
+                return Err(BrokerError::GrantError(format!(
+                    "metrics-scrape hourly limit ({}) reached for pod",
+                    self.cfg.metrics_per_hour
+                )));
+            }
+        }
+
+        let grant_id = generate_grant_id();
+        let expires_at = now + Duration::minutes(i64::from(minutes));
+        let label_key = self.metrics_label_key(&req.target);
+        let namespace = peer.namespace.as_deref().unwrap_or("default");
+
+        let mut record = GrantRecord {
+            id: grant_id.clone(),
+            kind: GrantKind::MetricsScrape,
+            pod: peer.pod_uid.clone(),
+            session: req.target.clone(),
+            principal: None,
+            key_fingerprint: None,
+            nodes: vec![req.target.clone()],
+            first_grant_at: now,
+            expires_at,
+            state: GrantState::Active,
+            approver: "auto".to_owned(),
+            issuer: "broker".to_owned(),
+            serials: Vec::new(),
+            metadata: json!({
+                "target": req.target,
+                "ports": ports,
+                "reason": reason,
+                "label_key": label_key,
+            }),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.store.insert_grant(&record).await.inspect_err(|_| {
+            self.metrics.record_store_error("insert_grant");
+        })?;
+
+        if let Err(err) = self
+            .cfg
+            .pod_labeler
+            .apply_access_label(namespace, &peer.pod_uid, &label_key, "granted")
+            .await
+        {
+            record.state = GrantState::Revoked;
+            record.updated_at = self.now();
+            let _ = self.store.update_grant(&record).await;
+            return Err(err);
+        }
+
+        {
+            let mut rates = self.metrics_rate.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = rates.entry(peer.pod_uid.clone()).or_default();
+            entry.retain(|ts| *ts > cutoff);
+            entry.push(now);
+        }
+
+        let _ = self
+            .store
+            .append_grant_event(&NewGrantEvent {
+                grant_id: grant_id.clone(),
+                event_type: "issue".to_owned(),
+                actor: "auto".to_owned(),
+                details: json!({
+                    "target": req.target,
+                    "ports": ports,
+                    "minutes": minutes,
+                    "reason": reason,
+                    "label_key": label_key,
+                }),
+                created_at: now,
+            })
+            .await;
+
+        let _ = self
+            .store
+            .append_audit(&NewAuditRecord {
+                kind: GrantKind::MetricsScrape.as_str().to_owned(),
+                action: "issue".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.target.clone()),
+                issuer: Some("broker".to_owned()),
+                approver: Some("auto".to_owned()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "grant_id": grant_id,
+                    "target": req.target,
+                    "ports": ports,
+                    "minutes": minutes,
+                    "reason": reason,
+                    "label_key": label_key,
+                }),
+                created_at: now,
+            })
+            .await;
+
+        self.metrics
+            .record_grant(GrantKind::MetricsScrape.as_str(), "issue");
+
+        Ok(MetricsScrapeResponse {
+            grant_id,
+            target: req.target,
+            ports,
+            expires_at: keywarden_token::format_utc_rfc3339(expires_at).unwrap_or_default(),
+            label_key,
+        })
+    }
+
+    /// Revokes active access grants of `req.kind` (optionally filtered by `req.target`)
+    /// for the calling pod and removes only the specific access labels owned by those grants.
+    pub async fn revoke_access(
+        &self,
+        mut peer: PeerIdentity,
+        req: RevokeAccessRequest,
+    ) -> Result<RevokeAccessResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.revoke_access_inner(&peer, req).await;
+        self.metrics
+            .observe_request("broker", "revoke_access", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn revoke_access_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: RevokeAccessRequest,
+    ) -> Result<RevokeAccessResponse, BrokerError> {
+        let kind = GrantKind::parse(&req.kind).map_err(|_| {
+            BrokerError::InvalidRequest(format!("unknown access kind '{}'", req.kind))
+        })?;
+        let now = self.now();
+        let active_grants = self
+            .store
+            .list_active_grants_for_pod(&peer.pod_uid, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("list_active_grants");
+            })?;
+
+        let mut to_revoke = Vec::new();
+        let mut still_needed_labels = BTreeSet::new();
+        for grant in active_grants {
+            let matches_kind = grant.kind == kind;
+            let matches_target = req
+                .target
+                .as_deref()
+                .is_none_or(|t| grant.nodes.iter().any(|n| n == t));
+            if matches_kind && matches_target {
+                to_revoke.push(grant);
+            } else {
+                for key in self.label_keys_for_grant(&grant) {
+                    still_needed_labels.insert(key);
+                }
+            }
+        }
+
+        let namespace = peer.namespace.as_deref().unwrap_or("default");
+        let mut labels_to_remove = BTreeSet::new();
+        let mut revoked_count = 0usize;
+
+        for mut grant in to_revoke {
+            grant.state = GrantState::Revoked;
+            grant.updated_at = now;
+            self.store.update_grant(&grant).await.inspect_err(|_| {
+                self.metrics.record_store_error("update_grant");
+            })?;
+            for key in self.label_keys_for_grant(&grant) {
+                labels_to_remove.insert(key);
+            }
+            let _ = self
+                .store
+                .append_grant_event(&NewGrantEvent {
+                    grant_id: grant.id.clone(),
+                    event_type: "revoke".to_owned(),
+                    actor: peer.pod_uid.clone(),
+                    details: json!({
+                        "targets": grant.nodes,
+                    }),
+                    created_at: now,
+                })
+                .await;
+            let _ = self
+                .store
+                .append_audit(&NewAuditRecord {
+                    kind: kind.as_str().to_owned(),
+                    action: "revoke".to_owned(),
+                    pod: Some(peer.pod_uid.clone()),
+                    session: Some(grant.session.clone()),
+                    issuer: Some("broker".to_owned()),
+                    approver: Some(peer.pod_uid.clone()),
+                    result: "ok".to_owned(),
+                    details: json!({
+                        "grant_id": grant.id,
+                        "targets": grant.nodes,
+                    }),
+                    created_at: now,
+                })
+                .await;
+            self.metrics.record_grant(kind.as_str(), "revoke");
+            revoked_count += 1;
+        }
+
+        for label_key in labels_to_remove {
+            if !still_needed_labels.contains(&label_key) {
+                self.cfg
+                    .pod_labeler
+                    .remove_access_label(namespace, &peer.pod_uid, &label_key)
+                    .await?;
+            }
+        }
+
+        Ok(RevokeAccessResponse { revoked_count })
+    }
+
+    fn metrics_label_key(&self, target: &str) -> String {
+        format!("{}-metrics-{target}", self.cfg.access_label_prefix)
+    }
+
+    fn label_keys_for_grant(&self, grant: &GrantRecord) -> Vec<String> {
+        if let Some(key) = grant
+            .metadata
+            .get("label_key")
+            .and_then(serde_json::Value::as_str)
+        {
+            return vec![key.to_owned()];
+        }
+        if grant.kind == GrantKind::MetricsScrape {
+            return grant
+                .nodes
+                .iter()
+                .map(|target| self.metrics_label_key(target))
+                .collect();
+        }
+        Vec::new()
     }
 
     /// Handles `revoke` without requiring PostgreSQL or an approval token.

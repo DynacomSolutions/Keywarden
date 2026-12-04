@@ -1,0 +1,758 @@
+//! Tests for auto-approved `metrics-scrape` grants, `revoke_access`, and pod label coexistence.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use keywarden_broker::{
+    AgentRequest, AgentResponse, AgentServer, AgentServerConfig, BrokerConfig, BrokerError,
+    BrokerService, GrantKind, GrantState, InMemoryStore, LabelOp, MetricsScrapeRequest,
+    PeerIdentity, RecordingPodLabeler, RevokeAccessRequest, RevokeSpool, ServiceAccountClaims,
+    ServiceAccountVerifier, SignerClient, StaticPeerIdentityResolver, Store,
+};
+use keywarden_signer::NodeKeyRing;
+use keywarden_token::TrustedKeyRing;
+use tempfile::TempDir;
+use time::{Duration, OffsetDateTime};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+
+fn test_peer(pod_uid: &str, namespace: &str) -> PeerIdentity {
+    PeerIdentity {
+        pid: 4242,
+        uid: 1000,
+        gid: 1000,
+        pod_uid: pod_uid.to_owned(),
+        namespace: Some(namespace.to_owned()),
+        pod_name: Some("worker-0".to_owned()),
+    }
+}
+
+struct TestBroker {
+    _dir: TempDir,
+    service: Arc<BrokerService>,
+    store: Arc<InMemoryStore>,
+    labeler: Arc<RecordingPodLabeler>,
+    clock: Arc<Mutex<OffsetDateTime>>,
+}
+
+impl TestBroker {
+    fn build(configure: impl FnOnce(&mut BrokerConfig)) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("spool")).expect("open spool");
+        let store = Arc::new(InMemoryStore::new());
+        let labeler = Arc::new(RecordingPodLabeler::new());
+        let mut cfg = BrokerConfig::new("test-deploy", TrustedKeyRing::new(), NodeKeyRing::new());
+        cfg.metrics_targets = BTreeMap::from([
+            ("app".to_owned(), vec![9090, 9100]),
+            ("db".to_owned(), vec![9187]),
+            ("cache".to_owned(), vec![9121]),
+        ]);
+        cfg.pod_labeler = Arc::clone(&labeler) as Arc<dyn keywarden_broker::PodLabeler>;
+        configure(&mut cfg);
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid timestamp");
+        let clock = Arc::new(Mutex::new(now));
+        let clock_ref = Arc::clone(&clock);
+        let signer = SignerClient::new(dir.path().join("unused-signer.sock"), 0);
+        let service = Arc::new(
+            BrokerService::with_clock(
+                cfg,
+                Arc::clone(&store) as Arc<dyn Store>,
+                signer,
+                spool,
+                Arc::new(move || *clock_ref.lock().unwrap_or_else(|e| e.into_inner())),
+            )
+            .expect("create broker service"),
+        );
+
+        Self {
+            _dir: dir,
+            service,
+            store,
+            labeler,
+            clock,
+        }
+    }
+
+    fn advance(&self, delta: Duration) {
+        let mut guard = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += delta;
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        *self.clock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Debug)]
+struct StaticSaVerifier {
+    expected_token: String,
+    pod_uid: String,
+    namespace: String,
+}
+
+impl ServiceAccountVerifier for StaticSaVerifier {
+    fn verify(&self, token: &str) -> Result<ServiceAccountClaims, BrokerError> {
+        if token != self.expected_token {
+            return Err(BrokerError::UnauthorizedPeer("invalid sa token".to_owned()));
+        }
+        Ok(ServiceAccountClaims {
+            pod_uid: self.pod_uid.clone(),
+            namespace: self.namespace.clone(),
+            pod_name: Some("verified-pod".to_owned()),
+        })
+    }
+}
+
+async fn agent_rpc(sock: &Path, req: &AgentRequest) -> AgentResponse {
+    let mut stream = UnixStream::connect(sock).await.expect("connect agent sock");
+    let mut bytes = serde_json::to_vec(req).expect("encode agent req");
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await.expect("write agent req");
+    stream.flush().await.expect("flush agent req");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.expect("read agent resp");
+    serde_json::from_str(line.trim()).expect("decode agent resp")
+}
+
+#[tokio::test]
+async fn metrics_scrape_happy_path_persists_grant_audit_and_label() {
+    let env = TestBroker::build(|_| {});
+    let peer = test_peer("pod-1", "agents");
+
+    let resp = env
+        .service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: None,
+                reason: "investigate latency spike".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("metrics scrape succeeds");
+
+    assert!(resp.grant_id.starts_with("grt-"));
+    assert_eq!(resp.target, "app");
+    assert_eq!(resp.ports, vec![9090, 9100]);
+    assert_eq!(resp.label_key, "keywarden.io/access-metrics-app");
+
+    // Verify grant persisted in store with kind = metrics-scrape and target in nodes.
+    let active = env
+        .store
+        .list_active_grants_for_pod("pod-1", env.now())
+        .await
+        .expect("list grants");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, resp.grant_id);
+    assert_eq!(active[0].kind, GrantKind::MetricsScrape);
+    assert_eq!(active[0].nodes, vec!["app".to_owned()]);
+    assert_eq!(active[0].state, GrantState::Active);
+    assert_eq!(active[0].expires_at, env.now() + Duration::minutes(15));
+
+    // Verify audit record persisted.
+    let audits = env.store.list_audits().await.expect("list audits");
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].kind, "metrics-scrape");
+    assert_eq!(audits[0].action, "issue");
+    assert_eq!(audits[0].pod.as_deref(), Some("pod-1"));
+    assert_eq!(audits[0].result, "ok");
+
+    // Verify label applied.
+    let labels = env.labeler.labels_for_pod("agents", "pod-1");
+    assert_eq!(
+        labels
+            .get("keywarden.io/access-metrics-app")
+            .map(String::as_str),
+        Some("granted")
+    );
+    assert_eq!(
+        env.labeler.ops(),
+        vec![LabelOp::Apply {
+            namespace: "agents".to_owned(),
+            pod_uid: "pod-1".to_owned(),
+            label_key: "keywarden.io/access-metrics-app".to_owned(),
+            label_value: "granted".to_owned(),
+        }]
+    );
+
+    // Verify broker request metric recorded.
+    let prom = env.service.metrics().render_prometheus(None);
+    assert!(
+        prom.contains(
+            r#"keywarden_request_duration_seconds_count{kind="broker",op="metrics_scrape"} 1"#
+        ),
+        "expected metrics_scrape latency counter in:\n{prom}"
+    );
+}
+
+#[tokio::test]
+async fn metrics_scrape_refuses_unknown_target_empty_reason_and_invalid_duration() {
+    let env = TestBroker::build(|cfg| {
+        cfg.metrics_max_minutes = 30;
+    });
+    let peer = test_peer("pod-1", "agents");
+
+    // Unknown target.
+    let err = env
+        .service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "unknown".to_owned(),
+                minutes: Some(10),
+                reason: "check metrics".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("unknown target must fail");
+    assert_eq!(err.code(), "invalid_request");
+
+    // Empty / whitespace reason.
+    let err = env
+        .service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(10),
+                reason: "   ".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("empty reason must fail");
+    assert_eq!(err.code(), "invalid_request");
+
+    // Reason longer than 256 chars.
+    let err = env
+        .service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(10),
+                reason: "a".repeat(257),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("overlong reason must fail");
+    assert_eq!(err.code(), "invalid_request");
+
+    // Duration 0.
+    let err = env
+        .service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(0),
+                reason: "check metrics".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("zero minutes must fail");
+    assert_eq!(err.code(), "invalid_request");
+
+    // Duration over cap.
+    let err = env
+        .service
+        .request_metrics_scrape(
+            peer,
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(31),
+                reason: "check metrics".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("minutes over cap must fail");
+    assert_eq!(err.code(), "invalid_request");
+
+    assert!(env.labeler.ops().is_empty(), "no labels applied on error");
+}
+
+#[tokio::test]
+async fn metrics_scrape_fails_closed_when_no_targets_configured() {
+    let env = TestBroker::build(|cfg| {
+        cfg.metrics_targets.clear();
+    });
+    let err = env
+        .service
+        .request_metrics_scrape(
+            test_peer("pod-1", "agents"),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(5),
+                reason: "check metrics".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("empty targets must fail closed");
+    assert_eq!(err.code(), "invalid_request");
+}
+
+#[tokio::test]
+async fn metrics_scrape_enforces_concurrent_target_cap_per_pod() {
+    let env = TestBroker::build(|cfg| {
+        cfg.metrics_max_targets = 2;
+    });
+    let pod1 = test_peer("pod-1", "agents");
+    let pod2 = test_peer("pod-2", "agents");
+
+    env.service
+        .request_metrics_scrape(
+            pod1.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(15),
+                reason: "scrape app".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("first target succeeds");
+
+    env.service
+        .request_metrics_scrape(
+            pod1.clone(),
+            MetricsScrapeRequest {
+                target: "db".to_owned(),
+                minutes: Some(15),
+                reason: "scrape db".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("second target succeeds");
+
+    // Third distinct target for pod-1 must be refused.
+    let err = env
+        .service
+        .request_metrics_scrape(
+            pod1.clone(),
+            MetricsScrapeRequest {
+                target: "cache".to_owned(),
+                minutes: Some(15),
+                reason: "scrape cache".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("third concurrent target must fail");
+    assert_eq!(err.code(), "grant_error");
+
+    // Different pod keeps its own concurrent target budget.
+    env.service
+        .request_metrics_scrape(
+            pod2,
+            MetricsScrapeRequest {
+                target: "cache".to_owned(),
+                minutes: Some(15),
+                reason: "scrape cache from pod-2".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("second pod unaffected");
+
+    // Revoking one target on pod-1 frees a slot.
+    env.service
+        .revoke_access(
+            pod1.clone(),
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: Some("app".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke app");
+
+    env.service
+        .request_metrics_scrape(
+            pod1,
+            MetricsScrapeRequest {
+                target: "cache".to_owned(),
+                minutes: Some(15),
+                reason: "scrape cache after revoke".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("slot freed after revoke");
+}
+
+#[tokio::test]
+async fn metrics_scrape_enforces_hourly_rate_limit_and_resets_after_one_hour() {
+    let env = TestBroker::build(|cfg| {
+        cfg.metrics_per_hour = 2;
+    });
+    let pod1 = test_peer("pod-1", "agents");
+
+    for i in 0..2 {
+        env.service
+            .request_metrics_scrape(
+                pod1.clone(),
+                MetricsScrapeRequest {
+                    target: "app".to_owned(),
+                    minutes: Some(5),
+                    reason: format!("scrape #{i}"),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("within hourly limit");
+    }
+
+    // Third request in the same hour is refused even after revoking active grants.
+    env.service
+        .revoke_access(
+            pod1.clone(),
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke");
+
+    let err = env
+        .service
+        .request_metrics_scrape(
+            pod1.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(5),
+                reason: "third in same hour".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("hourly cap must fail");
+    assert_eq!(err.code(), "grant_error");
+
+    // Advance clock past 1 hour: quota resets.
+    env.advance(Duration::minutes(61));
+    env.service
+        .request_metrics_scrape(
+            pod1,
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(5),
+                reason: "after window reset".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("succeeds after 1 hour");
+}
+
+#[tokio::test]
+async fn revoke_access_removes_only_revoked_target_label_and_preserves_other_labels() {
+    let env = TestBroker::build(|cfg| {
+        cfg.access_label_prefix = "example.io/access".to_owned();
+    });
+    let peer = test_peer("pod-coexist", "agents");
+
+    // Pre-existing unrelated pod label must never be removed.
+    env.labeler
+        .seed_label("agents", "pod-coexist", "app", "agent-worker");
+
+    env.service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(15),
+                reason: "check app".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("grant app");
+
+    env.service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "db".to_owned(),
+                minutes: Some(15),
+                reason: "check db".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("grant db");
+
+    // Revoke only "app": "db" and unrelated "app=agent-worker" must remain.
+    let revoked = env
+        .service
+        .revoke_access(
+            peer.clone(),
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: Some("app".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke app");
+    assert_eq!(revoked.revoked_count, 1);
+
+    let labels = env.labeler.labels_for_pod("agents", "pod-coexist");
+    assert_eq!(labels.get("app").map(String::as_str), Some("agent-worker"));
+    assert_eq!(
+        labels
+            .get("example.io/access-metrics-db")
+            .map(String::as_str),
+        Some("granted")
+    );
+    assert!(!labels.contains_key("example.io/access-metrics-app"));
+
+    // Revoke remaining metrics-scrape grants (target = None).
+    let revoked_all = env
+        .service
+        .revoke_access(
+            peer.clone(),
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke all remaining");
+    assert_eq!(revoked_all.revoked_count, 1);
+
+    let labels_after = env.labeler.labels_for_pod("agents", "pod-coexist");
+    assert_eq!(
+        labels_after.get("app").map(String::as_str),
+        Some("agent-worker")
+    );
+    assert!(!labels_after.contains_key("example.io/access-metrics-db"));
+
+    // Unknown access kind fails closed.
+    let err = env
+        .service
+        .revoke_access(
+            peer,
+            RevokeAccessRequest {
+                kind: "nonexistent-kind".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("unknown kind must fail");
+    assert_eq!(err.code(), "invalid_request");
+
+    let prom = env.service.metrics().render_prometheus(None);
+    assert!(
+        prom.contains(
+            r#"keywarden_request_duration_seconds_count{kind="broker",op="revoke_access"} 3"#
+        ),
+        "expected revoke_access latency counter in:\n{prom}"
+    );
+}
+
+#[tokio::test]
+async fn metrics_scrape_and_revoke_enforce_sa_verifier_when_configured() {
+    let env = TestBroker::build(|cfg| {
+        cfg.sa_verifier = Some(Arc::new(StaticSaVerifier {
+            expected_token: "valid-sa".to_owned(),
+            pod_uid: "pod-sa".to_owned(),
+            namespace: "verified-ns".to_owned(),
+        }));
+    });
+    let peer = PeerIdentity {
+        pid: 100,
+        uid: 1000,
+        gid: 1000,
+        pod_uid: "pod-sa".to_owned(),
+        namespace: None,
+        pod_name: None,
+    };
+
+    // Missing SA token refused.
+    let err = env
+        .service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(5),
+                reason: "check app".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("missing sa_token must fail");
+    assert_eq!(err.code(), "unauthorized_peer");
+
+    // Valid SA token succeeds and uses verified namespace for pod labeler.
+    env.service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(5),
+                reason: "check app".to_owned(),
+                sa_token: Some("valid-sa".to_owned()),
+            },
+        )
+        .await
+        .expect("valid sa_token succeeds");
+
+    let labels = env.labeler.labels_for_pod("verified-ns", "pod-sa");
+    assert_eq!(
+        labels
+            .get("keywarden.io/access-metrics-app")
+            .map(String::as_str),
+        Some("granted")
+    );
+
+    // Revoke without SA token refused.
+    let err = env
+        .service
+        .revoke_access(
+            peer.clone(),
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: Some("app".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("revoke without sa_token must fail");
+    assert_eq!(err.code(), "unauthorized_peer");
+
+    // Revoke with valid SA token removes label in verified namespace.
+    let resp = env
+        .service
+        .revoke_access(
+            peer,
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: Some("app".to_owned()),
+                sa_token: Some("valid-sa".to_owned()),
+            },
+        )
+        .await
+        .expect("revoke with sa_token succeeds");
+    assert_eq!(resp.revoked_count, 1);
+    assert!(env
+        .labeler
+        .labels_for_pod("verified-ns", "pod-sa")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn unix_socket_rpc_metrics_scrape_and_revoke_access_end_to_end() {
+    let env = TestBroker::build(|_| {});
+    env.labeler
+        .seed_label("agents", "pod-rpc-1", "unrelated", "keep-me");
+
+    let agent_cfg = AgentServerConfig::new(env._dir.path(), "b1");
+    let ready = Arc::new(AtomicBool::new(true));
+    let resolver = StaticPeerIdentityResolver::new("pod-rpc-1")
+        .with_metadata("agents", "worker-1")
+        .into_arc();
+    let server = AgentServer::bind(&agent_cfg, Arc::clone(&env.service), resolver, ready)
+        .expect("bind agent server");
+    let sock_path = server.pod_socket_path().to_path_buf();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    // 1. Request metrics-scrape over Unix socket.
+    let resp = agent_rpc(
+        &sock_path,
+        &AgentRequest::RequestMetricsScrape(MetricsScrapeRequest {
+            target: "app".to_owned(),
+            minutes: Some(10),
+            reason: "rpc integration check".to_owned(),
+            sa_token: None,
+        }),
+    )
+    .await;
+
+    let grant_id = match resp {
+        AgentResponse::RequestMetricsScrape { ok, metrics_scrape } => {
+            assert!(ok);
+            assert_eq!(metrics_scrape.target, "app");
+            assert_eq!(metrics_scrape.ports, vec![9090, 9100]);
+            assert_eq!(metrics_scrape.label_key, "keywarden.io/access-metrics-app");
+            metrics_scrape.grant_id
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(grant_id.starts_with("grt-"));
+    assert_eq!(
+        env.labeler
+            .labels_for_pod("agents", "pod-rpc-1")
+            .get("keywarden.io/access-metrics-app")
+            .map(String::as_str),
+        Some("granted")
+    );
+
+    // 2. Unknown target returns invalid_request error envelope.
+    let err_resp = agent_rpc(
+        &sock_path,
+        &AgentRequest::RequestMetricsScrape(MetricsScrapeRequest {
+            target: "missing".to_owned(),
+            minutes: None,
+            reason: "should fail".to_owned(),
+            sa_token: None,
+        }),
+    )
+    .await;
+    match err_resp {
+        AgentResponse::Error { ok, code, .. } => {
+            assert!(!ok);
+            assert_eq!(code, "invalid_request");
+        }
+        other => panic!("expected error response, got: {other:?}"),
+    }
+
+    // 3. Revoke access over Unix socket.
+    let revoke_resp = agent_rpc(
+        &sock_path,
+        &AgentRequest::RevokeAccess(RevokeAccessRequest {
+            kind: "metrics-scrape".to_owned(),
+            target: Some("app".to_owned()),
+            sa_token: None,
+        }),
+    )
+    .await;
+    match revoke_resp {
+        AgentResponse::RevokeAccess { ok, revoke_access } => {
+            assert!(ok);
+            assert_eq!(revoke_access.revoked_count, 1);
+        }
+        other => panic!("unexpected revoke_access response: {other:?}"),
+    }
+
+    let remaining = env.labeler.labels_for_pod("agents", "pod-rpc-1");
+    assert_eq!(
+        remaining.get("unrelated").map(String::as_str),
+        Some("keep-me")
+    );
+    assert!(!remaining.contains_key("keywarden.io/access-metrics-app"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    assert!(!sock_path.exists());
+}
