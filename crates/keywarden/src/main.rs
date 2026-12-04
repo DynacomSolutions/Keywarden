@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -9,10 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keywarden_broker::{
-    AgentServer, AgentServerConfig, BrokerConfig, BrokerService, InMemoryStore,
+    AgentServer, AgentServerConfig, BrokerConfig, BrokerService, DbGateClient, InMemoryStore,
     LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
     PostgresConfig, PostgresStore, RevokeSpool, ShadowServer, SignerClient, Store,
     TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
+};
+use keywarden_db_gate::{
+    parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
+    InMemoryDbBackend, PgDbBackend, PgDbConfig,
 };
 use keywarden_node::{
     run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
@@ -63,6 +67,7 @@ enum Role {
     Broker,
     Signer,
     Node,
+    DbGate,
 }
 
 impl Role {
@@ -71,13 +76,21 @@ impl Role {
             "broker" => Some(Self::Broker),
             "signer" => Some(Self::Signer),
             "node" => Some(Self::Node),
+            "db-gate" => Some(Self::DbGate),
             _ => None,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "Usage: keywarden <broker|signer|node> | --version | --help"
+    "Usage: keywarden <broker|signer|node|db-gate> | --version | --help"
+}
+
+fn db_gate_usage() -> &'static str {
+    "Usage: keywarden db-gate --socket <path> --allowed-uid <uid> \
+     --allowed-tenants <comma-list> [--minter-dsn <dsn>] [--ro-addr <host:port>] \
+     [--pg-ca-cert <path>] [--pg-disable-tls] [--gate-key-file <path>] \
+     [--in-memory-backend]\n     Env fallbacks: KEYWARDEN_DB_MINTER_URL, KEYWARDEN_DB_GATE_KEY"
 }
 
 fn signer_usage() -> &'static str {
@@ -92,6 +105,7 @@ fn broker_usage() -> &'static str {
      --issuer-keys <json> --node-keys <json> [--pod-uid <uid>] [--database-url <dsn>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--in-memory-store] [--migrate] \
      [--allowed-node-uid <uid>] [--shadow-socket <path> --allowed-shadow-uid <uid>] \
+     [--db-gate-socket <path> --db-gate-uid <uid>] \
      [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
@@ -335,6 +349,8 @@ struct BrokerCli {
     allowed_node_uid: u32,
     shadow_socket: Option<PathBuf>,
     allowed_shadow_uid: Option<u32>,
+    db_gate_socket: Option<PathBuf>,
+    db_gate_uid: Option<u32>,
     static_targets_path: Option<PathBuf>,
     metrics_targets: BTreeMap<String, Vec<u16>>,
     access_label_prefix: String,
@@ -396,6 +412,8 @@ where
     let mut allowed_node_uid: u32 = 0;
     let mut shadow_socket: Option<PathBuf> = None;
     let mut allowed_shadow_uid: Option<u32> = None;
+    let mut db_gate_socket: Option<PathBuf> = None;
+    let mut db_gate_uid: Option<u32> = None;
     let mut static_targets_path: Option<PathBuf> = None;
     let mut metrics_targets: BTreeMap<String, Vec<u16>> = BTreeMap::new();
     let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
@@ -457,6 +475,16 @@ where
                         .map_err(|_| format!("invalid --allowed-shadow-uid '{raw}'"))?,
                 );
             }
+            "--db-gate-socket" => {
+                db_gate_socket = Some(PathBuf::from(next_val("--db-gate-socket")?));
+            }
+            "--db-gate-uid" => {
+                let raw = next_val("--db-gate-uid")?;
+                db_gate_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --db-gate-uid '{raw}'"))?,
+                );
+            }
             "--max-grant-minutes" => {
                 let raw = next_val("--max-grant-minutes")?;
                 max_grant_minutes = raw
@@ -507,6 +535,12 @@ where
     if shadow_socket.is_some() && allowed_shadow_uid.is_none() {
         return Err("--shadow-socket requires --allowed-shadow-uid".to_owned());
     }
+    if db_gate_socket.is_some() && db_gate_uid.is_none() {
+        return Err("--db-gate-socket requires --db-gate-uid".to_owned());
+    }
+    if db_gate_uid.is_some() && db_gate_socket.is_none() {
+        return Err("--db-gate-uid requires --db-gate-socket".to_owned());
+    }
 
     Ok(BrokerParse::Run(Box::new(BrokerCli {
         socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
@@ -527,6 +561,8 @@ where
         allowed_node_uid,
         shadow_socket,
         allowed_shadow_uid,
+        db_gate_socket,
+        db_gate_uid,
         static_targets_path,
         metrics_targets,
         access_label_prefix,
@@ -587,6 +623,8 @@ where
         allowed_node_uid,
         shadow_socket,
         allowed_shadow_uid,
+        db_gate_socket,
+        db_gate_uid,
         static_targets_path,
         metrics_targets,
         access_label_prefix,
@@ -612,6 +650,9 @@ where
     broker_cfg.max_window_minutes = max_window_minutes;
     broker_cfg.metrics_targets = metrics_targets;
     broker_cfg.access_label_prefix = access_label_prefix;
+    if let (Some(sock), Some(uid)) = (db_gate_socket, db_gate_uid) {
+        broker_cfg.db_gate = Some(Arc::new(DbGateClient::new(sock, uid)));
+    }
     if let Some(p) = &static_targets_path {
         broker_cfg.static_targets = StaticTargets::from_json_file(p).map_err(|e| e.to_string())?;
     }
@@ -777,6 +818,206 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+/// Parsed `keywarden db-gate` command line.
+#[derive(Debug)]
+struct DbGateCli {
+    socket_path: PathBuf,
+    allowed_uid: u32,
+    allowed_tenants: BTreeSet<String>,
+    minter_dsn: Option<String>,
+    ro_addr: Option<String>,
+    pg_ca_cert: Option<PathBuf>,
+    pg_disable_tls: bool,
+    gate_key_file: Option<PathBuf>,
+    gate_key_env: Option<String>,
+    in_memory_backend: bool,
+}
+
+#[derive(Debug)]
+enum DbGateParse {
+    Help,
+    Run(Box<DbGateCli>),
+}
+
+fn parse_allowed_tenants_csv(raw: &str) -> Result<BTreeSet<String>, String> {
+    let mut tenants = BTreeSet::new();
+    for part in raw.split(',') {
+        let tenant = part.trim();
+        if tenant.is_empty() {
+            return Err("invalid --allowed-tenants: empty tenant entry".to_owned());
+        }
+        validate_tenant(tenant)
+            .map_err(|e| format!("invalid --allowed-tenants entry '{tenant}': {e}"))?;
+        tenants.insert(tenant.to_owned());
+    }
+    if tenants.is_empty() {
+        return Err("--allowed-tenants must contain at least one tenant".to_owned());
+    }
+    Ok(tenants)
+}
+
+fn parse_db_gate_args<I, S>(
+    args: I,
+    env_minter_dsn: Option<String>,
+    env_gate_key: Option<String>,
+) -> Result<DbGateParse, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut socket_path: Option<PathBuf> = None;
+    let mut allowed_uid: Option<u32> = None;
+    let mut allowed_tenants: Option<BTreeSet<String>> = None;
+    let mut minter_dsn: Option<String> = env_minter_dsn.filter(|v| !v.is_empty());
+    let mut ro_addr: Option<String> = None;
+    let mut pg_ca_cert: Option<PathBuf> = None;
+    let mut pg_disable_tls = false;
+    let mut gate_key_file: Option<PathBuf> = None;
+    let gate_key_env: Option<String> = env_gate_key.filter(|v| !v.is_empty());
+    let mut in_memory_backend = false;
+
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let mut next_val = |flag: &str| -> Result<String, String> {
+            iter.next()
+                .map(|v| v.as_ref().to_owned())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg.as_ref() {
+            "--socket" => socket_path = Some(PathBuf::from(next_val("--socket")?)),
+            "--allowed-uid" => {
+                let raw = next_val("--allowed-uid")?;
+                allowed_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --allowed-uid '{raw}'"))?,
+                );
+            }
+            "--allowed-tenants" => {
+                let raw = next_val("--allowed-tenants")?;
+                allowed_tenants = Some(parse_allowed_tenants_csv(&raw)?);
+            }
+            "--minter-dsn" => minter_dsn = Some(next_val("--minter-dsn")?),
+            "--ro-addr" => {
+                let raw = next_val("--ro-addr")?;
+                parse_ro_addr(&raw).map_err(|e| format!("invalid --ro-addr '{raw}': {e}"))?;
+                ro_addr = Some(raw);
+            }
+            "--pg-ca-cert" => pg_ca_cert = Some(PathBuf::from(next_val("--pg-ca-cert")?)),
+            "--pg-disable-tls" => pg_disable_tls = true,
+            "--gate-key-file" => gate_key_file = Some(PathBuf::from(next_val("--gate-key-file")?)),
+            "--in-memory-backend" => in_memory_backend = true,
+            "--help" | "-h" => return Ok(DbGateParse::Help),
+            other => {
+                return Err(format!(
+                    "unknown db-gate flag '{other}'\n{}",
+                    db_gate_usage()
+                ));
+            }
+        }
+    }
+
+    let socket_path = socket_path.ok_or_else(|| "missing --socket".to_owned())?;
+    let allowed_uid = allowed_uid.ok_or_else(|| "missing --allowed-uid".to_owned())?;
+    let allowed_tenants = allowed_tenants.ok_or_else(|| "missing --allowed-tenants".to_owned())?;
+
+    if gate_key_file.is_none() && gate_key_env.is_none() {
+        return Err("missing --gate-key-file (or KEYWARDEN_DB_GATE_KEY)".to_owned());
+    }
+
+    if !in_memory_backend {
+        if minter_dsn.as_deref().is_none_or(str::is_empty) {
+            return Err(
+                "missing --minter-dsn (or KEYWARDEN_DB_MINTER_URL, or --in-memory-backend)"
+                    .to_owned(),
+            );
+        }
+        if ro_addr.as_deref().is_none_or(str::is_empty) {
+            return Err("missing --ro-addr (or --in-memory-backend)".to_owned());
+        }
+        if !pg_disable_tls && pg_ca_cert.is_none() {
+            return Err(
+                "missing --pg-ca-cert for TLS verify-full (or pass --pg-disable-tls)".to_owned(),
+            );
+        }
+    }
+
+    Ok(DbGateParse::Run(Box::new(DbGateCli {
+        socket_path,
+        allowed_uid,
+        allowed_tenants,
+        minter_dsn,
+        ro_addr,
+        pg_ca_cert,
+        pg_disable_tls,
+        gate_key_file,
+        gate_key_env,
+        in_memory_backend,
+    })))
+}
+
+fn run_db_gate<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cli = match parse_db_gate_args(
+        args,
+        env::var("KEYWARDEN_DB_MINTER_URL").ok(),
+        env::var("KEYWARDEN_DB_GATE_KEY").ok(),
+    )? {
+        DbGateParse::Help => return Ok(db_gate_usage().to_owned()),
+        DbGateParse::Run(cli) => *cli,
+    };
+
+    let key_bytes = match (cli.gate_key_file, cli.gate_key_env) {
+        (Some(path), _) => fs::read(&path)
+            .map_err(|e| format!("failed to read --gate-key-file '{}': {e}", path.display()))?,
+        (None, Some(val)) => val.into_bytes(),
+        (None, None) => {
+            return Err("missing --gate-key-file (or KEYWARDEN_DB_GATE_KEY)".to_owned());
+        }
+    };
+    let gate_key = GateKey::new(key_bytes).map_err(|e| e.to_string())?;
+
+    let backend: Arc<dyn DbBackend> = if cli.in_memory_backend {
+        Arc::new(InMemoryDbBackend::new())
+    } else {
+        let dsn = cli
+            .minter_dsn
+            .ok_or_else(|| "missing --minter-dsn (or KEYWARDEN_DB_MINTER_URL)".to_owned())?;
+        let ro_addr = cli.ro_addr.ok_or_else(|| "missing --ro-addr".to_owned())?;
+        let pg_cfg = if cli.pg_disable_tls {
+            PgDbConfig::without_tls(dsn, ro_addr)
+        } else {
+            let ca = cli.pg_ca_cert.ok_or_else(|| {
+                "missing --pg-ca-cert for TLS verify-full (or pass --pg-disable-tls)".to_owned()
+            })?;
+            PgDbConfig::verify_full(dsn, ro_addr, ca)
+        };
+        Arc::new(PgDbBackend::new(pg_cfg).map_err(|e| e.to_string())?)
+    };
+
+    let cfg = DbGateConfig::new(cli.allowed_tenants);
+    let service = Arc::new(DbGateService::new(cfg, gate_key, backend).map_err(|e| e.to_string())?);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let server = DbGateServer::bind(cli.socket_path, cli.allowed_uid, service)
+            .map_err(|e| e.to_string())?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+        server.serve(shutdown_rx).await.map_err(|e| e.to_string())?;
+        Ok(String::new())
+    })
+}
+
 fn run<I, S>(mut args: I) -> Result<String, String>
 where
     I: Iterator<Item = S>,
@@ -793,6 +1034,7 @@ where
             Some(Role::Broker) => run_broker(args),
             Some(Role::Signer) => run_signer(args),
             Some(Role::Node) => run_node(args),
+            Some(Role::DbGate) => run_db_gate(args),
             None => Err(format!("unknown role '{other}'\n{}", usage())),
         },
     }
@@ -967,10 +1209,192 @@ mod tests {
     }
 
     #[test]
+    fn broker_db_gate_flags_are_validated() {
+        let cli = parse_run(&[]).expect("parse without db-gate flags");
+        assert!(cli.db_gate_socket.is_none());
+        assert!(cli.db_gate_uid.is_none());
+
+        assert!(
+            parse_run(&["--db-gate-socket", "/run/db-gate.sock"]).is_err(),
+            "db-gate socket without uid must fail closed"
+        );
+        assert!(
+            parse_run(&["--db-gate-uid", "2000"]).is_err(),
+            "db-gate uid without socket must fail closed"
+        );
+
+        let cli = parse_run(&[
+            "--db-gate-socket",
+            "/run/db-gate.sock",
+            "--db-gate-uid",
+            "2000",
+        ])
+        .expect("parse with db-gate flags");
+        assert_eq!(cli.db_gate_socket, Some(PathBuf::from("/run/db-gate.sock")));
+        assert_eq!(cli.db_gate_uid, Some(2000));
+
+        let help = run(["keywarden", "broker", "--help"].into_iter()).expect("help");
+        assert!(help.contains("--db-gate-socket"));
+        assert!(help.contains("--db-gate-uid"));
+    }
+
+    #[test]
+    fn db_gate_cli_flags_and_env_fallbacks_are_validated() {
+        // Valid PostgreSQL verify-full configuration.
+        let parsed = parse_db_gate_args(
+            [
+                "--socket",
+                "/run/db-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--allowed-tenants",
+                "billing, analytics",
+                "--minter-dsn",
+                "postgres://minter:pw@127.0.0.1:5432/postgres",
+                "--ro-addr",
+                "127.0.0.1:5432",
+                "--pg-ca-cert",
+                "/etc/ssl/ca.pem",
+                "--gate-key-file",
+                "/etc/keywarden/gate.key",
+            ]
+            .into_iter(),
+            None,
+            None,
+        )
+        .expect("parse valid db-gate args");
+        let DbGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.socket_path, PathBuf::from("/run/db-gate.sock"));
+        assert_eq!(cli.allowed_uid, 1000);
+        assert_eq!(
+            cli.allowed_tenants,
+            BTreeSet::from(["analytics".to_owned(), "billing".to_owned()])
+        );
+        assert!(!cli.pg_disable_tls);
+        assert!(!cli.in_memory_backend);
+
+        // Valid in-memory backend with env gate key fallback.
+        let parsed = parse_db_gate_args(
+            [
+                "--socket",
+                "/run/db-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--allowed-tenants",
+                "billing",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+            None,
+            Some("secret-key".to_owned()),
+        )
+        .expect("parse in-memory db-gate args");
+        let DbGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(cli.in_memory_backend);
+        assert_eq!(cli.gate_key_env.as_deref(), Some("secret-key"));
+
+        // Env fallback for minter DSN with --pg-disable-tls.
+        let parsed = parse_db_gate_args(
+            [
+                "--socket",
+                "/run/db-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--allowed-tenants",
+                "billing",
+                "--ro-addr",
+                "127.0.0.1:5432",
+                "--pg-disable-tls",
+                "--gate-key-file",
+                "/etc/keywarden/gate.key",
+            ]
+            .into_iter(),
+            Some("postgres://minter:pw@127.0.0.1:5432/postgres".to_owned()),
+            None,
+        )
+        .expect("parse env minter dsn");
+        assert!(matches!(parsed, DbGateParse::Run(_)));
+
+        // Missing required flags fail closed.
+        assert!(parse_db_gate_args(["--allowed-uid", "1000"].into_iter(), None, None).is_err());
+        assert!(parse_db_gate_args(
+            [
+                "--socket",
+                "/run/db-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--allowed-tenants",
+                "",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+            None,
+            Some("k".to_owned()),
+        )
+        .is_err());
+        assert!(parse_db_gate_args(
+            [
+                "--socket",
+                "/run/db-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--allowed-tenants",
+                "BAD_TENANT",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+            None,
+            Some("k".to_owned()),
+        )
+        .is_err());
+        assert!(parse_db_gate_args(
+            [
+                "--socket",
+                "/run/db-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--allowed-tenants",
+                "billing",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+            None,
+            None,
+        )
+        .is_err());
+        // Missing CA cert without --pg-disable-tls fails closed.
+        assert!(parse_db_gate_args(
+            [
+                "--socket",
+                "/run/db-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--allowed-tenants",
+                "billing",
+                "--minter-dsn",
+                "postgres://minter:pw@127.0.0.1:5432/postgres",
+                "--ro-addr",
+                "127.0.0.1:5432",
+                "--gate-key-file",
+                "/etc/keywarden/gate.key",
+            ]
+            .into_iter(),
+            None,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn parses_known_roles() {
         assert_eq!(Role::parse("broker"), Some(Role::Broker));
         assert_eq!(Role::parse("signer"), Some(Role::Signer));
         assert_eq!(Role::parse("node"), Some(Role::Node));
+        assert_eq!(Role::parse("db-gate"), Some(Role::DbGate));
         assert_eq!(Role::parse("other"), None);
     }
 
@@ -981,7 +1405,7 @@ mod tests {
             .starts_with("keywarden "));
         assert!(run(["keywarden", "--help"].into_iter())
             .expect("help succeeds")
-            .contains("broker|signer|node"));
+            .contains("broker|signer|node|db-gate"));
         assert!(run(["keywarden", "signer", "--help"].into_iter())
             .expect("signer help succeeds")
             .contains("--socket"));
@@ -991,6 +1415,9 @@ mod tests {
         assert!(run(["keywarden", "node", "--help"].into_iter())
             .expect("node help succeeds")
             .contains("principals"));
+        assert!(run(["keywarden", "db-gate", "--help"].into_iter())
+            .expect("db-gate help succeeds")
+            .contains("--allowed-tenants"));
     }
 
     #[test]

@@ -227,7 +227,7 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&manifest_str).expect("manifest is valid JSON");
         assert_eq!(parsed["card_version"], 1);
-        assert_eq!(parsed["tools"].as_array().expect("tools array").len(), 4);
+        assert_eq!(parsed["tools"].as_array().expect("tools array").len(), 8);
     }
 
     #[test]

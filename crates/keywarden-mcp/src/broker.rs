@@ -17,7 +17,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 pub const DEFAULT_SOCKET_PATH: &str = "/run/keywarden/keywarden.sock";
 
 /// Maximum line size (in bytes) accepted from the broker Unix socket.
-const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default socket read and write timeout for broker RPC calls.
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
@@ -495,6 +495,86 @@ pub struct ApprovalDecisionResult {
     pub grant: Option<ActiveGrant>,
 }
 
+/// Request payload for `request_metrics_scrape` over the broker Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsScrapeRequest {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `request_metrics_scrape`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsScrapeResult {
+    pub grant_id: String,
+    pub target: String,
+    pub ports: Vec<u16>,
+    pub expires_at: String,
+    pub label_key: String,
+}
+
+/// Request payload for `request_db_read` over the broker Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbReadRequest {
+    pub session: String,
+    pub tenant: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `request_db_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbReadResult {
+    pub grant_id: String,
+    pub tenant: String,
+    pub role: String,
+    pub group: String,
+    pub expires_at: String,
+}
+
+/// Request payload for `query_db_read` over the broker Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbReadQueryRequest {
+    pub tenant: String,
+    pub sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `query_db_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbReadQueryResult {
+    #[serde(default)]
+    pub columns: Vec<String>,
+    pub rows: Vec<serde_json::Value>,
+    pub truncated: bool,
+    pub bytes: usize,
+}
+
+/// Request payload for `revoke_access` over the broker Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeAccessRequest {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_token: Option<String>,
+}
+
+/// Response payload for `revoke_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAccessResult {
+    pub revoked_count: usize,
+}
+
 /// Errors returned by a [`BrokerClient`] implementation.
 #[derive(Debug, Error)]
 pub enum BrokerError {
@@ -538,6 +618,21 @@ pub trait BrokerClient: Send + Sync + fmt::Debug {
     /// Denies a pending request.
     fn deny_pending(&self, req: &DenyPendingRequest)
         -> Result<ApprovalDecisionResult, BrokerError>;
+
+    /// Requests auto-approved `metrics-scrape` access for a target.
+    fn request_metrics_scrape(
+        &self,
+        req: &MetricsScrapeRequest,
+    ) -> Result<MetricsScrapeResult, BrokerError>;
+
+    /// Requests owner-approved `db-read` access for a tenant database.
+    fn request_db_read(&self, req: &DbReadRequest) -> Result<DbReadResult, BrokerError>;
+
+    /// Runs a read-only SQL query under an active `db-read` grant.
+    fn query_db_read(&self, req: &DbReadQueryRequest) -> Result<DbReadQueryResult, BrokerError>;
+
+    /// Revokes active access grants for a specific kind and optional target.
+    fn revoke_access(&self, req: &RevokeAccessRequest) -> Result<RevokeAccessResult, BrokerError>;
 }
 
 /// Line-delimited JSON RPC client talking to the local Keywarden broker Unix socket.
@@ -646,6 +741,104 @@ impl UnixSocketBrokerClient {
             ))
         }
     }
+
+    fn call_agent_op<R>(
+        &self,
+        op: &str,
+        body: serde_json::Value,
+        field: &str,
+    ) -> Result<R, BrokerError>
+    where
+        R: for<'de> Deserialize<'de>,
+    {
+        let mut obj = match body {
+            serde_json::Value::Object(map) => map,
+            _ => {
+                return Err(BrokerError::Protocol(
+                    "agent RPC body must serialize to a JSON object".to_owned(),
+                ));
+            }
+        };
+        obj.insert("op".to_owned(), serde_json::Value::String(op.to_owned()));
+        let payload = serde_json::to_vec(&serde_json::Value::Object(obj))
+            .map_err(|e| BrokerError::Protocol(format!("failed to serialize RPC request: {e}")))?;
+
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+            BrokerError::Transport(format!(
+                "failed to connect to broker socket {}: {e}",
+                self.socket_path.display()
+            ))
+        })?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|e| BrokerError::Transport(format!("failed to set read timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|e| BrokerError::Transport(format!("failed to set write timeout: {e}")))?;
+
+        stream
+            .write_all(&payload)
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush())
+            .map_err(|e| BrokerError::Transport(format!("failed to write RPC request: {e}")))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        let bytes_read = read_bounded_line(&mut reader, &mut line, MAX_RPC_LINE_BYTES)?;
+        if bytes_read == 0 {
+            return Err(BrokerError::Transport(
+                "broker closed connection before sending a response".to_owned(),
+            ));
+        }
+
+        let raw: serde_json::Value = serde_json::from_slice(&line)
+            .map_err(|e| BrokerError::Protocol(format!("invalid broker RPC response JSON: {e}")))?;
+        let ok = raw
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                BrokerError::Protocol("broker response missing boolean 'ok'".to_owned())
+            })?;
+        if ok {
+            let value = raw
+                .get(field)
+                .or_else(|| raw.get("result"))
+                .cloned()
+                .ok_or_else(|| {
+                    BrokerError::Protocol(format!("broker response had ok=true without '{field}'"))
+                })?;
+            serde_json::from_value(value).map_err(|e| {
+                BrokerError::Protocol(format!("invalid broker '{field}' payload: {e}"))
+            })
+        } else {
+            let code = raw
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    raw.get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .unwrap_or("broker_error")
+                .to_owned();
+            let message = raw
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    raw.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .unwrap_or("broker rejected request")
+                .to_owned();
+            match code.as_str() {
+                "invalid_request" => Err(BrokerError::InvalidRequest(message)),
+                "not_found" => Err(BrokerError::NotFound(message)),
+                "conflict" => Err(BrokerError::Conflict(message)),
+                _ => Err(BrokerError::Remote { code, message }),
+            }
+        }
+    }
 }
 
 impl BrokerClient for UnixSocketBrokerClient {
@@ -698,6 +891,73 @@ impl BrokerClient for UnixSocketBrokerClient {
     ) -> Result<ApprovalDecisionResult, BrokerError> {
         validate_deny_request(req)?;
         self.call("deny_pending", req)
+    }
+
+    fn request_metrics_scrape(
+        &self,
+        req: &MetricsScrapeRequest,
+    ) -> Result<MetricsScrapeResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.target) {
+            return Err(BrokerError::InvalidRequest(
+                "target must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if !is_non_empty_trimmed(&req.reason) {
+            return Err(BrokerError::InvalidRequest(
+                "reason must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        let body = serde_json::to_value(req)
+            .map_err(|e| BrokerError::Protocol(format!("encode metrics_scrape: {e}")))?;
+        self.call_agent_op("request_metrics_scrape", body, "metrics_scrape")
+    }
+
+    fn request_db_read(&self, req: &DbReadRequest) -> Result<DbReadResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.session) {
+            return Err(BrokerError::InvalidRequest(
+                "session must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if !is_non_empty_trimmed(&req.tenant) {
+            return Err(BrokerError::InvalidRequest(
+                "tenant must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if !is_non_empty_trimmed(&req.token) {
+            return Err(BrokerError::InvalidRequest(
+                "token must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        let body = serde_json::to_value(req)
+            .map_err(|e| BrokerError::Protocol(format!("encode request_db_read: {e}")))?;
+        self.call_agent_op("request_db_read", body, "db_read")
+    }
+
+    fn query_db_read(&self, req: &DbReadQueryRequest) -> Result<DbReadQueryResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.tenant) {
+            return Err(BrokerError::InvalidRequest(
+                "tenant must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.sql.trim().is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "sql must not be empty".to_owned(),
+            ));
+        }
+        let body = serde_json::to_value(req)
+            .map_err(|e| BrokerError::Protocol(format!("encode query_db_read: {e}")))?;
+        self.call_agent_op("query_db_read", body, "query")
+    }
+
+    fn revoke_access(&self, req: &RevokeAccessRequest) -> Result<RevokeAccessResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.kind) {
+            return Err(BrokerError::InvalidRequest(
+                "kind must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        let body = serde_json::to_value(req)
+            .map_err(|e| BrokerError::Protocol(format!("encode revoke_access: {e}")))?;
+        self.call_agent_op("revoke_access", body, "revoke_access")
     }
 }
 
@@ -1085,6 +1345,174 @@ impl BrokerClient for InMemoryBrokerClient {
             request: updated,
             grant: None,
         })
+    }
+
+    fn request_metrics_scrape(
+        &self,
+        req: &MetricsScrapeRequest,
+    ) -> Result<MetricsScrapeResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.target) {
+            return Err(BrokerError::InvalidRequest(
+                "target must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if !is_non_empty_trimmed(&req.reason) {
+            return Err(BrokerError::InvalidRequest(
+                "reason must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        let minutes = req.minutes.unwrap_or(15);
+        if minutes == 0 || minutes > DEFAULT_MAX_GRANT_MINUTES {
+            return Err(BrokerError::InvalidRequest(format!(
+                "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
+            )));
+        }
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        if guard.db_down {
+            return Err(BrokerError::Remote {
+                code: "unavailable".to_owned(),
+                message: "database unavailable; new grants fail closed".to_owned(),
+            });
+        }
+        let pod = guard.default_pod.clone();
+        let grant = Self::mint_grant(
+            &mut guard,
+            MintGrantParams {
+                kind: AccessKind::MetricsScrape,
+                pod,
+                session: req.target.clone(),
+                target: AccessTarget {
+                    namespace: Some(req.target.clone()),
+                    ..AccessTarget::default()
+                },
+                minutes,
+                issuer: "broker".to_owned(),
+                approver: "auto".to_owned(),
+            },
+        )?;
+        Ok(MetricsScrapeResult {
+            grant_id: grant.grant_id,
+            target: req.target.clone(),
+            ports: vec![9090],
+            expires_at: grant.expires_at,
+            label_key: format!("keywarden.io/access-metrics-{}", req.target),
+        })
+    }
+
+    fn request_db_read(&self, req: &DbReadRequest) -> Result<DbReadResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.session) {
+            return Err(BrokerError::InvalidRequest(
+                "session must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if !is_non_empty_trimmed(&req.tenant) {
+            return Err(BrokerError::InvalidRequest(
+                "tenant must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if !is_non_empty_trimmed(&req.token) {
+            return Err(BrokerError::InvalidRequest(
+                "token must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        if guard.db_down {
+            return Err(BrokerError::Remote {
+                code: "unavailable".to_owned(),
+                message: "database unavailable; new grants fail closed".to_owned(),
+            });
+        }
+        let pod = guard.default_pod.clone();
+        let grant = Self::mint_grant(
+            &mut guard,
+            MintGrantParams {
+                kind: AccessKind::DbRead,
+                pod,
+                session: req.session.clone(),
+                target: AccessTarget {
+                    tenant: Some(req.tenant.clone()),
+                    ..AccessTarget::default()
+                },
+                minutes: 15,
+                issuer: "approval-service".to_owned(),
+                approver: "owner".to_owned(),
+            },
+        )?;
+        Ok(DbReadResult {
+            grant_id: grant.grant_id,
+            tenant: req.tenant.clone(),
+            role: format!("agro_0000000000_{}", req.tenant),
+            group: format!("agent_ro_{}", req.tenant),
+            expires_at: grant.expires_at,
+        })
+    }
+
+    fn query_db_read(&self, req: &DbReadQueryRequest) -> Result<DbReadQueryResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.tenant) {
+            return Err(BrokerError::InvalidRequest(
+                "tenant must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.sql.trim().is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "sql must not be empty".to_owned(),
+            ));
+        }
+        let guard = self.state.lock().expect("in-memory broker lock poisoned");
+        let has_grant = guard.grants.iter().any(|g| {
+            g.kind == AccessKind::DbRead && g.target.tenant.as_deref() == Some(&req.tenant)
+        });
+        if !has_grant {
+            return Err(BrokerError::Remote {
+                code: "grant_error".to_owned(),
+                message: format!("no active db-read grant for tenant '{}'", req.tenant),
+            });
+        }
+        let rows = vec![serde_json::json!({ "ok": 1 })];
+        let bytes = serde_json::to_vec(&rows).map(|v| v.len()).unwrap_or(0);
+        Ok(DbReadQueryResult {
+            columns: vec!["ok".to_owned()],
+            rows,
+            truncated: false,
+            bytes,
+        })
+    }
+
+    fn revoke_access(&self, req: &RevokeAccessRequest) -> Result<RevokeAccessResult, BrokerError> {
+        if !is_non_empty_trimmed(&req.kind) {
+            return Err(BrokerError::InvalidRequest(
+                "kind must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        let target_kind = AccessKind::ALL
+            .iter()
+            .copied()
+            .find(|k| k.as_str() == req.kind)
+            .ok_or_else(|| {
+                BrokerError::InvalidRequest(format!("unknown access kind '{}'", req.kind))
+            })?;
+        let mut guard = self.state.lock().expect("in-memory broker lock poisoned");
+        let mut revoked_count = 0usize;
+        let mut kept = Vec::with_capacity(guard.grants.len());
+        for grant in guard.grants.drain(..) {
+            let matches_kind = grant.kind == target_kind;
+            let matches_target = req.target.as_deref().is_none_or(|t| {
+                grant.target.tenant.as_deref() == Some(t)
+                    || grant.target.namespace.as_deref() == Some(t)
+                    || grant
+                        .target
+                        .nodes
+                        .as_ref()
+                        .is_some_and(|n| n.iter().any(|x| x == t))
+            });
+            if matches_kind && matches_target {
+                revoked_count += 1;
+            } else {
+                kept.push(grant);
+            }
+        }
+        guard.grants = kept;
+        Ok(RevokeAccessResult { revoked_count })
     }
 }
 

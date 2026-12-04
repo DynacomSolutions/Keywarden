@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 keywarden-broker = { path = "../keywarden-broker" }
+keywarden-db-gate = { path = "../keywarden-db-gate" }
 keywarden-node = { path = "../keywarden-node" }
 keywarden-signer = { path = "../keywarden-signer" }
 keywarden-token = { path = "../keywarden-token" }

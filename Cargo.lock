@@ -713,6 +713,7 @@ name = "keywarden"
 version = "0.1.0"
 dependencies = [
  "keywarden-broker",
+ "keywarden-db-gate",
  "keywarden-node",
  "keywarden-signer",
  "keywarden-token",
@@ -729,6 +730,7 @@ dependencies = [
  "async-trait",
  "ed25519-dalek",
  "hex",
+ "keywarden-db-gate",
  "keywarden-signer",
  "keywarden-token",
  "nix",

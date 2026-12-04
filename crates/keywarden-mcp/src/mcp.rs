@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::broker::{
-    AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, BrokerClient, RevokeRequest,
+    AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, BrokerClient,
+    DbReadQueryRequest, DbReadRequest, MetricsScrapeRequest, RevokeAccessRequest, RevokeRequest,
 };
 use crate::cards::{ApprovalCard, RequestCard, RevokeCard, StatusCard, CARD_VERSION};
 use crate::metrics::Metrics;
@@ -303,6 +304,12 @@ impl McpServer {
             "keywarden_status" => self.call_keywarden_status(id, args, started),
             "keywarden_revoke" => self.call_keywarden_revoke(id, args, started),
             "keywarden_approval_card" => self.call_keywarden_approval_card(id, args, started),
+            "keywarden_request_metrics_scrape" => {
+                self.call_request_metrics_scrape(id, args, started)
+            }
+            "keywarden_request_db_read" => self.call_request_db_read(id, args, started),
+            "keywarden_query_db_read" => self.call_query_db_read(id, args, started),
+            "keywarden_revoke_access" => self.call_revoke_access(id, args, started),
             other => {
                 self.metrics.record_mcp_tool_call(
                     "unknown",
@@ -570,9 +577,198 @@ impl McpServer {
             }
         }
     }
+
+    fn call_request_metrics_scrape(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: MetricsScrapeRequest = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_metrics_scrape",
+                    "metrics-scrape",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_request_metrics_scrape: {e}"),
+                );
+            }
+        };
+
+        match self.broker.request_metrics_scrape(&parsed) {
+            Ok(res) => {
+                let md = format!(
+                    "### Metrics Scrape Granted\n- Grant: `{}`\n- Target: `{}`\n- Ports: `{:?}`\n- Expires: `{}`\n- Label: `{}`\n",
+                    res.grant_id, res.target, res.ports, res.expires_at, res.label_key
+                );
+                let payload = serde_json::to_value(&res).expect("MetricsScrapeResult serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_metrics_scrape",
+                    "metrics-scrape",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, payload)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_metrics_scrape",
+                    "metrics-scrape",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
+
+    fn call_request_db_read(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: DbReadRequest = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_db_read",
+                    "db-read",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_request_db_read: {e}"),
+                );
+            }
+        };
+
+        match self.broker.request_db_read(&parsed) {
+            Ok(res) => {
+                let md = format!(
+                    "### Database Read Granted\n- Grant: `{}`\n- Tenant: `{}`\n- Role: `{}`\n- Group: `{}`\n- Expires: `{}`\n",
+                    res.grant_id, res.tenant, res.role, res.group, res.expires_at
+                );
+                let payload = serde_json::to_value(&res).expect("DbReadResult serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_db_read",
+                    "db-read",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, payload)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_db_read",
+                    "db-read",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
+
+    fn call_query_db_read(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: DbReadQueryRequest = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_query_db_read",
+                    "db-read",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_query_db_read: {e}"),
+                );
+            }
+        };
+
+        match self.broker.query_db_read(&parsed) {
+            Ok(res) => {
+                let md = format!(
+                    "### Database Read Query Result\n- Rows: {}\n- Bytes: {}\n- Truncated: {}\n",
+                    res.rows.len(),
+                    res.bytes,
+                    res.truncated
+                );
+                let payload = serde_json::to_value(&res).expect("DbReadQueryResult serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_query_db_read",
+                    "db-read",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, payload)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_query_db_read",
+                    "db-read",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
+
+    fn call_revoke_access(&self, id: Value, args: Value, started: Instant) -> Value {
+        let kind_label = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|raw| {
+                AccessKind::ALL
+                    .iter()
+                    .map(|k| k.as_str())
+                    .find(|&known| known == raw)
+            })
+            .unwrap_or("invalid");
+
+        let parsed: RevokeAccessRequest = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_revoke_access",
+                    kind_label,
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_revoke_access: {e}"),
+                );
+            }
+        };
+
+        match self.broker.revoke_access(&parsed) {
+            Ok(res) => {
+                let md = format!(
+                    "### Access Revoked\n- Kind: `{}`\n- Revoked grants: {}\n",
+                    parsed.kind, res.revoked_count
+                );
+                let payload = serde_json::to_value(&res).expect("RevokeAccessResult serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_revoke_access",
+                    kind_label,
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, payload)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_revoke_access",
+                    kind_label,
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
 }
 
-/// Returns the strict JSON Schema definitions for all 4 Keywarden MCP tools.
+/// Returns the strict JSON Schema definitions for all Keywarden MCP tools.
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     let kinds: Vec<&str> = AccessKind::ALL.iter().map(|k| k.as_str()).collect();
@@ -707,6 +903,121 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Pending request ID. Omit to list all pending approval cards."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_request_metrics_scrape",
+            "description": "Request auto-approved metrics-scrape access for a configured target and apply its pod access label.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["target", "reason"],
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Configured metrics target name."
+                    },
+                    "minutes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": DEFAULT_MAX_GRANT_MINUTES,
+                        "description": "Optional grant duration in minutes."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Short reason recorded in the audit log."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_request_db_read",
+            "description": "Redeem an owner-approved PASETO v4.public db-read token and mint an ephemeral read-only PostgreSQL role.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session", "tenant", "token"],
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Calling session identifier matching the token."
+                    },
+                    "tenant": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target tenant database name matching the token."
+                    },
+                    "token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Signed PASETO v4.public db-read approval token."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_query_db_read",
+            "description": "Run a read-only SQL query against a tenant database under an active db-read grant.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tenant", "sql"],
+                "properties": {
+                    "tenant": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target tenant database name."
+                    },
+                    "sql": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Single read-only SELECT, WITH, VALUES, TABLE, or EXPLAIN statement."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_revoke_access",
+            "description": "Revoke active access grants for a specific kind and optional target, removing labels or ephemeral DB roles.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": kinds,
+                        "description": "Access kind to revoke."
+                    },
+                    "target": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional target name (for example a tenant or metrics target)."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token."
                     }
                 }
             }

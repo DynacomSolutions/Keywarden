@@ -46,6 +46,16 @@ pub enum BrokerError {
     /// Signer socket is unreachable or failed peer UID check.
     #[error("signer unavailable: {0}")]
     SignerUnavailable(String),
+    /// Database gate call failed or returned an error.
+    #[error("db-gate error ({code}): {message}")]
+    DbGateFailed {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    /// Database gate socket is unreachable or failed peer UID check.
+    #[error("db-gate unavailable: {0}")]
+    DbGateUnavailable(String),
     /// Store is temporarily unavailable (transient or connection failure).
     #[error("store unavailable: {0}")]
     StoreUnavailable(String),
@@ -78,6 +88,8 @@ impl BrokerError {
             Self::InvalidAttestation(_) => "invalid_attestation",
             Self::SignerFailed { code, .. } => code.as_str(),
             Self::SignerUnavailable(_) => "signer_unavailable",
+            Self::DbGateFailed { code, .. } => code.as_str(),
+            Self::DbGateUnavailable(_) => "db_gate_unavailable",
             Self::StoreUnavailable(_) => "store_unavailable",
             Self::Store(_) => "store_error",
             Self::Spool(_) => "spool_error",
@@ -88,6 +100,15 @@ impl BrokerError {
     /// Returns `true` when the caller may retry the operation (HTTP 503 semantics).
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::StoreUnavailable(_) | Self::SignerUnavailable(_))
+        matches!(
+            self,
+            Self::StoreUnavailable(_)
+                | Self::SignerUnavailable(_)
+                | Self::DbGateUnavailable(_)
+                | Self::DbGateFailed {
+                    retryable: true,
+                    ..
+                }
+        )
     }
 }

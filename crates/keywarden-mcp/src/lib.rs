@@ -14,8 +14,10 @@ pub mod web;
 pub use broker::{
     AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, ActiveGrant,
     ApprovalDecisionResult, ApprovalStatus, ApprovePendingRequest, BrokerClient, BrokerError,
-    BrokerStatus, ComponentHealth, DenyPendingRequest, InMemoryBrokerClient, PendingRequest,
-    RevokeRequest, RevokeResult, SpoolStatus, UnixSocketBrokerClient, DEFAULT_SOCKET_PATH,
+    BrokerStatus, ComponentHealth, DbReadQueryRequest, DbReadQueryResult, DbReadRequest,
+    DbReadResult, DenyPendingRequest, InMemoryBrokerClient, MetricsScrapeRequest,
+    MetricsScrapeResult, PendingRequest, RevokeAccessRequest, RevokeAccessResult, RevokeRequest,
+    RevokeResult, SpoolStatus, UnixSocketBrokerClient, DEFAULT_SOCKET_PATH,
 };
 pub use cards::{
     escape_html, ApprovalCard, CardAction, ChatCard, GrantView, RequestCard, RevokeCard,
