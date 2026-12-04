@@ -9,17 +9,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keywarden_broker::{
-    AgentServer, AgentServerConfig, BrokerConfig, BrokerService, DbGateClient, InMemoryStore,
-    LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
-    PostgresConfig, PostgresStore, RevokeSpool, ShadowServer, SignerClient, Store,
-    TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
+    AgentServer, AgentServerConfig, BrokerConfig, BrokerService, DbGateClient, GwsGateClient,
+    InMemoryStore, LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier,
+    NodeServer, PostgresConfig, PostgresStore, RevokeSpool, SecretsGateClient, ShadowServer,
+    SignerClient, Store, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
     parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
     InMemoryDbBackend, PgDbBackend, PgDbConfig,
 };
+use keywarden_gws_gate::{
+    GwsAccountConfig, GwsGateConfig, GwsGateServer, GwsGateService, GwsTokenExchange,
+    HttpGwsConfig, HttpGwsTokenExchange, InMemoryGwsTokenExchange,
+    DEFAULT_RATE_LIMIT_PER_MIN as GWS_DEFAULT_RATE_LIMIT_PER_MIN,
+};
 use keywarden_node::{
     run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
+};
+use keywarden_secrets_gate::{
+    GateTokenSource, HttpSecretsBackend, HttpSecretsConfig, InMemorySecretsBackend, SecretsBackend,
+    SecretsGateConfig, SecretsGateServer, SecretsGateService,
+    DEFAULT_RATE_LIMIT_PER_MIN as SECRETS_DEFAULT_RATE_LIMIT_PER_MIN,
 };
 use keywarden_signer::{
     CaSigner, NodeKeyRing, ServerConfig, SignerConfig, SignerServer, SignerService, StaticTargets,
@@ -28,6 +38,7 @@ use keywarden_token::{
     TrustedKey, TrustedKeyRing, DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES,
 };
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +79,8 @@ enum Role {
     Signer,
     Node,
     DbGate,
+    SecretsGate,
+    GwsGate,
 }
 
 impl Role {
@@ -77,13 +90,15 @@ impl Role {
             "signer" => Some(Self::Signer),
             "node" => Some(Self::Node),
             "db-gate" => Some(Self::DbGate),
+            "secrets-gate" => Some(Self::SecretsGate),
+            "gws-gate" => Some(Self::GwsGate),
             _ => None,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "Usage: keywarden <broker|signer|node|db-gate> | --version | --help"
+    "Usage: keywarden <broker|signer|node|db-gate|secrets-gate|gws-gate> | --version | --help"
 }
 
 fn db_gate_usage() -> &'static str {
@@ -91,6 +106,18 @@ fn db_gate_usage() -> &'static str {
      --allowed-tenants <comma-list> [--minter-dsn <dsn>] [--ro-addr <host:port>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--gate-key-file <path>] \
      [--in-memory-backend]\n     Env fallbacks: KEYWARDEN_DB_MINTER_URL, KEYWARDEN_DB_GATE_KEY"
+}
+
+fn secrets_gate_usage() -> &'static str {
+    "Usage: keywarden secrets-gate --socket <path> --allowed-uid <uid> \
+     [--broker-url <url>] [--token-file <path>] [--ca-cert <path>] \
+     [--rate-per-minute <n>] [--in-memory-backend]"
+}
+
+fn gws_gate_usage() -> &'static str {
+    "Usage: keywarden gws-gate --socket <path> --allowed-uid <uid> \
+     --accounts-file <path> [--ca-cert <path>] [--rate-per-minute <n>] \
+     [--in-memory-backend]"
 }
 
 fn signer_usage() -> &'static str {
@@ -106,6 +133,8 @@ fn broker_usage() -> &'static str {
      [--pg-ca-cert <path>] [--pg-disable-tls] [--in-memory-store] [--migrate] \
      [--allowed-node-uid <uid>] [--shadow-socket <path> --allowed-shadow-uid <uid>] \
      [--db-gate-socket <path> --db-gate-uid <uid>] \
+     [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
+     [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
@@ -351,6 +380,10 @@ struct BrokerCli {
     allowed_shadow_uid: Option<u32>,
     db_gate_socket: Option<PathBuf>,
     db_gate_uid: Option<u32>,
+    secrets_gate_socket: Option<PathBuf>,
+    secrets_gate_uid: Option<u32>,
+    gws_gate_socket: Option<PathBuf>,
+    gws_gate_uid: Option<u32>,
     static_targets_path: Option<PathBuf>,
     metrics_targets: BTreeMap<String, Vec<u16>>,
     access_label_prefix: String,
@@ -414,6 +447,10 @@ where
     let mut allowed_shadow_uid: Option<u32> = None;
     let mut db_gate_socket: Option<PathBuf> = None;
     let mut db_gate_uid: Option<u32> = None;
+    let mut secrets_gate_socket: Option<PathBuf> = None;
+    let mut secrets_gate_uid: Option<u32> = None;
+    let mut gws_gate_socket: Option<PathBuf> = None;
+    let mut gws_gate_uid: Option<u32> = None;
     let mut static_targets_path: Option<PathBuf> = None;
     let mut metrics_targets: BTreeMap<String, Vec<u16>> = BTreeMap::new();
     let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
@@ -485,6 +522,26 @@ where
                         .map_err(|_| format!("invalid --db-gate-uid '{raw}'"))?,
                 );
             }
+            "--secrets-gate-socket" => {
+                secrets_gate_socket = Some(PathBuf::from(next_val("--secrets-gate-socket")?));
+            }
+            "--secrets-gate-uid" => {
+                let raw = next_val("--secrets-gate-uid")?;
+                secrets_gate_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --secrets-gate-uid '{raw}'"))?,
+                );
+            }
+            "--gws-gate-socket" => {
+                gws_gate_socket = Some(PathBuf::from(next_val("--gws-gate-socket")?));
+            }
+            "--gws-gate-uid" => {
+                let raw = next_val("--gws-gate-uid")?;
+                gws_gate_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --gws-gate-uid '{raw}'"))?,
+                );
+            }
             "--max-grant-minutes" => {
                 let raw = next_val("--max-grant-minutes")?;
                 max_grant_minutes = raw
@@ -541,6 +598,18 @@ where
     if db_gate_uid.is_some() && db_gate_socket.is_none() {
         return Err("--db-gate-uid requires --db-gate-socket".to_owned());
     }
+    if secrets_gate_socket.is_some() && secrets_gate_uid.is_none() {
+        return Err("--secrets-gate-socket requires --secrets-gate-uid".to_owned());
+    }
+    if secrets_gate_uid.is_some() && secrets_gate_socket.is_none() {
+        return Err("--secrets-gate-uid requires --secrets-gate-socket".to_owned());
+    }
+    if gws_gate_socket.is_some() && gws_gate_uid.is_none() {
+        return Err("--gws-gate-socket requires --gws-gate-uid".to_owned());
+    }
+    if gws_gate_uid.is_some() && gws_gate_socket.is_none() {
+        return Err("--gws-gate-uid requires --gws-gate-socket".to_owned());
+    }
 
     Ok(BrokerParse::Run(Box::new(BrokerCli {
         socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
@@ -563,6 +632,10 @@ where
         allowed_shadow_uid,
         db_gate_socket,
         db_gate_uid,
+        secrets_gate_socket,
+        secrets_gate_uid,
+        gws_gate_socket,
+        gws_gate_uid,
         static_targets_path,
         metrics_targets,
         access_label_prefix,
@@ -625,6 +698,10 @@ where
         allowed_shadow_uid,
         db_gate_socket,
         db_gate_uid,
+        secrets_gate_socket,
+        secrets_gate_uid,
+        gws_gate_socket,
+        gws_gate_uid,
         static_targets_path,
         metrics_targets,
         access_label_prefix,
@@ -652,6 +729,12 @@ where
     broker_cfg.access_label_prefix = access_label_prefix;
     if let (Some(sock), Some(uid)) = (db_gate_socket, db_gate_uid) {
         broker_cfg.db_gate = Some(Arc::new(DbGateClient::new(sock, uid)));
+    }
+    if let (Some(sock), Some(uid)) = (secrets_gate_socket, secrets_gate_uid) {
+        broker_cfg.secrets_gate = Some(Arc::new(SecretsGateClient::new(sock, uid)));
+    }
+    if let (Some(sock), Some(uid)) = (gws_gate_socket, gws_gate_uid) {
+        broker_cfg.gws_gate = Some(Arc::new(GwsGateClient::new(sock, uid)));
     }
     if let Some(p) = &static_targets_path {
         broker_cfg.static_targets = StaticTargets::from_json_file(p).map_err(|e| e.to_string())?;
@@ -1018,6 +1101,297 @@ where
     })
 }
 
+/// Parsed `keywarden secrets-gate` command line.
+#[derive(Debug)]
+struct SecretsGateCli {
+    socket_path: PathBuf,
+    allowed_uid: u32,
+    broker_url: Option<String>,
+    token_file: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    rate_per_minute: usize,
+    in_memory_backend: bool,
+}
+
+#[derive(Debug)]
+enum SecretsGateParse {
+    Help,
+    Run(Box<SecretsGateCli>),
+}
+
+fn parse_secrets_gate_args<I, S>(args: I) -> Result<SecretsGateParse, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut socket_path: Option<PathBuf> = None;
+    let mut allowed_uid: Option<u32> = None;
+    let mut broker_url: Option<String> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut ca_cert: Option<PathBuf> = None;
+    let mut rate_per_minute: usize = SECRETS_DEFAULT_RATE_LIMIT_PER_MIN;
+    let mut in_memory_backend = false;
+
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let mut next_val = |flag: &str| -> Result<String, String> {
+            iter.next()
+                .map(|v| v.as_ref().to_owned())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg.as_ref() {
+            "--socket" => socket_path = Some(PathBuf::from(next_val("--socket")?)),
+            "--allowed-uid" => {
+                let raw = next_val("--allowed-uid")?;
+                allowed_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --allowed-uid '{raw}'"))?,
+                );
+            }
+            "--broker-url" => broker_url = Some(next_val("--broker-url")?),
+            "--token-file" => token_file = Some(PathBuf::from(next_val("--token-file")?)),
+            "--ca-cert" => ca_cert = Some(PathBuf::from(next_val("--ca-cert")?)),
+            "--rate-per-minute" => {
+                let raw = next_val("--rate-per-minute")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --rate-per-minute '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--rate-per-minute must be positive".to_owned());
+                }
+                rate_per_minute = parsed;
+            }
+            "--in-memory-backend" => in_memory_backend = true,
+            "--help" | "-h" => return Ok(SecretsGateParse::Help),
+            other => {
+                return Err(format!(
+                    "unknown secrets-gate flag '{other}'\n{}",
+                    secrets_gate_usage()
+                ));
+            }
+        }
+    }
+
+    let socket_path = socket_path.ok_or_else(|| "missing --socket".to_owned())?;
+    let allowed_uid = allowed_uid.ok_or_else(|| "missing --allowed-uid".to_owned())?;
+
+    if !in_memory_backend {
+        let url = broker_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| "missing --broker-url (or --in-memory-backend)".to_owned())?;
+        if token_file.is_none() {
+            return Err("missing --token-file (or --in-memory-backend)".to_owned());
+        }
+        if url.starts_with("https://") {
+            if ca_cert.is_none() {
+                return Err("missing --ca-cert for https --broker-url".to_owned());
+            }
+        } else if url.starts_with("http://") {
+            if ca_cert.is_some() {
+                return Err("--ca-cert cannot be used with http --broker-url".to_owned());
+            }
+        } else {
+            return Err("--broker-url must start with 'https://' or 'http://'".to_owned());
+        }
+    }
+
+    Ok(SecretsGateParse::Run(Box::new(SecretsGateCli {
+        socket_path,
+        allowed_uid,
+        broker_url,
+        token_file,
+        ca_cert,
+        rate_per_minute,
+        in_memory_backend,
+    })))
+}
+
+fn run_secrets_gate<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cli = match parse_secrets_gate_args(args)? {
+        SecretsGateParse::Help => return Ok(secrets_gate_usage().to_owned()),
+        SecretsGateParse::Run(cli) => *cli,
+    };
+
+    let backend: Arc<dyn SecretsBackend> = if cli.in_memory_backend {
+        Arc::new(InMemorySecretsBackend::new())
+    } else {
+        let broker_url = cli
+            .broker_url
+            .ok_or_else(|| "missing --broker-url".to_owned())?;
+        let token_file = cli
+            .token_file
+            .ok_or_else(|| "missing --token-file".to_owned())?;
+        let token_source = GateTokenSource::from_file(token_file);
+        let http_cfg = match cli.ca_cert {
+            Some(ca) => HttpSecretsConfig::verify_full(broker_url, token_source, ca),
+            None => HttpSecretsConfig::without_tls(broker_url, token_source),
+        };
+        Arc::new(HttpSecretsBackend::new(http_cfg).map_err(|e| e.to_string())?)
+    };
+
+    let cfg = SecretsGateConfig::with_rate_limit(cli.rate_per_minute);
+    let service = Arc::new(SecretsGateService::new(cfg, backend).map_err(|e| e.to_string())?);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let server = SecretsGateServer::bind(cli.socket_path, cli.allowed_uid, service)
+            .map_err(|e| e.to_string())?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+        server.serve(shutdown_rx).await.map_err(|e| e.to_string())?;
+        Ok(String::new())
+    })
+}
+
+/// Parsed `keywarden gws-gate` command line.
+#[derive(Debug)]
+struct GwsGateCli {
+    socket_path: PathBuf,
+    allowed_uid: u32,
+    accounts_file: PathBuf,
+    ca_cert: Option<PathBuf>,
+    rate_per_minute: usize,
+    in_memory_backend: bool,
+}
+
+#[derive(Debug)]
+enum GwsGateParse {
+    Help,
+    Run(Box<GwsGateCli>),
+}
+
+fn parse_gws_gate_args<I, S>(args: I) -> Result<GwsGateParse, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut socket_path: Option<PathBuf> = None;
+    let mut allowed_uid: Option<u32> = None;
+    let mut accounts_file: Option<PathBuf> = None;
+    let mut ca_cert: Option<PathBuf> = None;
+    let mut rate_per_minute: usize = GWS_DEFAULT_RATE_LIMIT_PER_MIN;
+    let mut in_memory_backend = false;
+
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let mut next_val = |flag: &str| -> Result<String, String> {
+            iter.next()
+                .map(|v| v.as_ref().to_owned())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg.as_ref() {
+            "--socket" => socket_path = Some(PathBuf::from(next_val("--socket")?)),
+            "--allowed-uid" => {
+                let raw = next_val("--allowed-uid")?;
+                allowed_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --allowed-uid '{raw}'"))?,
+                );
+            }
+            "--accounts-file" => accounts_file = Some(PathBuf::from(next_val("--accounts-file")?)),
+            "--ca-cert" => ca_cert = Some(PathBuf::from(next_val("--ca-cert")?)),
+            "--rate-per-minute" => {
+                let raw = next_val("--rate-per-minute")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --rate-per-minute '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--rate-per-minute must be positive".to_owned());
+                }
+                rate_per_minute = parsed;
+            }
+            "--in-memory-backend" => in_memory_backend = true,
+            "--help" | "-h" => return Ok(GwsGateParse::Help),
+            other => {
+                return Err(format!(
+                    "unknown gws-gate flag '{other}'\n{}",
+                    gws_gate_usage()
+                ));
+            }
+        }
+    }
+
+    let socket_path = socket_path.ok_or_else(|| "missing --socket".to_owned())?;
+    let allowed_uid = allowed_uid.ok_or_else(|| "missing --allowed-uid".to_owned())?;
+    let accounts_file = accounts_file.ok_or_else(|| "missing --accounts-file".to_owned())?;
+
+    Ok(GwsGateParse::Run(Box::new(GwsGateCli {
+        socket_path,
+        allowed_uid,
+        accounts_file,
+        ca_cert,
+        rate_per_minute,
+        in_memory_backend,
+    })))
+}
+
+fn load_gws_accounts_file(path: &Path) -> Result<Vec<GwsAccountConfig>, String> {
+    let raw = Zeroizing::new(
+        fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --accounts-file '{}': {e}", path.display()))?,
+    );
+    serde_json::from_str::<Vec<GwsAccountConfig>>(&raw).map_err(|_| {
+        format!(
+            "failed to parse --accounts-file '{}' as JSON account list",
+            path.display()
+        )
+    })
+}
+
+fn run_gws_gate<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cli = match parse_gws_gate_args(args)? {
+        GwsGateParse::Help => return Ok(gws_gate_usage().to_owned()),
+        GwsGateParse::Run(cli) => *cli,
+    };
+
+    let accounts = load_gws_accounts_file(&cli.accounts_file)?;
+    let exchange: Arc<dyn GwsTokenExchange> = if cli.in_memory_backend {
+        Arc::new(InMemoryGwsTokenExchange::new())
+    } else {
+        let http_cfg = match cli.ca_cert {
+            Some(ca) => HttpGwsConfig::verify_full(ca),
+            None => HttpGwsConfig::default(),
+        };
+        Arc::new(HttpGwsTokenExchange::new(http_cfg).map_err(|e| e.to_string())?)
+    };
+
+    let cfg = GwsGateConfig::new(accounts).with_rate_limit(cli.rate_per_minute);
+    let service = Arc::new(GwsGateService::new(cfg, exchange).map_err(|e| e.to_string())?);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let server = GwsGateServer::bind(cli.socket_path, cli.allowed_uid, service)
+            .map_err(|e| e.to_string())?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+        server.serve(shutdown_rx).await.map_err(|e| e.to_string())?;
+        Ok(String::new())
+    })
+}
+
 fn run<I, S>(mut args: I) -> Result<String, String>
 where
     I: Iterator<Item = S>,
@@ -1035,6 +1409,8 @@ where
             Some(Role::Signer) => run_signer(args),
             Some(Role::Node) => run_node(args),
             Some(Role::DbGate) => run_db_gate(args),
+            Some(Role::SecretsGate) => run_secrets_gate(args),
+            Some(Role::GwsGate) => run_gws_gate(args),
             None => Err(format!("unknown role '{other}'\n{}", usage())),
         },
     }
@@ -1390,11 +1766,239 @@ mod tests {
     }
 
     #[test]
+    fn broker_secrets_and_gws_gate_flags_are_validated() {
+        let cli = parse_run(&[]).expect("parse without gate flags");
+        assert!(cli.secrets_gate_socket.is_none());
+        assert!(cli.secrets_gate_uid.is_none());
+        assert!(cli.gws_gate_socket.is_none());
+        assert!(cli.gws_gate_uid.is_none());
+
+        assert!(
+            parse_run(&["--secrets-gate-socket", "/run/secrets-gate.sock"]).is_err(),
+            "secrets-gate socket without uid must fail closed"
+        );
+        assert!(
+            parse_run(&["--secrets-gate-uid", "2001"]).is_err(),
+            "secrets-gate uid without socket must fail closed"
+        );
+        assert!(
+            parse_run(&["--gws-gate-socket", "/run/gws-gate.sock"]).is_err(),
+            "gws-gate socket without uid must fail closed"
+        );
+        assert!(
+            parse_run(&["--gws-gate-uid", "2002"]).is_err(),
+            "gws-gate uid without socket must fail closed"
+        );
+
+        let cli = parse_run(&[
+            "--secrets-gate-socket",
+            "/run/secrets-gate.sock",
+            "--secrets-gate-uid",
+            "2001",
+            "--gws-gate-socket",
+            "/run/gws-gate.sock",
+            "--gws-gate-uid",
+            "2002",
+        ])
+        .expect("parse with secrets-gate and gws-gate flags");
+        assert_eq!(
+            cli.secrets_gate_socket,
+            Some(PathBuf::from("/run/secrets-gate.sock"))
+        );
+        assert_eq!(cli.secrets_gate_uid, Some(2001));
+        assert_eq!(
+            cli.gws_gate_socket,
+            Some(PathBuf::from("/run/gws-gate.sock"))
+        );
+        assert_eq!(cli.gws_gate_uid, Some(2002));
+
+        let help = run(["keywarden", "broker", "--help"].into_iter()).expect("help");
+        assert!(help.contains("--secrets-gate-socket"));
+        assert!(help.contains("--secrets-gate-uid"));
+        assert!(help.contains("--gws-gate-socket"));
+        assert!(help.contains("--gws-gate-uid"));
+    }
+
+    #[test]
+    fn secrets_gate_cli_flags_are_validated() {
+        let parsed = parse_secrets_gate_args(
+            [
+                "--socket",
+                "/run/secrets-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--broker-url",
+                "https://secrets.example.com:8443",
+                "--token-file",
+                "/etc/keywarden/gate.token",
+                "--ca-cert",
+                "/etc/ssl/ca.pem",
+                "--rate-per-minute",
+                "45",
+            ]
+            .into_iter(),
+        )
+        .expect("parse valid secrets-gate args");
+        let SecretsGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.socket_path, PathBuf::from("/run/secrets-gate.sock"));
+        assert_eq!(cli.allowed_uid, 1000);
+        assert_eq!(
+            cli.broker_url.as_deref(),
+            Some("https://secrets.example.com:8443")
+        );
+        assert_eq!(cli.rate_per_minute, 45);
+        assert!(!cli.in_memory_backend);
+
+        // In-memory backend requires only socket and allowed-uid.
+        let parsed = parse_secrets_gate_args(
+            [
+                "--socket",
+                "/run/secrets-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+        )
+        .expect("parse in-memory secrets-gate args");
+        let SecretsGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(cli.in_memory_backend);
+        assert_eq!(cli.rate_per_minute, SECRETS_DEFAULT_RATE_LIMIT_PER_MIN);
+
+        // Missing required flags fail closed.
+        assert!(parse_secrets_gate_args(["--allowed-uid", "1000"].into_iter()).is_err());
+        assert!(parse_secrets_gate_args(
+            [
+                "--socket",
+                "/run/secrets-gate.sock",
+                "--allowed-uid",
+                "1000"
+            ]
+            .into_iter(),
+        )
+        .is_err());
+        // https without --ca-cert fails closed.
+        assert!(parse_secrets_gate_args(
+            [
+                "--socket",
+                "/run/secrets-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--broker-url",
+                "https://secrets.example.com",
+                "--token-file",
+                "/etc/keywarden/gate.token",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+        // Zero rate limit fails closed.
+        assert!(parse_secrets_gate_args(
+            [
+                "--socket",
+                "/run/secrets-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--rate-per-minute",
+                "0",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gws_gate_cli_flags_are_validated() {
+        let parsed = parse_gws_gate_args(
+            [
+                "--socket",
+                "/run/gws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--accounts-file",
+                "/etc/keywarden/gws-accounts.json",
+                "--ca-cert",
+                "/etc/ssl/ca.pem",
+                "--rate-per-minute",
+                "20",
+            ]
+            .into_iter(),
+        )
+        .expect("parse valid gws-gate args");
+        let GwsGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.socket_path, PathBuf::from("/run/gws-gate.sock"));
+        assert_eq!(cli.allowed_uid, 1000);
+        assert_eq!(
+            cli.accounts_file,
+            PathBuf::from("/etc/keywarden/gws-accounts.json")
+        );
+        assert_eq!(cli.ca_cert, Some(PathBuf::from("/etc/ssl/ca.pem")));
+        assert_eq!(cli.rate_per_minute, 20);
+        assert!(!cli.in_memory_backend);
+
+        // In-memory backend still requires --accounts-file.
+        let parsed = parse_gws_gate_args(
+            [
+                "--socket",
+                "/run/gws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--accounts-file",
+                "/etc/keywarden/gws-accounts.json",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+        )
+        .expect("parse in-memory gws-gate args");
+        let GwsGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(cli.in_memory_backend);
+        assert_eq!(cli.rate_per_minute, GWS_DEFAULT_RATE_LIMIT_PER_MIN);
+
+        // Missing required flags fail closed.
+        assert!(parse_gws_gate_args(
+            [
+                "--socket",
+                "/run/gws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+        assert!(parse_gws_gate_args(
+            [
+                "--socket",
+                "/run/gws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--accounts-file",
+                "/etc/keywarden/gws-accounts.json",
+                "--rate-per-minute",
+                "0",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn parses_known_roles() {
         assert_eq!(Role::parse("broker"), Some(Role::Broker));
         assert_eq!(Role::parse("signer"), Some(Role::Signer));
         assert_eq!(Role::parse("node"), Some(Role::Node));
         assert_eq!(Role::parse("db-gate"), Some(Role::DbGate));
+        assert_eq!(Role::parse("secrets-gate"), Some(Role::SecretsGate));
+        assert_eq!(Role::parse("gws-gate"), Some(Role::GwsGate));
         assert_eq!(Role::parse("other"), None);
     }
 
@@ -1405,7 +2009,7 @@ mod tests {
             .starts_with("keywarden "));
         assert!(run(["keywarden", "--help"].into_iter())
             .expect("help succeeds")
-            .contains("broker|signer|node|db-gate"));
+            .contains("broker|signer|node|db-gate|secrets-gate|gws-gate"));
         assert!(run(["keywarden", "signer", "--help"].into_iter())
             .expect("signer help succeeds")
             .contains("--socket"));
@@ -1418,6 +2022,12 @@ mod tests {
         assert!(run(["keywarden", "db-gate", "--help"].into_iter())
             .expect("db-gate help succeeds")
             .contains("--allowed-tenants"));
+        assert!(run(["keywarden", "secrets-gate", "--help"].into_iter())
+            .expect("secrets-gate help succeeds")
+            .contains("--broker-url"));
+        assert!(run(["keywarden", "gws-gate", "--help"].into_iter())
+            .expect("gws-gate help succeeds")
+            .contains("--accounts-file"));
     }
 
     #[test]

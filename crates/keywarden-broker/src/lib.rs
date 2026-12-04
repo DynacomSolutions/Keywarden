@@ -2,12 +2,14 @@
 
 pub mod db_gate_client;
 pub mod error;
+pub mod gws_gate_client;
 pub mod http;
 pub mod identity;
 pub mod metrics;
 pub mod pod_labeler;
 pub mod rpc;
 pub mod sa_verifier;
+pub mod secrets_gate_client;
 pub mod service;
 pub mod shadow;
 pub mod signer_client;
@@ -16,6 +18,7 @@ pub mod store;
 
 pub use db_gate_client::{DbGateClient, DbGateTransport};
 pub use error::BrokerError;
+pub use gws_gate_client::{GwsGateClient, GwsGateTransport};
 pub use http::MetricsHttpServer;
 pub use identity::{
     parse_pod_uid_from_cgroup, LinuxPeerIdentityResolver, PeerCredentials, PeerIdentity,
@@ -28,15 +31,16 @@ pub use rpc::{
     NodeRequest, NodeResponse, NodeServer,
 };
 pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_SA_DIR};
+pub use secrets_gate_client::{SecretsGateClient, SecretsGateTransport};
 pub use service::{
-    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, DbReadQueryRequest,
-    DbReadQueryResponse, DbReadRequest, DbReadResponse, MetricsScrapeRequest,
-    MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse, RevokeRequest,
-    RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
-    SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
-    TeeShadowLimits, TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX,
-    DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS,
-    DEFAULT_METRICS_PER_HOUR,
+    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, CloudwardenSecretRequest,
+    CloudwardenSecretResponse, DbReadQueryRequest, DbReadQueryResponse, DbReadRequest,
+    DbReadResponse, GwsTokenRequest, GwsTokenResponse, MetricsScrapeRequest, MetricsScrapeResponse,
+    RevokeAccessRequest, RevokeAccessResponse, RevokeRequest, RevokeResponse, ShadowCompareRequest,
+    ShadowCompareResponse, SshAccessRequest, SshAccessResponse, StatusResponse,
+    SubmitAttestationResponse, TeeShadowDecision, TeeShadowLimits, TeeShadowPayload, TeeShadowPod,
+    DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES,
+    DEFAULT_METRICS_MAX_TARGETS, DEFAULT_METRICS_PER_HOUR,
 };
 pub use shadow::ShadowServer;
 pub use signer_client::SignerClient;

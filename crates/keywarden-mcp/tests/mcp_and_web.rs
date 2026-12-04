@@ -216,7 +216,7 @@ fn mcp_stdio_round_trip_all_tools_and_access_kinds() {
     let tools = responses[2]["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 10);
 
     // ssh -> RequestCard with deep link
     let ssh_card = &responses[3]["result"]["structuredContent"];
@@ -320,6 +320,8 @@ fn acp_manifest_is_valid_and_complete() {
             "keywarden_request_db_read",
             "keywarden_query_db_read",
             "keywarden_revoke_access",
+            "keywarden_request_cloudwarden_secret",
+            "keywarden_request_gws_token",
         ]
     );
     for tool in tools {
@@ -1125,6 +1127,202 @@ fn unix_socket_broker_client_forwards_new_access_ops() {
         })
         .expect("revoke_access");
     assert_eq!(rev.revoked_count, 1);
+
+    server_thread.join().expect("server thread exits cleanly");
+}
+
+#[test]
+fn mcp_tools_for_cloudwarden_secret_and_gws_token() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+    let server = McpServer::new(
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+        McpConfig::default(),
+    );
+
+    let input_lines = vec![
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request_cloudwarden_secret",
+                "arguments": {
+                    "session": "sess-1",
+                    "action": "read",
+                    "project": "billing",
+                    "keys": ["API_KEY"],
+                    "pod_token": "pod-jwt-123",
+                    "token": "v4.public.secret-token"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request_gws_token",
+                "arguments": {
+                    "session": "sess-1",
+                    "account": "ops-mail",
+                    "access": "readonly",
+                    "token": "v4.public.gws-token"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request_cloudwarden_secret",
+                "arguments": {
+                    "session": "sess-1",
+                    "action": "invalid",
+                    "project": "billing",
+                    "keys": ["API_KEY"],
+                    "pod_token": "pod-jwt-123",
+                    "token": "v4.public.secret-token"
+                }
+            }
+        }),
+    ];
+
+    let mut wire_in = String::new();
+    for line in &input_lines {
+        wire_in.push_str(&serde_json::to_string(line).expect("serialize"));
+        wire_in.push('\n');
+    }
+    let mut wire_out = Vec::new();
+    server
+        .serve_io(Cursor::new(wire_in.as_bytes()), &mut wire_out)
+        .expect("serve_io succeeds");
+
+    let responses: Vec<Value> = String::from_utf8(wire_out)
+        .expect("UTF-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON"))
+        .collect();
+    assert_eq!(responses.len(), 4);
+
+    // 1. tools/list includes both new tools.
+    let tool_names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"keywarden_request_cloudwarden_secret"));
+    assert!(tool_names.contains(&"keywarden_request_gws_token"));
+
+    // 2. cloudwarden_secret succeeds and keeps secret value out of markdown summary.
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["secrets"]["API_KEY"],
+        "mock-secret-API_KEY"
+    );
+    let md_sec = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("markdown text");
+    assert!(!md_sec.contains("mock-secret-API_KEY"));
+
+    // 3. gws_token succeeds and keeps access_token out of markdown summary.
+    assert_eq!(responses[2]["result"]["isError"], false);
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["account"],
+        "ops-mail"
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["access_token"],
+        "ya29.mock-ops-mail"
+    );
+    let md_gws = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("markdown text");
+    assert!(!md_gws.contains("ya29.mock-ops-mail"));
+
+    // 4. invalid action returns tool error.
+    assert_eq!(responses[3]["result"]["isError"], true);
+}
+
+#[test]
+fn unix_socket_broker_client_forwards_cloudwarden_secret_and_gws_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("keywarden.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+    let server_thread = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            reader.read_line(&mut line).expect("read rpc line");
+            let req: Value = serde_json::from_str(&line).expect("parse rpc request");
+
+            let resp = match req["op"].as_str().expect("op field") {
+                "request_cloudwarden_secret" => {
+                    assert_eq!(req["project"], "billing");
+                    assert_eq!(req["keys"], json!(["API_KEY"]));
+                    json!({
+                        "ok": true,
+                        "cloudwarden_secret": {
+                            "action": "read",
+                            "project": "billing",
+                            "secrets": { "API_KEY": "val-123" }
+                        }
+                    })
+                }
+                "request_gws_token" => {
+                    assert_eq!(req["account"], "ops-mail");
+                    assert_eq!(req["access"], "readonly");
+                    json!({
+                        "ok": true,
+                        "gws_token": {
+                            "account": "ops-mail",
+                            "access": "readonly",
+                            "access_token": "ya29.test-token",
+                            "expires_at": "2027-01-01T01:00:00Z",
+                            "scopes": ["https://www.googleapis.com/auth/gmail.readonly"]
+                        }
+                    })
+                }
+                other => panic!("unexpected op '{other}'"),
+            };
+
+            let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
+            writeln!(stream, "{encoded}").expect("write rpc response");
+            stream.flush().expect("flush rpc response");
+        }
+    });
+
+    let client = UnixSocketBrokerClient::new(&sock_path);
+    let sec = client
+        .request_cloudwarden_secret(&keywarden_mcp::CloudwardenSecretRequest {
+            session: "sess-1".to_owned(),
+            action: "read".to_owned(),
+            project: "billing".to_owned(),
+            keys: vec!["API_KEY".to_owned()],
+            pod_token: "pod-jwt".to_owned(),
+            values: std::collections::BTreeMap::new(),
+            token: "v4.public.tok".to_owned(),
+            sa_token: None,
+        })
+        .expect("request_cloudwarden_secret");
+    assert_eq!(
+        sec.secrets.get("API_KEY").map(String::as_str),
+        Some("val-123")
+    );
+
+    let gws = client
+        .request_gws_token(&keywarden_mcp::GwsTokenRequest {
+            session: "sess-1".to_owned(),
+            account: "ops-mail".to_owned(),
+            access: GwsScope::ReadOnly,
+            token: "v4.public.tok".to_owned(),
+            sa_token: None,
+        })
+        .expect("request_gws_token");
+    assert_eq!(gws.access_token, "ya29.test-token");
+    assert_eq!(gws.account, "ops-mail");
 
     server_thread.join().expect("server thread exits cleanly");
 }

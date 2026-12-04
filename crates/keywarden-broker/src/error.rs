@@ -56,6 +56,26 @@ pub enum BrokerError {
     /// Database gate socket is unreachable or failed peer UID check.
     #[error("db-gate unavailable: {0}")]
     DbGateUnavailable(String),
+    /// Secrets gate call failed or returned an error.
+    #[error("secrets-gate error ({code}): {message}")]
+    SecretsGateFailed {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    /// Secrets gate socket is unreachable or failed peer UID check.
+    #[error("secrets-gate unavailable: {0}")]
+    SecretsGateUnavailable(String),
+    /// Google Workspace gate call failed or returned an error.
+    #[error("gws-gate error ({code}): {message}")]
+    GwsGateFailed {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    /// Google Workspace gate socket is unreachable or failed peer UID check.
+    #[error("gws-gate unavailable: {0}")]
+    GwsGateUnavailable(String),
     /// Store is temporarily unavailable (transient or connection failure).
     #[error("store unavailable: {0}")]
     StoreUnavailable(String),
@@ -90,6 +110,10 @@ impl BrokerError {
             Self::SignerUnavailable(_) => "signer_unavailable",
             Self::DbGateFailed { code, .. } => code.as_str(),
             Self::DbGateUnavailable(_) => "db_gate_unavailable",
+            Self::SecretsGateFailed { code, .. } => code.as_str(),
+            Self::SecretsGateUnavailable(_) => "secrets_gate_unavailable",
+            Self::GwsGateFailed { code, .. } => code.as_str(),
+            Self::GwsGateUnavailable(_) => "gws_gate_unavailable",
             Self::StoreUnavailable(_) => "store_unavailable",
             Self::Store(_) => "store_error",
             Self::Spool(_) => "spool_error",
@@ -106,6 +130,16 @@ impl BrokerError {
                 | Self::SignerUnavailable(_)
                 | Self::DbGateUnavailable(_)
                 | Self::DbGateFailed {
+                    retryable: true,
+                    ..
+                }
+                | Self::SecretsGateUnavailable(_)
+                | Self::SecretsGateFailed {
+                    retryable: true,
+                    ..
+                }
+                | Self::GwsGateUnavailable(_)
+                | Self::GwsGateFailed {
                     retryable: true,
                     ..
                 }

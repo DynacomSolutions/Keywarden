@@ -14,6 +14,8 @@ workspace = true
 async-trait = "0.1"
 hex.workspace = true
 keywarden-db-gate = { path = "../keywarden-db-gate" }
+keywarden-gws-gate = { path = "../keywarden-gws-gate" }
+keywarden-secrets-gate = { path = "../keywarden-secrets-gate" }
 keywarden-signer = { path = "../keywarden-signer" }
 keywarden-token = { path = "../keywarden-token" }
 nix = { version = "0.32", default-features = false, features = ["sched", "socket"] }
@@ -28,8 +30,11 @@ time.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-time-0_3"] }
 tokio-postgres-rustls = "0.13"
+zeroize = "1"
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+rand = "0.8"
+rsa = { version = "0.9", features = ["pem"] }
 ssh-key = { version = "0.6", features = ["ed25519", "rand_core", "std"] }
 tempfile = "3"
