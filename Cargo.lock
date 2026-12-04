@@ -829,6 +829,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "keywarden-secrets-gate"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "keywarden-signer"
 version = "0.1.0"
 dependencies = [
