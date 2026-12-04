@@ -24,11 +24,12 @@ use zeroize::Zeroizing;
 use crate::error::BrokerError;
 use crate::identity::{peer_credentials, PeerIdentity, PeerIdentityResolver};
 use crate::service::{
-    BrokerService, CloudwardenSecretRequest, CloudwardenSecretResponse, DbReadQueryRequest,
-    DbReadQueryResponse, DbReadRequest, DbReadResponse, GwsTokenRequest, GwsTokenResponse,
-    MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse,
-    RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
-    SshAccessResponse, StatusResponse, SubmitAttestationResponse,
+    AwsSsoReadRequest, AwsSsoReadResponse, BrokerService, CloudwardenSecretRequest,
+    CloudwardenSecretResponse, DbReadQueryRequest, DbReadQueryResponse, DbReadRequest,
+    DbReadResponse, GwsTokenRequest, GwsTokenResponse, MetricsScrapeRequest, MetricsScrapeResponse,
+    RevokeAccessRequest, RevokeAccessResponse, RevokeRequest, RevokeResponse, ShadowCompareRequest,
+    ShadowCompareResponse, SshAccessRequest, SshAccessResponse, StatusResponse,
+    SubmitAttestationResponse,
 };
 use crate::store::RevocationRecord;
 
@@ -117,6 +118,7 @@ pub enum AgentRequest {
     QueryDbRead(DbReadQueryRequest),
     RequestCloudwardenSecret(Box<CloudwardenSecretRequest>),
     RequestGwsToken(GwsTokenRequest),
+    RequestAwsSsoRead(AwsSsoReadRequest),
     Revoke(RevokeRequest),
     RevokeAccess(RevokeAccessRequest),
     ShadowCompare(Box<ShadowCompareRequest>),
@@ -158,6 +160,10 @@ pub enum AgentResponse {
     RequestGwsToken {
         ok: bool,
         gws_token: GwsTokenResponse,
+    },
+    AwsSsoRead {
+        ok: bool,
+        aws_sso_read: AwsSsoReadResponse,
     },
     Revoke {
         ok: bool,
@@ -615,6 +621,14 @@ async fn dispatch_agent(line: &str, peer: PeerIdentity, service: &BrokerService)
             Ok(gws_token) => AgentResponse::RequestGwsToken {
                 ok: true,
                 gws_token,
+            },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+        AgentRequest::RequestAwsSsoRead(req) => match service.request_aws_sso_read(peer, req).await
+        {
+            Ok(aws_sso_read) => AgentResponse::AwsSsoRead {
+                ok: true,
+                aws_sso_read,
             },
             Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
         },

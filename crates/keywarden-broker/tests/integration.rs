@@ -1401,7 +1401,7 @@ async fn revoke_is_fast_when_store_hangs() {
 
 #[test]
 fn state_and_kind_constants_are_exhaustive() {
-    assert_eq!(GrantKind::ALL.len(), 5);
+    assert_eq!(GrantKind::ALL.len(), 6);
     assert_eq!(GrantState::Active.as_str(), "active");
 }
 

@@ -76,6 +76,16 @@ pub enum BrokerError {
     /// Google Workspace gate socket is unreachable or failed peer UID check.
     #[error("gws-gate unavailable: {0}")]
     GwsGateUnavailable(String),
+    /// AWS SSO gate call failed or returned an error.
+    #[error("aws-gate error ({code}): {message}")]
+    AwsGateFailed {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    /// AWS SSO gate socket is unreachable or failed peer UID check.
+    #[error("aws-gate unavailable: {0}")]
+    AwsGateUnavailable(String),
     /// Store is temporarily unavailable (transient or connection failure).
     #[error("store unavailable: {0}")]
     StoreUnavailable(String),
@@ -114,6 +124,8 @@ impl BrokerError {
             Self::SecretsGateUnavailable(_) => "secrets_gate_unavailable",
             Self::GwsGateFailed { code, .. } => code.as_str(),
             Self::GwsGateUnavailable(_) => "gws_gate_unavailable",
+            Self::AwsGateFailed { code, .. } => code.as_str(),
+            Self::AwsGateUnavailable(_) => "aws_gate_unavailable",
             Self::StoreUnavailable(_) => "store_unavailable",
             Self::Store(_) => "store_error",
             Self::Spool(_) => "spool_error",
@@ -140,6 +152,11 @@ impl BrokerError {
                 }
                 | Self::GwsGateUnavailable(_)
                 | Self::GwsGateFailed {
+                    retryable: true,
+                    ..
+                }
+                | Self::AwsGateUnavailable(_)
+                | Self::AwsGateFailed {
                     retryable: true,
                     ..
                 }

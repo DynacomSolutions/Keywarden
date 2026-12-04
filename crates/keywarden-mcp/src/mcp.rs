@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::broker::{
-    AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, BrokerClient,
+    AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, AwsSsoReadRequest, BrokerClient,
     CloudwardenSecretRequest, DbReadQueryRequest, DbReadRequest, GwsTokenRequest,
     MetricsScrapeRequest, RevokeAccessRequest, RevokeRequest,
 };
@@ -315,6 +315,7 @@ impl McpServer {
                 self.call_request_cloudwarden_secret(id, args, started)
             }
             "keywarden_request_gws_token" => self.call_request_gws_token(id, args, started),
+            "keywarden_request_aws_sso_read" => self.call_request_aws_sso_read(id, args, started),
             other => {
                 self.metrics.record_mcp_tool_call(
                     "unknown",
@@ -874,6 +875,50 @@ impl McpServer {
             }
         }
     }
+
+    fn call_request_aws_sso_read(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: AwsSsoReadRequest = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_aws_sso_read",
+                    "aws-sso-read",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_request_aws_sso_read: {e}"),
+                );
+            }
+        };
+
+        match self.broker.request_aws_sso_read(&parsed) {
+            Ok(res) => {
+                let md = format!(
+                    "### AWS SSO Read-Only Credentials Minted\n- Account ID: `{}`\n- Role: `{}`\n- Region: `{}`\n- Access Key ID: `{}`\n- Expires: `{}`\n",
+                    res.account_id, res.role_name, res.region, res.access_key_id, res.expires_at
+                );
+                let payload = serde_json::to_value(&res).expect("AwsSsoReadResult serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_aws_sso_read",
+                    "aws-sso-read",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, payload)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_aws_sso_read",
+                    "aws-sso-read",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
 }
 
 /// Returns the strict JSON Schema definitions for all Keywarden MCP tools.
@@ -1210,6 +1255,48 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Signed PASETO v4.public gws-token approval token."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_request_aws_sso_read",
+            "description": "Redeem an owner-approved PASETO v4.public aws-sso-read approval and mint short-lived read-only AWS SSO temporary credentials via aws-gate.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session", "account_id", "role_name", "token"],
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Calling session identifier matching the token."
+                    },
+                    "account_id": {
+                        "type": "string",
+                        "pattern": "^[0-9]{12}$",
+                        "description": "Target 12-digit AWS account ID matching the token."
+                    },
+                    "role_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Target read-only AWS SSO role or permission-set name matching the token."
+                    },
+                    "region": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional target AWS region matching the token and allowlisted profile."
+                    },
+                    "token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Signed PASETO v4.public aws-sso-read approval token."
                     },
                     "sa_token": {
                         "type": "string",

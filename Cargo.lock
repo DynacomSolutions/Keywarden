@@ -713,6 +713,7 @@ dependencies = [
 name = "keywarden"
 version = "0.1.0"
 dependencies = [
+ "keywarden-aws-gate",
  "keywarden-broker",
  "keywarden-db-gate",
  "keywarden-gws-gate",
@@ -752,6 +753,7 @@ dependencies = [
  "async-trait",
  "ed25519-dalek",
  "hex",
+ "keywarden-aws-gate",
  "keywarden-db-gate",
  "keywarden-gws-gate",
  "keywarden-secrets-gate",
