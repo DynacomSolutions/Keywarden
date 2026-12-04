@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 async-trait = "0.1"
 hex.workspace = true
+keywarden-aws-gate = { path = "../keywarden-aws-gate" }
 keywarden-db-gate = { path = "../keywarden-db-gate" }
 keywarden-gws-gate = { path = "../keywarden-gws-gate" }
 keywarden-secrets-gate = { path = "../keywarden-secrets-gate" }

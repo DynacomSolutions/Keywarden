@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+keywarden-aws-gate = { path = "../keywarden-aws-gate" }
 keywarden-broker = { path = "../keywarden-broker" }
 keywarden-db-gate = { path = "../keywarden-db-gate" }
 keywarden-gws-gate = { path = "../keywarden-gws-gate" }

@@ -27,16 +27,19 @@ pub enum GrantKind {
     CloudwardenSecret,
     #[serde(rename = "gws-token")]
     GwsToken,
+    #[serde(rename = "aws-sso-read")]
+    AwsSsoRead,
 }
 
 impl GrantKind {
     /// Every grant kind, used to reset gauges for kinds with zero active grants.
-    pub const ALL: [GrantKind; 5] = [
+    pub const ALL: [GrantKind; 6] = [
         Self::Ssh,
         Self::MetricsScrape,
         Self::DbRead,
         Self::CloudwardenSecret,
         Self::GwsToken,
+        Self::AwsSsoRead,
     ];
 
     /// Returns the database and metric string label for this grant kind.
@@ -48,6 +51,7 @@ impl GrantKind {
             Self::DbRead => "db-read",
             Self::CloudwardenSecret => "cloudwarden-secret",
             Self::GwsToken => "gws-token",
+            Self::AwsSsoRead => "aws-sso-read",
         }
     }
 
@@ -59,6 +63,7 @@ impl GrantKind {
             "db-read" => Ok(Self::DbRead),
             "cloudwarden-secret" => Ok(Self::CloudwardenSecret),
             "gws-token" => Ok(Self::GwsToken),
+            "aws-sso-read" => Ok(Self::AwsSsoRead),
             other => Err(BrokerError::Store(format!("unknown grant kind '{other}'"))),
         }
     }

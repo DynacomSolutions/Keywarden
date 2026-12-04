@@ -8,11 +8,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use keywarden_aws_gate::{
+    AwsCredentialsBackend, AwsGateConfig, AwsGateServer, AwsGateService, AwsProfileConfig,
+    HttpAwsSsoBackend, HttpAwsSsoConfig, HttpTlsMode, InMemoryAwsBackend, SsoTokenSource,
+    DEFAULT_HTTP_TIMEOUT as AWS_DEFAULT_HTTP_TIMEOUT,
+    DEFAULT_MAX_RESPONSE_BYTES as AWS_DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_RATE_LIMIT_PER_MIN as AWS_DEFAULT_RATE_LIMIT_PER_MIN,
+};
 use keywarden_broker::{
-    AgentServer, AgentServerConfig, BrokerConfig, BrokerService, DbGateClient, GwsGateClient,
-    InMemoryStore, LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier,
-    NodeServer, PostgresConfig, PostgresStore, RevokeSpool, SecretsGateClient, ShadowServer,
-    SignerClient, Store, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
+    AgentServer, AgentServerConfig, AwsGateClient, BrokerConfig, BrokerService, DbGateClient,
+    GwsGateClient, InMemoryStore, LinuxPeerIdentityResolver, MetricsHttpServer,
+    NamespaceRestrictedVerifier, NodeServer, PostgresConfig, PostgresStore, RevokeSpool,
+    SecretsGateClient, ShadowServer, SignerClient, Store, TokenReviewVerifier,
+    DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
     parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
@@ -81,6 +89,7 @@ enum Role {
     DbGate,
     SecretsGate,
     GwsGate,
+    AwsGate,
 }
 
 impl Role {
@@ -92,13 +101,14 @@ impl Role {
             "db-gate" => Some(Self::DbGate),
             "secrets-gate" => Some(Self::SecretsGate),
             "gws-gate" => Some(Self::GwsGate),
+            "aws-gate" => Some(Self::AwsGate),
             _ => None,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "Usage: keywarden <broker|signer|node|db-gate|secrets-gate|gws-gate> | --version | --help"
+    "Usage: keywarden <broker|signer|node|db-gate|secrets-gate|gws-gate|aws-gate> | --version | --help"
 }
 
 fn db_gate_usage() -> &'static str {
@@ -120,6 +130,12 @@ fn gws_gate_usage() -> &'static str {
      [--in-memory-backend]"
 }
 
+fn aws_gate_usage() -> &'static str {
+    "Usage: keywarden aws-gate --socket <path> --allowed-uid <uid> \
+     --profiles-file <path> [--portal-url <url>] [--token-file <path>] \
+     [--ca-cert <path>] [--rate-per-minute <n>] [--in-memory-backend]"
+}
+
 fn signer_usage() -> &'static str {
     "Usage: keywarden signer --socket <path> --state-dir <dir> --ca-key <path> \
      --deployment-id <id> --allowed-uid <uid> --issuer-keys <json> --node-keys <json> \
@@ -135,6 +151,7 @@ fn broker_usage() -> &'static str {
      [--db-gate-socket <path> --db-gate-uid <uid>] \
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
+     [--aws-gate-socket <path> --aws-gate-uid <uid>] \
      [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
@@ -384,6 +401,8 @@ struct BrokerCli {
     secrets_gate_uid: Option<u32>,
     gws_gate_socket: Option<PathBuf>,
     gws_gate_uid: Option<u32>,
+    aws_gate_socket: Option<PathBuf>,
+    aws_gate_uid: Option<u32>,
     static_targets_path: Option<PathBuf>,
     metrics_targets: BTreeMap<String, Vec<u16>>,
     access_label_prefix: String,
@@ -451,6 +470,8 @@ where
     let mut secrets_gate_uid: Option<u32> = None;
     let mut gws_gate_socket: Option<PathBuf> = None;
     let mut gws_gate_uid: Option<u32> = None;
+    let mut aws_gate_socket: Option<PathBuf> = None;
+    let mut aws_gate_uid: Option<u32> = None;
     let mut static_targets_path: Option<PathBuf> = None;
     let mut metrics_targets: BTreeMap<String, Vec<u16>> = BTreeMap::new();
     let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
@@ -542,6 +563,16 @@ where
                         .map_err(|_| format!("invalid --gws-gate-uid '{raw}'"))?,
                 );
             }
+            "--aws-gate-socket" => {
+                aws_gate_socket = Some(PathBuf::from(next_val("--aws-gate-socket")?));
+            }
+            "--aws-gate-uid" => {
+                let raw = next_val("--aws-gate-uid")?;
+                aws_gate_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --aws-gate-uid '{raw}'"))?,
+                );
+            }
             "--max-grant-minutes" => {
                 let raw = next_val("--max-grant-minutes")?;
                 max_grant_minutes = raw
@@ -610,6 +641,12 @@ where
     if gws_gate_uid.is_some() && gws_gate_socket.is_none() {
         return Err("--gws-gate-uid requires --gws-gate-socket".to_owned());
     }
+    if aws_gate_socket.is_some() && aws_gate_uid.is_none() {
+        return Err("--aws-gate-socket requires --aws-gate-uid".to_owned());
+    }
+    if aws_gate_uid.is_some() && aws_gate_socket.is_none() {
+        return Err("--aws-gate-uid requires --aws-gate-socket".to_owned());
+    }
 
     Ok(BrokerParse::Run(Box::new(BrokerCli {
         socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
@@ -636,6 +673,8 @@ where
         secrets_gate_uid,
         gws_gate_socket,
         gws_gate_uid,
+        aws_gate_socket,
+        aws_gate_uid,
         static_targets_path,
         metrics_targets,
         access_label_prefix,
@@ -702,6 +741,8 @@ where
         secrets_gate_uid,
         gws_gate_socket,
         gws_gate_uid,
+        aws_gate_socket,
+        aws_gate_uid,
         static_targets_path,
         metrics_targets,
         access_label_prefix,
@@ -735,6 +776,9 @@ where
     }
     if let (Some(sock), Some(uid)) = (gws_gate_socket, gws_gate_uid) {
         broker_cfg.gws_gate = Some(Arc::new(GwsGateClient::new(sock, uid)));
+    }
+    if let (Some(sock), Some(uid)) = (aws_gate_socket, aws_gate_uid) {
+        broker_cfg.aws_gate = Some(Arc::new(AwsGateClient::new(sock, uid)));
     }
     if let Some(p) = &static_targets_path {
         broker_cfg.static_targets = StaticTargets::from_json_file(p).map_err(|e| e.to_string())?;
@@ -1392,6 +1436,174 @@ where
     })
 }
 
+/// Parsed `keywarden aws-gate` command line.
+#[derive(Debug)]
+struct AwsGateCli {
+    socket_path: PathBuf,
+    allowed_uid: u32,
+    profiles_file: PathBuf,
+    portal_url: Option<String>,
+    token_file: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    rate_per_minute: usize,
+    in_memory_backend: bool,
+}
+
+#[derive(Debug)]
+enum AwsGateParse {
+    Help,
+    Run(Box<AwsGateCli>),
+}
+
+fn parse_aws_gate_args<I, S>(args: I) -> Result<AwsGateParse, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut socket_path: Option<PathBuf> = None;
+    let mut allowed_uid: Option<u32> = None;
+    let mut profiles_file: Option<PathBuf> = None;
+    let mut portal_url: Option<String> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut ca_cert: Option<PathBuf> = None;
+    let mut rate_per_minute: usize = AWS_DEFAULT_RATE_LIMIT_PER_MIN;
+    let mut in_memory_backend = false;
+
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let mut next_val = |flag: &str| -> Result<String, String> {
+            iter.next()
+                .map(|v| v.as_ref().to_owned())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg.as_ref() {
+            "--socket" => socket_path = Some(PathBuf::from(next_val("--socket")?)),
+            "--allowed-uid" => {
+                let raw = next_val("--allowed-uid")?;
+                allowed_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --allowed-uid '{raw}'"))?,
+                );
+            }
+            "--profiles-file" => profiles_file = Some(PathBuf::from(next_val("--profiles-file")?)),
+            "--portal-url" => portal_url = Some(next_val("--portal-url")?),
+            "--token-file" => token_file = Some(PathBuf::from(next_val("--token-file")?)),
+            "--ca-cert" => ca_cert = Some(PathBuf::from(next_val("--ca-cert")?)),
+            "--rate-per-minute" => {
+                let raw = next_val("--rate-per-minute")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --rate-per-minute '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--rate-per-minute must be positive".to_owned());
+                }
+                rate_per_minute = parsed;
+            }
+            "--in-memory-backend" => in_memory_backend = true,
+            "--help" | "-h" => return Ok(AwsGateParse::Help),
+            other => {
+                return Err(format!(
+                    "unknown aws-gate flag '{other}'\n{}",
+                    aws_gate_usage()
+                ));
+            }
+        }
+    }
+
+    let socket_path = socket_path.ok_or_else(|| "missing --socket".to_owned())?;
+    let allowed_uid = allowed_uid.ok_or_else(|| "missing --allowed-uid".to_owned())?;
+    let profiles_file = profiles_file.ok_or_else(|| "missing --profiles-file".to_owned())?;
+
+    if !in_memory_backend {
+        if portal_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err("missing --portal-url (or pass --in-memory-backend)".to_owned());
+        }
+        if token_file.is_none() {
+            return Err("missing --token-file (or pass --in-memory-backend)".to_owned());
+        }
+    }
+
+    Ok(AwsGateParse::Run(Box::new(AwsGateCli {
+        socket_path,
+        allowed_uid,
+        profiles_file,
+        portal_url,
+        token_file,
+        ca_cert,
+        rate_per_minute,
+        in_memory_backend,
+    })))
+}
+
+fn load_aws_profiles_file(path: &Path) -> Result<Vec<AwsProfileConfig>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --profiles-file '{}': {e}", path.display()))?;
+    let profiles = serde_json::from_str::<Vec<AwsProfileConfig>>(&raw).map_err(|e| {
+        format!(
+            "failed to parse --profiles-file '{}' as JSON profile list: {e}",
+            path.display()
+        )
+    })?;
+    for profile in &profiles {
+        profile.validate().map_err(|e| e.to_string())?;
+    }
+    Ok(profiles)
+}
+
+fn run_aws_gate<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cli = match parse_aws_gate_args(args)? {
+        AwsGateParse::Help => return Ok(aws_gate_usage().to_owned()),
+        AwsGateParse::Run(cli) => *cli,
+    };
+
+    let profiles = load_aws_profiles_file(&cli.profiles_file)?;
+    let backend: Arc<dyn AwsCredentialsBackend> = if cli.in_memory_backend {
+        Arc::new(InMemoryAwsBackend::new())
+    } else {
+        let portal_url = cli
+            .portal_url
+            .ok_or_else(|| "missing --portal-url".to_owned())?;
+        let token_file = cli
+            .token_file
+            .ok_or_else(|| "missing --token-file".to_owned())?;
+        let http_cfg = match cli.ca_cert {
+            Some(ca) => HttpAwsSsoConfig::verify_full(portal_url, ca),
+            None => HttpAwsSsoConfig {
+                portal_uri: portal_url,
+                tls: HttpTlsMode::VerifySystem,
+                timeout: AWS_DEFAULT_HTTP_TIMEOUT,
+                max_response_bytes: AWS_DEFAULT_MAX_RESPONSE_BYTES,
+            },
+        };
+        let token_source = SsoTokenSource::from_file(token_file);
+        Arc::new(HttpAwsSsoBackend::new(http_cfg, token_source).map_err(|e| e.to_string())?)
+    };
+
+    let cfg = AwsGateConfig::new(profiles).with_rate_limit(cli.rate_per_minute);
+    let service = Arc::new(AwsGateService::new(cfg, backend).map_err(|e| e.to_string())?);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let server = AwsGateServer::bind(cli.socket_path, cli.allowed_uid, service)
+            .map_err(|e| e.to_string())?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+        server.serve(shutdown_rx).await.map_err(|e| e.to_string())?;
+        Ok(String::new())
+    })
+}
+
 fn run<I, S>(mut args: I) -> Result<String, String>
 where
     I: Iterator<Item = S>,
@@ -1411,6 +1623,7 @@ where
             Some(Role::DbGate) => run_db_gate(args),
             Some(Role::SecretsGate) => run_secrets_gate(args),
             Some(Role::GwsGate) => run_gws_gate(args),
+            Some(Role::AwsGate) => run_aws_gate(args),
             None => Err(format!("unknown role '{other}'\n{}", usage())),
         },
     }
@@ -1992,6 +2205,196 @@ mod tests {
     }
 
     #[test]
+    fn aws_gate_cli_flags_are_validated() {
+        let parsed = parse_aws_gate_args(
+            [
+                "--socket",
+                "/run/aws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--profiles-file",
+                "/etc/keywarden/aws-profiles.json",
+                "--portal-url",
+                "https://portal.sso.us-east-1.amazonaws.com",
+                "--token-file",
+                "/etc/keywarden/sso.token",
+                "--ca-cert",
+                "/etc/ssl/ca.pem",
+                "--rate-per-minute",
+                "20",
+            ]
+            .into_iter(),
+        )
+        .expect("parse valid aws-gate args");
+        let AwsGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.socket_path, PathBuf::from("/run/aws-gate.sock"));
+        assert_eq!(cli.allowed_uid, 1000);
+        assert_eq!(
+            cli.profiles_file,
+            PathBuf::from("/etc/keywarden/aws-profiles.json")
+        );
+        assert_eq!(
+            cli.portal_url.as_deref(),
+            Some("https://portal.sso.us-east-1.amazonaws.com")
+        );
+        assert_eq!(
+            cli.token_file,
+            Some(PathBuf::from("/etc/keywarden/sso.token"))
+        );
+        assert_eq!(cli.ca_cert, Some(PathBuf::from("/etc/ssl/ca.pem")));
+        assert_eq!(cli.rate_per_minute, 20);
+        assert!(!cli.in_memory_backend);
+
+        // In-memory backend requires socket, allowed-uid, and profiles-file.
+        let parsed = parse_aws_gate_args(
+            [
+                "--socket",
+                "/run/aws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--profiles-file",
+                "/etc/keywarden/aws-profiles.json",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+        )
+        .expect("parse in-memory aws-gate args");
+        let AwsGateParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(cli.in_memory_backend);
+        assert_eq!(cli.rate_per_minute, AWS_DEFAULT_RATE_LIMIT_PER_MIN);
+
+        // Missing required flags fail closed.
+        assert!(parse_aws_gate_args(
+            [
+                "--socket",
+                "/run/aws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+        // Missing --portal-url or --token-file without --in-memory-backend fails closed.
+        assert!(parse_aws_gate_args(
+            [
+                "--socket",
+                "/run/aws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--profiles-file",
+                "/etc/keywarden/aws-profiles.json",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+        assert!(parse_aws_gate_args(
+            [
+                "--socket",
+                "/run/aws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--profiles-file",
+                "/etc/keywarden/aws-profiles.json",
+                "--portal-url",
+                "https://portal.sso.us-east-1.amazonaws.com",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+        // Zero rate limit fails closed.
+        assert!(parse_aws_gate_args(
+            [
+                "--socket",
+                "/run/aws-gate.sock",
+                "--allowed-uid",
+                "1000",
+                "--profiles-file",
+                "/etc/keywarden/aws-profiles.json",
+                "--rate-per-minute",
+                "0",
+                "--in-memory-backend",
+            ]
+            .into_iter(),
+        )
+        .is_err());
+
+        // Non-read-only profile in profiles file fails closed.
+        let dir = env::temp_dir().join(format!("keywarden-aws-prof-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let bad_file = dir.join("bad-profiles.json");
+        fs::write(
+            &bad_file,
+            r#"[{"name":"audit","account_id":"123456789012","role_name":"ReadOnlyAudit","region":"us-east-1","read_only":false}]"#,
+        )
+        .expect("write bad profiles");
+        let err = load_aws_profiles_file(&bad_file).expect_err("read_only=false must fail");
+        assert!(err.contains("read_only"));
+        let _ = fs::remove_file(&bad_file);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn broker_aws_gate_flags_are_validated() {
+        let base = [
+            "--socket-dir",
+            "/run/kw",
+            "--signer-socket",
+            "/run/signer.sock",
+            "--signer-uid",
+            "1000",
+            "--spool-dir",
+            "/var/spool/kw",
+            "--metrics-addr",
+            "127.0.0.1:9100",
+            "--deployment-id",
+            "dep-1",
+            "--issuer-keys",
+            "/etc/kw/issuer.json",
+            "--node-keys",
+            "/etc/kw/nodes.json",
+            "--in-memory-store",
+        ];
+
+        // Both socket and uid succeeds.
+        let mut both = base.to_vec();
+        both.extend([
+            "--aws-gate-socket",
+            "/run/aws-gate.sock",
+            "--aws-gate-uid",
+            "1002",
+        ]);
+        let parsed = parse_broker_args(both.into_iter(), Some("pod-1".to_owned()))
+            .expect("broker with aws-gate socket and uid succeeds");
+        let BrokerParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cli.aws_gate_socket,
+            Some(PathBuf::from("/run/aws-gate.sock"))
+        );
+        assert_eq!(cli.aws_gate_uid, Some(1002));
+
+        // Socket without uid fails closed.
+        let mut sock_only = base.to_vec();
+        sock_only.extend(["--aws-gate-socket", "/run/aws-gate.sock"]);
+        let err = parse_broker_args(sock_only.into_iter(), Some("pod-1".to_owned()))
+            .expect_err("socket without uid must fail");
+        assert!(err.contains("--aws-gate-uid"));
+
+        // Uid without socket fails closed.
+        let mut uid_only = base.to_vec();
+        uid_only.extend(["--aws-gate-uid", "1002"]);
+        let err = parse_broker_args(uid_only.into_iter(), Some("pod-1".to_owned()))
+            .expect_err("uid without socket must fail");
+        assert!(err.contains("--aws-gate-socket"));
+    }
+
+    #[test]
     fn parses_known_roles() {
         assert_eq!(Role::parse("broker"), Some(Role::Broker));
         assert_eq!(Role::parse("signer"), Some(Role::Signer));
@@ -1999,6 +2402,7 @@ mod tests {
         assert_eq!(Role::parse("db-gate"), Some(Role::DbGate));
         assert_eq!(Role::parse("secrets-gate"), Some(Role::SecretsGate));
         assert_eq!(Role::parse("gws-gate"), Some(Role::GwsGate));
+        assert_eq!(Role::parse("aws-gate"), Some(Role::AwsGate));
         assert_eq!(Role::parse("other"), None);
     }
 
@@ -2009,13 +2413,13 @@ mod tests {
             .starts_with("keywarden "));
         assert!(run(["keywarden", "--help"].into_iter())
             .expect("help succeeds")
-            .contains("broker|signer|node|db-gate|secrets-gate|gws-gate"));
+            .contains("broker|signer|node|db-gate|secrets-gate|gws-gate|aws-gate"));
         assert!(run(["keywarden", "signer", "--help"].into_iter())
             .expect("signer help succeeds")
             .contains("--socket"));
         assert!(run(["keywarden", "broker", "--help"].into_iter())
             .expect("broker help succeeds")
-            .contains("--socket-dir"));
+            .contains("--aws-gate-socket"));
         assert!(run(["keywarden", "node", "--help"].into_iter())
             .expect("node help succeeds")
             .contains("principals"));
@@ -2028,6 +2432,9 @@ mod tests {
         assert!(run(["keywarden", "gws-gate", "--help"].into_iter())
             .expect("gws-gate help succeeds")
             .contains("--accounts-file"));
+        assert!(run(["keywarden", "aws-gate", "--help"].into_iter())
+            .expect("aws-gate help succeeds")
+            .contains("--profiles-file"));
     }
 
     #[test]

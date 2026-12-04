@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
+use keywarden_aws_gate::{AwsSecretValue, GetCredentialsRequest};
 use keywarden_gws_gate::{AccessToken, GwsAccessLevel, MintTokenRequest};
 use keywarden_secrets_gate::{PodToken, SecretAction, SecretRelayRequest, SecretValue};
 use keywarden_signer::{
@@ -22,6 +23,7 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use tokio::sync::broadcast;
 
+use crate::aws_gate_client::AwsGateTransport;
 use crate::db_gate_client::DbGateTransport;
 use crate::error::BrokerError;
 use crate::gws_gate_client::GwsGateTransport;
@@ -100,6 +102,8 @@ pub struct BrokerConfig {
     pub secrets_gate: Option<Arc<dyn SecretsGateTransport>>,
     /// Optional client for the isolated `keywarden-gws-gate` role.
     pub gws_gate: Option<Arc<dyn GwsGateTransport>>,
+    /// Optional client for the isolated `keywarden-aws-gate` role.
+    pub aws_gate: Option<Arc<dyn AwsGateTransport>>,
 }
 
 impl fmt::Debug for BrokerConfig {
@@ -112,6 +116,7 @@ impl fmt::Debug for BrokerConfig {
             .field("has_db_gate", &self.db_gate.is_some())
             .field("has_secrets_gate", &self.secrets_gate.is_some())
             .field("has_gws_gate", &self.gws_gate.is_some())
+            .field("has_aws_gate", &self.aws_gate.is_some())
             .field("metrics_targets", &self.metrics_targets)
             .field("metrics_default_minutes", &self.metrics_default_minutes)
             .field("metrics_max_minutes", &self.metrics_max_minutes)
@@ -151,6 +156,7 @@ impl BrokerConfig {
             db_gate: None,
             secrets_gate: None,
             gws_gate: None,
+            aws_gate: None,
         }
     }
 }
@@ -366,6 +372,59 @@ impl fmt::Debug for GwsTokenResponse {
             .field("access_token", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
             .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+/// Request payload for owner-approved read-only `aws-sso-read` credential minting.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsSsoReadRequest {
+    pub session: String,
+    pub account_id: String,
+    pub role_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    pub token: String,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+impl fmt::Debug for AwsSsoReadRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSsoReadRequest")
+            .field("session", &self.session)
+            .field("account_id", &self.account_id)
+            .field("role_name", &self.role_name)
+            .field("region", &self.region)
+            .field("token", &"[REDACTED]")
+            .field("has_sa_token", &self.sa_token.is_some())
+            .finish()
+    }
+}
+
+/// Response payload for owner-approved read-only `aws-sso-read` credential minting.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsSsoReadResponse {
+    pub access_key_id: String,
+    pub secret_access_key: AwsSecretValue,
+    pub session_token: AwsSecretValue,
+    pub expires_at: String,
+    pub region: String,
+    pub account_id: String,
+    pub role_name: String,
+}
+
+impl fmt::Debug for AwsSsoReadResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSsoReadResponse")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field("session_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("region", &self.region)
+            .field("account_id", &self.account_id)
+            .field("role_name", &self.role_name)
             .finish()
     }
 }
@@ -2033,6 +2092,201 @@ impl BrokerService {
             access_token: minted.access_token,
             expires_at,
             scopes: minted.scopes,
+        })
+    }
+
+    /// Verifies an owner-approved `aws-sso-read` PASETO token, spends its single-use
+    /// nonce, fetches short-lived read-only AWS SSO temporary credentials through
+    /// `keywarden-aws-gate`, and writes an audit record without storing secret values.
+    pub async fn request_aws_sso_read(
+        &self,
+        mut peer: PeerIdentity,
+        req: AwsSsoReadRequest,
+    ) -> Result<AwsSsoReadResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.request_aws_sso_read_inner(&peer, req).await;
+        self.metrics
+            .observe_request("broker", "aws_sso_read", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn request_aws_sso_read_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: AwsSsoReadRequest,
+    ) -> Result<AwsSsoReadResponse, BrokerError> {
+        let aws_gate = self.cfg.aws_gate.as_ref().ok_or_else(|| {
+            BrokerError::Config("aws-gate is not configured on this broker".to_owned())
+        })?;
+
+        if req.session.is_empty() || req.session.trim() != req.session {
+            return Err(BrokerError::InvalidRequest(
+                "session must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.account_id.is_empty() || req.account_id.trim() != req.account_id {
+            return Err(BrokerError::InvalidRequest(
+                "account_id must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.role_name.is_empty() || req.role_name.trim() != req.role_name {
+            return Err(BrokerError::InvalidRequest(
+                "role_name must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if let Some(ref region) = req.region {
+            if region.is_empty() || region.trim() != region {
+                return Err(BrokerError::InvalidRequest(
+                    "region must be non-empty and trimmed".to_owned(),
+                ));
+            }
+        }
+
+        let now = self.now();
+        let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+        opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
+        opts.max_grant_minutes = self.cfg.max_grant_minutes;
+
+        let verified = match verify_token(&req.token, &self.cfg.issuer_keys, &opts) {
+            Ok(v) => v,
+            Err(err) => {
+                let iss = match &err {
+                    TokenError::IssuerMismatch { actual, .. } => actual.as_str(),
+                    _ => "unknown",
+                };
+                self.metrics.record_approval_token(iss, "invalid");
+                return Err(BrokerError::InvalidToken(err));
+            }
+        };
+
+        let claims = &verified.claims;
+        if claims.kind != TokenKind::AwsSsoRead {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_kind");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "expected aws-sso-read kind, got '{}'",
+                claims.kind.as_str()
+            )));
+        }
+        if claims.pod != peer.pod_uid {
+            self.metrics
+                .record_approval_token(&claims.iss, "pod_mismatch");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token pod '{}' does not match caller pod '{}'",
+                claims.pod, peer.pod_uid
+            )));
+        }
+        if claims.session != req.session {
+            self.metrics
+                .record_approval_token(&claims.iss, "session_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token session does not match request session".to_owned(),
+            ));
+        }
+        if claims.aws_account_id.as_deref() != Some(req.account_id.as_str()) {
+            self.metrics
+                .record_approval_token(&claims.iss, "account_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token aws_account_id does not match request account_id".to_owned(),
+            ));
+        }
+        if claims.aws_role.as_deref() != Some(req.role_name.as_str()) {
+            self.metrics
+                .record_approval_token(&claims.iss, "role_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token aws_role does not match request role_name".to_owned(),
+            ));
+        }
+        if let Some(ref token_region) = claims.aws_region {
+            if let Some(ref req_region) = req.region {
+                if req_region != token_region {
+                    self.metrics
+                        .record_approval_token(&claims.iss, "region_mismatch");
+                    return Err(BrokerError::ClaimMismatch(
+                        "token aws_region does not match request region".to_owned(),
+                    ));
+                }
+            }
+        }
+        if claims.minutes == 0 || claims.minutes > self.cfg.max_grant_minutes {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_minutes");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token minutes must be between 1 and {}",
+                self.cfg.max_grant_minutes
+            )));
+        }
+
+        let grant_id = generate_grant_id();
+        let spend = self
+            .store
+            .spend_nonce(&claims.jti, &grant_id, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("spend_nonce");
+            })?;
+        match spend {
+            SpendOutcome::Spent => {
+                self.metrics.record_approval_token(&claims.iss, "valid");
+            }
+            SpendOutcome::AlreadySpent => {
+                self.metrics.record_approval_token(&claims.iss, "spent");
+                return Err(BrokerError::TokenSpent);
+            }
+            SpendOutcome::Cancelled => {
+                self.metrics.record_approval_token(&claims.iss, "cancelled");
+                return Err(BrokerError::TokenCancelled);
+            }
+        }
+
+        let effective_region = req.region.clone().or_else(|| claims.aws_region.clone());
+        let cred_req = GetCredentialsRequest {
+            account_id: req.account_id.clone(),
+            role_name: req.role_name.clone(),
+            region: effective_region,
+        };
+        let creds = aws_gate.get_credentials(&cred_req).await?;
+        let expires_at = keywarden_token::format_utc_rfc3339(creds.expires_at).unwrap_or_default();
+
+        let _ = self
+            .store
+            .append_audit(&NewAuditRecord {
+                kind: GrantKind::AwsSsoRead.as_str().to_owned(),
+                action: "mint".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session),
+                issuer: Some(claims.iss.clone()),
+                approver: Some(claims.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "grant_id": grant_id,
+                    "account_id": req.account_id,
+                    "role_name": req.role_name,
+                    "region": creds.region,
+                    "access_key_id": creds.access_key_id,
+                    "expires_at": expires_at,
+                    "jti": claims.jti,
+                }),
+                created_at: now,
+            })
+            .await;
+
+        self.metrics
+            .record_grant(GrantKind::AwsSsoRead.as_str(), "mint");
+
+        Ok(AwsSsoReadResponse {
+            access_key_id: creds.access_key_id,
+            secret_access_key: creds.secret_access_key,
+            session_token: creds.session_token,
+            expires_at,
+            region: creds.region,
+            account_id: req.account_id,
+            role_name: req.role_name,
         })
     }
 

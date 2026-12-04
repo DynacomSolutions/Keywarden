@@ -216,7 +216,7 @@ fn mcp_stdio_round_trip_all_tools_and_access_kinds() {
     let tools = responses[2]["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
 
     // ssh -> RequestCard with deep link
     let ssh_card = &responses[3]["result"]["structuredContent"];
@@ -322,6 +322,7 @@ fn acp_manifest_is_valid_and_complete() {
             "keywarden_revoke_access",
             "keywarden_request_cloudwarden_secret",
             "keywarden_request_gws_token",
+            "keywarden_request_aws_sso_read",
         ]
     );
     for tool in tools {
@@ -1323,6 +1324,161 @@ fn unix_socket_broker_client_forwards_cloudwarden_secret_and_gws_token() {
         .expect("request_gws_token");
     assert_eq!(gws.access_token, "ya29.test-token");
     assert_eq!(gws.account, "ops-mail");
+
+    server_thread.join().expect("server thread exits cleanly");
+}
+
+#[test]
+fn mcp_tool_for_aws_sso_read() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+    let server = McpServer::new(
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+        McpConfig::default(),
+    );
+
+    let input_lines = vec![
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request_aws_sso_read",
+                "arguments": {
+                    "session": "sess-1",
+                    "account_id": "123456789012",
+                    "role_name": "ReadOnlyAudit",
+                    "region": "us-east-1",
+                    "token": "v4.public.aws-token"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request_aws_sso_read",
+                "arguments": {
+                    "session": "sess-1",
+                    "account_id": "not-12-digits",
+                    "role_name": "ReadOnlyAudit",
+                    "token": "v4.public.aws-token"
+                }
+            }
+        }),
+    ];
+
+    let mut wire_in = String::new();
+    for line in &input_lines {
+        wire_in.push_str(&serde_json::to_string(line).expect("serialize"));
+        wire_in.push('\n');
+    }
+    let mut wire_out = Vec::new();
+    server
+        .serve_io(Cursor::new(wire_in.as_bytes()), &mut wire_out)
+        .expect("serve_io succeeds");
+
+    let responses: Vec<Value> = String::from_utf8(wire_out)
+        .expect("UTF-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON"))
+        .collect();
+    assert_eq!(responses.len(), 3);
+
+    // 1. tools/list includes keywarden_request_aws_sso_read.
+    let tool_names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"keywarden_request_aws_sso_read"));
+
+    // 2. Valid aws_sso_read succeeds and keeps secret_access_key / session_token out of markdown.
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["account_id"],
+        "123456789012"
+    );
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["role_name"],
+        "ReadOnlyAudit"
+    );
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["region"],
+        "us-east-1"
+    );
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["secret_access_key"],
+        "mock-aws-secret-access-key"
+    );
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["session_token"],
+        "mock-aws-session-token"
+    );
+    let md = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("markdown text");
+    assert!(!md.contains("mock-aws-secret-access-key"));
+    assert!(!md.contains("mock-aws-session-token"));
+
+    // 3. Invalid account_id returns tool error.
+    assert_eq!(responses[2]["result"]["isError"], true);
+}
+
+#[test]
+fn unix_socket_broker_client_forwards_aws_sso_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("keywarden.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+    let server_thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        reader.read_line(&mut line).expect("read rpc line");
+        let req: Value = serde_json::from_str(&line).expect("parse rpc request");
+
+        assert_eq!(req["op"], "request_aws_sso_read");
+        assert_eq!(req["account_id"], "123456789012");
+        assert_eq!(req["role_name"], "ReadOnlyAudit");
+        assert_eq!(req["region"], "us-east-1");
+
+        let resp = json!({
+            "ok": true,
+            "aws_sso_read": {
+                "access_key_id": "ASIAEXAMPLE000000001",
+                "secret_access_key": "test-secret-access-key",
+                "session_token": "test-session-token",
+                "expires_at": "2027-01-01T01:00:00Z",
+                "region": "us-east-1",
+                "account_id": "123456789012",
+                "role_name": "ReadOnlyAudit"
+            }
+        });
+        let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
+        writeln!(stream, "{encoded}").expect("write rpc response");
+        stream.flush().expect("flush rpc response");
+    });
+
+    let client = UnixSocketBrokerClient::new(&sock_path);
+    let res = client
+        .request_aws_sso_read(&keywarden_mcp::AwsSsoReadRequest {
+            session: "sess-1".to_owned(),
+            account_id: "123456789012".to_owned(),
+            role_name: "ReadOnlyAudit".to_owned(),
+            region: Some("us-east-1".to_owned()),
+            token: "v4.public.tok".to_owned(),
+            sa_token: None,
+        })
+        .expect("request_aws_sso_read");
+    assert_eq!(res.access_key_id, "ASIAEXAMPLE000000001");
+    assert_eq!(res.secret_access_key, "test-secret-access-key");
+    assert_eq!(res.session_token, "test-session-token");
+    assert_eq!(res.region, "us-east-1");
+    assert_eq!(res.account_id, "123456789012");
+    assert_eq!(res.role_name, "ReadOnlyAudit");
 
     server_thread.join().expect("server thread exits cleanly");
 }

@@ -676,6 +676,59 @@ impl fmt::Debug for GwsTokenResult {
     }
 }
 
+/// Request payload for `request_aws_sso_read` over the broker Unix socket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsSsoReadRequest {
+    pub session: String,
+    pub account_id: String,
+    pub role_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_token: Option<String>,
+}
+
+impl fmt::Debug for AwsSsoReadRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSsoReadRequest")
+            .field("session", &self.session)
+            .field("account_id", &self.account_id)
+            .field("role_name", &self.role_name)
+            .field("region", &self.region)
+            .field("token", &"[REDACTED]")
+            .field("has_sa_token", &self.sa_token.is_some())
+            .finish()
+    }
+}
+
+/// Response payload for `request_aws_sso_read`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsSsoReadResult {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: String,
+    pub expires_at: String,
+    pub region: String,
+    pub account_id: String,
+    pub role_name: String,
+}
+
+impl fmt::Debug for AwsSsoReadResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSsoReadResult")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field("session_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("region", &self.region)
+            .field("account_id", &self.account_id)
+            .field("role_name", &self.role_name)
+            .finish()
+    }
+}
+
 /// Errors returned by a [`BrokerClient`] implementation.
 #[derive(Debug, Error)]
 pub enum BrokerError {
@@ -743,6 +796,12 @@ pub trait BrokerClient: Send + Sync + fmt::Debug {
 
     /// Requests an owner-approved short-lived Google Workspace access token via `gws-gate`.
     fn request_gws_token(&self, req: &GwsTokenRequest) -> Result<GwsTokenResult, BrokerError>;
+
+    /// Requests owner-approved short-lived read-only AWS SSO temporary credentials via `aws-gate`.
+    fn request_aws_sso_read(
+        &self,
+        req: &AwsSsoReadRequest,
+    ) -> Result<AwsSsoReadResult, BrokerError>;
 }
 
 /// Line-delimited JSON RPC client talking to the local Keywarden broker Unix socket.
@@ -1086,6 +1145,16 @@ impl BrokerClient for UnixSocketBrokerClient {
         let body = serde_json::to_value(req)
             .map_err(|e| BrokerError::Protocol(format!("encode request_gws_token: {e}")))?;
         self.call_agent_op("request_gws_token", body, "gws_token")
+    }
+
+    fn request_aws_sso_read(
+        &self,
+        req: &AwsSsoReadRequest,
+    ) -> Result<AwsSsoReadResult, BrokerError> {
+        validate_aws_sso_read_request(req)?;
+        let body = serde_json::to_value(req)
+            .map_err(|e| BrokerError::Protocol(format!("encode request_aws_sso_read: {e}")))?;
+        self.call_agent_op("request_aws_sso_read", body, "aws_sso_read")
     }
 }
 
@@ -1703,6 +1772,31 @@ impl BrokerClient for InMemoryBrokerClient {
             scopes,
         })
     }
+
+    fn request_aws_sso_read(
+        &self,
+        req: &AwsSsoReadRequest,
+    ) -> Result<AwsSsoReadResult, BrokerError> {
+        validate_aws_sso_read_request(req)?;
+        let guard = self.state.lock().expect("in-memory broker lock poisoned");
+        if guard.db_down {
+            return Err(BrokerError::Remote {
+                code: "unavailable".to_owned(),
+                message: "database unavailable; aws sso credential minting fails closed".to_owned(),
+            });
+        }
+        let expires_at = format_utc_rfc3339(guard.now + TimeDuration::minutes(60))
+            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+        Ok(AwsSsoReadResult {
+            access_key_id: "ASIAEXAMPLE000000001".to_owned(),
+            secret_access_key: "mock-aws-secret-access-key".to_owned(),
+            session_token: "mock-aws-session-token".to_owned(),
+            expires_at,
+            region: req.region.clone().unwrap_or_else(|| "us-east-1".to_owned()),
+            account_id: req.account_id.clone(),
+            role_name: req.role_name.clone(),
+        })
+    }
 }
 
 fn validate_cloudwarden_secret_request(req: &CloudwardenSecretRequest) -> Result<(), BrokerError> {
@@ -1756,6 +1850,37 @@ fn validate_gws_token_request(req: &GwsTokenRequest) -> Result<(), BrokerError> 
         return Err(BrokerError::InvalidRequest(
             "account must be non-empty and trimmed".to_owned(),
         ));
+    }
+    if !is_non_empty_trimmed(&req.token) {
+        return Err(BrokerError::InvalidRequest(
+            "token must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_aws_sso_read_request(req: &AwsSsoReadRequest) -> Result<(), BrokerError> {
+    if !is_non_empty_trimmed(&req.session) {
+        return Err(BrokerError::InvalidRequest(
+            "session must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if req.account_id.len() != 12 || !req.account_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BrokerError::InvalidRequest(
+            "account_id must be exactly 12 ASCII digits".to_owned(),
+        ));
+    }
+    if !is_non_empty_trimmed(&req.role_name) {
+        return Err(BrokerError::InvalidRequest(
+            "role_name must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if let Some(ref region) = req.region {
+        if !is_non_empty_trimmed(region) {
+            return Err(BrokerError::InvalidRequest(
+                "region must be non-empty and trimmed".to_owned(),
+            ));
+        }
     }
     if !is_non_empty_trimmed(&req.token) {
         return Err(BrokerError::InvalidRequest(

@@ -1,5 +1,6 @@
 //! Keywarden `broker` role and PostgreSQL `Store` trait.
 
+pub mod aws_gate_client;
 pub mod db_gate_client;
 pub mod error;
 pub mod gws_gate_client;
@@ -16,6 +17,7 @@ pub mod signer_client;
 pub mod spool;
 pub mod store;
 
+pub use aws_gate_client::{AwsGateClient, AwsGateTransport};
 pub use db_gate_client::{DbGateClient, DbGateTransport};
 pub use error::BrokerError;
 pub use gws_gate_client::{GwsGateClient, GwsGateTransport};
@@ -33,14 +35,15 @@ pub use rpc::{
 pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_SA_DIR};
 pub use secrets_gate_client::{SecretsGateClient, SecretsGateTransport};
 pub use service::{
-    ActiveGrantSummary, AttestedNodeStatus, BrokerConfig, BrokerService, CloudwardenSecretRequest,
-    CloudwardenSecretResponse, DbReadQueryRequest, DbReadQueryResponse, DbReadRequest,
-    DbReadResponse, GwsTokenRequest, GwsTokenResponse, MetricsScrapeRequest, MetricsScrapeResponse,
-    RevokeAccessRequest, RevokeAccessResponse, RevokeRequest, RevokeResponse, ShadowCompareRequest,
-    ShadowCompareResponse, SshAccessRequest, SshAccessResponse, StatusResponse,
-    SubmitAttestationResponse, TeeShadowDecision, TeeShadowLimits, TeeShadowPayload, TeeShadowPod,
-    DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES,
-    DEFAULT_METRICS_MAX_TARGETS, DEFAULT_METRICS_PER_HOUR,
+    ActiveGrantSummary, AttestedNodeStatus, AwsSsoReadRequest, AwsSsoReadResponse, BrokerConfig,
+    BrokerService, CloudwardenSecretRequest, CloudwardenSecretResponse, DbReadQueryRequest,
+    DbReadQueryResponse, DbReadRequest, DbReadResponse, GwsTokenRequest, GwsTokenResponse,
+    MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse,
+    RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
+    SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
+    TeeShadowLimits, TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX,
+    DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS,
+    DEFAULT_METRICS_PER_HOUR,
 };
 pub use shadow::ShadowServer;
 pub use signer_client::SignerClient;
