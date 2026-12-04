@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use keywarden_broker::{
     AgentRequest, AgentResponse, AgentServer, AgentServerConfig, BrokerConfig, BrokerError,
-    BrokerService, GrantKind, GrantState, InMemoryStore, LabelOp, MetricsScrapeRequest,
-    PeerIdentity, RecordingPodLabeler, RevokeAccessRequest, RevokeSpool, ServiceAccountClaims,
-    ServiceAccountVerifier, SignerClient, StaticPeerIdentityResolver, Store,
+    BrokerService, GrantKind, GrantState, InMemoryStore, KubePodLabeler, KubePodLabelerConfig,
+    LabelOp, MetricsScrapeRequest, PeerIdentity, RecordingPodLabeler, RevokeAccessRequest,
+    RevokeSpool, ServiceAccountClaims, ServiceAccountVerifier, SignerClient,
+    StaticPeerIdentityResolver, Store,
 };
 use keywarden_signer::NodeKeyRing;
 use keywarden_token::TrustedKeyRing;
@@ -755,4 +756,151 @@ async fn unix_socket_rpc_metrics_scrape_and_revoke_access_end_to_end() {
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
     assert!(!sock_path.exists());
+}
+
+#[tokio::test]
+async fn broker_with_kube_pod_labeler_patches_and_removes_individual_labels() {
+    use serde_json::{json, Value};
+    use std::time::Duration as StdDuration;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock kube api");
+    let addr = listener.local_addr().expect("mock addr");
+    let patches: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let patches_bg = Arc::clone(&patches);
+
+    let pod_uid = "12345678-90ab-cdef-1234-567890abcdef";
+    let resp_body = json!({
+        "metadata": {
+            "name": "worker-0",
+            "namespace": "agents",
+            "uid": pod_uid
+        }
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body).await;
+            }
+            let parsed: Value = serde_json::from_slice(&body).expect("valid patch json");
+            patches_bg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((path, parsed));
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = token_dir.path().join("token");
+    std::fs::write(&token_path, "broker-sa-token").expect("write token");
+
+    let kube_labeler = Arc::new(
+        KubePodLabeler::new(KubePodLabelerConfig {
+            api_base_url: format!("http://{addr}"),
+            token_path,
+            ca_cert_path: None,
+            timeout: StdDuration::from_secs(5),
+        })
+        .expect("create KubePodLabeler"),
+    );
+
+    let env = TestBroker::build(|cfg| {
+        cfg.pod_labeler = kube_labeler;
+    });
+    let peer = test_peer(pod_uid, "agents");
+
+    env.service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(15),
+                reason: "check app latency".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("grant app metrics");
+
+    env.service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "db".to_owned(),
+                minutes: Some(15),
+                reason: "check db latency".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("grant db metrics");
+
+    let revoked = env
+        .service
+        .revoke_access(
+            peer,
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: Some("app".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke app metrics");
+    assert_eq!(revoked.revoked_count, 1);
+
+    server.abort();
+
+    let recorded = patches.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].0, "/api/v1/namespaces/agents/pods/worker-0");
+    assert_eq!(
+        recorded[0].1,
+        json!({"metadata": {"labels": {"keywarden.io/access-metrics-app": "granted"}}})
+    );
+    assert_eq!(recorded[1].0, "/api/v1/namespaces/agents/pods/worker-0");
+    assert_eq!(
+        recorded[1].1,
+        json!({"metadata": {"labels": {"keywarden.io/access-metrics-db": "granted"}}})
+    );
+    assert_eq!(recorded[2].0, "/api/v1/namespaces/agents/pods/worker-0");
+    assert_eq!(
+        recorded[2].1,
+        json!({"metadata": {"labels": {"keywarden.io/access-metrics-app": null}}})
+    );
 }

@@ -1386,7 +1386,13 @@ impl BrokerService {
         if let Err(err) = self
             .cfg
             .pod_labeler
-            .apply_access_label(namespace, &peer.pod_uid, &label_key, "granted")
+            .apply_access_label(
+                namespace,
+                &peer.pod_uid,
+                peer.pod_name.as_deref(),
+                &label_key,
+                "granted",
+            )
             .await
         {
             record.state = GrantState::Revoked;
@@ -2393,7 +2399,12 @@ impl BrokerService {
             if !still_needed_labels.contains(&label_key) {
                 self.cfg
                     .pod_labeler
-                    .remove_access_label(namespace, &peer.pod_uid, &label_key)
+                    .remove_access_label(
+                        namespace,
+                        &peer.pod_uid,
+                        peer.pod_name.as_deref(),
+                        &label_key,
+                    )
                     .await?;
             }
         }

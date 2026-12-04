@@ -27,7 +27,10 @@ pub use identity::{
     PeerIdentityResolver, ServiceAccountClaims, ServiceAccountVerifier, StaticPeerIdentityResolver,
 };
 pub use metrics::BrokerMetrics;
-pub use pod_labeler::{LabelOp, NoopPodLabeler, PodLabeler, RecordingPodLabeler};
+pub use pod_labeler::{
+    KubePodLabeler, KubePodLabelerConfig, LabelOp, NoopPodLabeler, PodLabeler, RecordingPodLabeler,
+    DEFAULT_KUBE_LABELER_TIMEOUT,
+};
 pub use rpc::{
     publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
     NodeRequest, NodeResponse, NodeServer,
