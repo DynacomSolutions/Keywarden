@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Keywarden">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#tile)"/>
+  <path fill="#ffffff" fill-rule="evenodd" d="M31 6 47 11.5V22c0 8.2-5.6 13.6-12 16.4V42h9v6h-9v3h7v6H27V38.400C20.600 35.600 15 30.200 15 22V11.500ZM31 15.500a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z"/>
+</svg>
