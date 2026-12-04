@@ -17,7 +17,7 @@ use keywarden_aws_gate::{
 };
 use keywarden_broker::{
     AgentServer, AgentServerConfig, AwsGateClient, BrokerConfig, BrokerService, DbGateClient,
-    GwsGateClient, InMemoryStore, LinuxPeerIdentityResolver, MetricsHttpServer,
+    GwsGateClient, InMemoryStore, KubePodLabeler, LinuxPeerIdentityResolver, MetricsHttpServer,
     NamespaceRestrictedVerifier, NodeServer, PostgresConfig, PostgresStore, RevokeSpool,
     SecretsGateClient, ShadowServer, SignerClient, Store, TokenReviewVerifier,
     DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
@@ -152,7 +152,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -406,6 +406,7 @@ struct BrokerCli {
     static_targets_path: Option<PathBuf>,
     metrics_targets: BTreeMap<String, Vec<u16>>,
     access_label_prefix: String,
+    kube_pod_labeler: bool,
     max_grant_minutes: u32,
     max_window_minutes: u32,
     require_sa_token: bool,
@@ -475,6 +476,7 @@ where
     let mut static_targets_path: Option<PathBuf> = None;
     let mut metrics_targets: BTreeMap<String, Vec<u16>> = BTreeMap::new();
     let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
+    let mut kube_pod_labeler = false;
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
     let mut require_sa_token = false;
@@ -599,6 +601,7 @@ where
                 }
                 access_label_prefix = val;
             }
+            "--kube-pod-labeler" => kube_pod_labeler = true,
             "--require-sa-token" => require_sa_token = true,
             "--sa-audience" => sa_audience = Some(next_val("--sa-audience")?),
             "--allowed-namespace" => allowed_namespaces.push(next_val("--allowed-namespace")?),
@@ -678,6 +681,7 @@ where
         static_targets_path,
         metrics_targets,
         access_label_prefix,
+        kube_pod_labeler,
         max_grant_minutes,
         max_window_minutes,
         require_sa_token,
@@ -746,6 +750,7 @@ where
         static_targets_path,
         metrics_targets,
         access_label_prefix,
+        kube_pod_labeler,
         max_grant_minutes,
         max_window_minutes,
         require_sa_token,
@@ -768,6 +773,10 @@ where
     broker_cfg.max_window_minutes = max_window_minutes;
     broker_cfg.metrics_targets = metrics_targets;
     broker_cfg.access_label_prefix = access_label_prefix;
+    if kube_pod_labeler {
+        let labeler = KubePodLabeler::in_cluster().map_err(|e| e.to_string())?;
+        broker_cfg.pod_labeler = Arc::new(labeler);
+    }
     if let (Some(sock), Some(uid)) = (db_gate_socket, db_gate_uid) {
         broker_cfg.db_gate = Some(Arc::new(DbGateClient::new(sock, uid)));
     }
@@ -2392,6 +2401,52 @@ mod tests {
         let err = parse_broker_args(uid_only.into_iter(), Some("pod-1".to_owned()))
             .expect_err("uid without socket must fail");
         assert!(err.contains("--aws-gate-socket"));
+    }
+
+    #[test]
+    fn broker_kube_pod_labeler_flag_is_parsed() {
+        let base = [
+            "--socket-dir",
+            "/run/kw",
+            "--signer-socket",
+            "/run/signer.sock",
+            "--signer-uid",
+            "1000",
+            "--spool-dir",
+            "/var/spool/kw",
+            "--metrics-addr",
+            "127.0.0.1:9100",
+            "--deployment-id",
+            "dep-1",
+            "--issuer-keys",
+            "/etc/kw/issuer.json",
+            "--node-keys",
+            "/etc/kw/nodes.json",
+            "--in-memory-store",
+        ];
+
+        // Disabled by default.
+        let parsed = parse_broker_args(base.into_iter(), Some("pod-1".to_owned()))
+            .expect("broker without --kube-pod-labeler succeeds");
+        let BrokerParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(!cli.kube_pod_labeler);
+
+        // Enabled when --kube-pod-labeler is passed.
+        let mut with_flag = base.to_vec();
+        with_flag.push("--kube-pod-labeler");
+        let parsed = parse_broker_args(with_flag.into_iter(), Some("pod-1".to_owned()))
+            .expect("broker with --kube-pod-labeler succeeds");
+        let BrokerParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(cli.kube_pod_labeler);
+
+        // Help output documents the flag.
+        assert!(run(["keywarden", "broker", "--help"].into_iter())
+            .expect("broker help succeeds")
+            .contains("--kube-pod-labeler"));
     }
 
     #[test]
