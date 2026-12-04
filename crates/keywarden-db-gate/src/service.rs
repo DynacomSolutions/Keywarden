@@ -1,0 +1,285 @@
+//! Core `DbGateService` coordinating validation, HMAC derivation, and backend calls.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime};
+
+use crate::backend::{DbBackend, DbQueryResult};
+use crate::error::DbGateError;
+use crate::rfc3339_utc;
+use crate::role::{
+    group_name, parse_role_name, role_name, validate_pod_hash, validate_tenant, GateKey,
+};
+use crate::sql_guard::validate_read_only_sql;
+
+/// Minimum allowed TTL for `mint` requests (1 second).
+pub const MIN_MINT_TTL: Duration = Duration::seconds(1);
+/// Maximum allowed TTL for `mint` requests (61 minutes).
+pub const MAX_MINT_TTL: Duration = Duration::minutes(61);
+/// Default maximum rows returned per query.
+pub const DEFAULT_MAX_ROWS: usize = 1000;
+/// Default maximum serialised row bytes returned per query (1 MiB).
+pub const DEFAULT_MAX_BYTES: usize = 1024 * 1024;
+/// Default grace window after expiry before `sweep` drops an expired role (5 minutes).
+pub const DEFAULT_SWEEP_GRACE: Duration = Duration::minutes(5);
+
+/// Clock callback used for deterministic testing of TTL, expiry, and sweep windows.
+pub type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+/// Configuration for [`DbGateService`].
+#[derive(Debug, Clone)]
+pub struct DbGateConfig {
+    /// Strict allowlist of permitted tenant database names.
+    pub allowed_tenants: BTreeSet<String>,
+    /// Maximum rows returned by a single `query` call (default `1000`).
+    pub max_rows: usize,
+    /// Maximum serialised row bytes returned by a single `query` call (default `1 MiB`).
+    pub max_bytes: usize,
+    /// Grace duration after `VALID UNTIL` before `sweep` drops a role (default 5 minutes).
+    pub sweep_grace: Duration,
+}
+
+impl DbGateConfig {
+    /// Creates a configuration with the given allowed tenant set and default limits.
+    #[must_use]
+    pub fn new(allowed_tenants: BTreeSet<String>) -> Self {
+        Self {
+            allowed_tenants,
+            max_rows: DEFAULT_MAX_ROWS,
+            max_bytes: DEFAULT_MAX_BYTES,
+            sweep_grace: DEFAULT_SWEEP_GRACE,
+        }
+    }
+}
+
+/// Response payload for `healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthzResponse {
+    pub status: String,
+}
+
+/// Response payload for `mint`.
+///
+/// The derived role password is never included in this response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintResponse {
+    pub role: String,
+    pub group: String,
+    #[serde(with = "rfc3339_utc")]
+    pub not_after: OffsetDateTime,
+}
+
+/// Response payload for `drop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropResponse {
+    pub dropped: Vec<String>,
+}
+
+/// Response payload for `sweep`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepResponse {
+    pub dropped: Vec<String>,
+}
+
+/// Core database gate service.
+pub struct DbGateService {
+    config: DbGateConfig,
+    gate_key: GateKey,
+    backend: Arc<dyn DbBackend>,
+    clock: ClockFn,
+}
+
+impl fmt::Debug for DbGateService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbGateService")
+            .field("config", &self.config)
+            .field("gate_key", &self.gate_key)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl DbGateService {
+    /// Creates a new [`DbGateService`] using the system UTC clock.
+    pub fn new(
+        config: DbGateConfig,
+        gate_key: GateKey,
+        backend: Arc<dyn DbBackend>,
+    ) -> Result<Self, DbGateError> {
+        Self::with_clock(config, gate_key, backend, Arc::new(OffsetDateTime::now_utc))
+    }
+
+    /// Creates a new [`DbGateService`] with a custom clock for deterministic tests.
+    pub fn with_clock(
+        config: DbGateConfig,
+        gate_key: GateKey,
+        backend: Arc<dyn DbBackend>,
+        clock: ClockFn,
+    ) -> Result<Self, DbGateError> {
+        for tenant in &config.allowed_tenants {
+            validate_tenant(tenant).map_err(|_| {
+                DbGateError::Config(format!("invalid tenant '{tenant}' in allowed_tenants"))
+            })?;
+        }
+        if config.max_rows == 0 {
+            return Err(DbGateError::Config("max_rows must be positive".to_owned()));
+        }
+        if config.max_bytes == 0 {
+            return Err(DbGateError::Config("max_bytes must be positive".to_owned()));
+        }
+        if config.sweep_grace.is_negative() {
+            return Err(DbGateError::Config(
+                "sweep_grace must not be negative".to_owned(),
+            ));
+        }
+        Ok(Self {
+            config,
+            gate_key,
+            backend,
+            clock,
+        })
+    }
+
+    /// Checks backend health by calling [`DbBackend::ping`].
+    pub async fn healthz(&self) -> Result<HealthzResponse, DbGateError> {
+        self.backend.ping().await?;
+        Ok(HealthzResponse {
+            status: "ok".to_owned(),
+        })
+    }
+
+    /// Mints or refreshes the ephemeral role `agro_<pod_hash>_<tenant>` with group `agent_ro_<tenant>`.
+    pub async fn mint(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+        not_after: OffsetDateTime,
+    ) -> Result<MintResponse, DbGateError> {
+        validate_pod_hash(pod_hash)?;
+        self.check_allowed_tenant(tenant)?;
+
+        let now = (self.clock)();
+        let ttl = not_after - now;
+        if ttl < MIN_MINT_TTL || ttl > MAX_MINT_TTL {
+            return Err(DbGateError::InvalidRequest(
+                "not_after must be between 1 second and 61 minutes from now".to_owned(),
+            ));
+        }
+
+        let role = role_name(pod_hash, tenant)?;
+        let group = group_name(tenant)?;
+        let password = self.gate_key.derive_password(&role, not_after);
+
+        self.backend
+            .mint(&role, &group, password.as_str(), not_after)
+            .await?;
+
+        Ok(MintResponse {
+            role,
+            group,
+            not_after,
+        })
+    }
+
+    /// Runs a validated read-only SQL query using the derived ephemeral role credentials.
+    pub async fn query(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+        not_after: OffsetDateTime,
+        sql: &str,
+    ) -> Result<DbQueryResult, DbGateError> {
+        validate_pod_hash(pod_hash)?;
+        self.check_allowed_tenant(tenant)?;
+
+        let now = (self.clock)();
+        if not_after <= now {
+            return Err(DbGateError::Expired(
+                "not_after must be in the future".to_owned(),
+            ));
+        }
+
+        validate_read_only_sql(sql)?;
+
+        let role = role_name(pod_hash, tenant)?;
+        let password = self.gate_key.derive_password(&role, not_after);
+
+        self.backend
+            .query(
+                &role,
+                password.as_str(),
+                tenant,
+                sql,
+                self.config.max_rows,
+                self.config.max_bytes,
+            )
+            .await
+    }
+
+    /// Drops all managed `agro_<pod_hash>_*` roles belonging to `pod_hash`.
+    pub async fn drop(&self, pod_hash: &str) -> Result<DropResponse, DbGateError> {
+        validate_pod_hash(pod_hash)?;
+
+        let roles = self.backend.list_roles().await?;
+        let mut dropped = Vec::new();
+        for role in roles.keys() {
+            if let Some((role_pod_hash, _tenant)) = parse_role_name(role) {
+                if role_pod_hash == pod_hash {
+                    self.backend.drop_role(role).await?;
+                    dropped.push(role.clone());
+                }
+            }
+        }
+        Ok(DropResponse { dropped })
+    }
+
+    /// Sweeps stale `agro_*` roles.
+    ///
+    /// Drops any managed `agro_*` role whose expiry is older than `now - sweep_grace`
+    /// (5 minutes by default), or whose `pod_hash` is absent from `active_pod_hashes`
+    /// when that set is provided.
+    pub async fn sweep(
+        &self,
+        active_pod_hashes: Option<&BTreeSet<String>>,
+    ) -> Result<SweepResponse, DbGateError> {
+        if let Some(active) = active_pod_hashes {
+            for pod_hash in active {
+                validate_pod_hash(pod_hash)?;
+            }
+        }
+
+        let now = (self.clock)();
+        let expired_cutoff = now - self.config.sweep_grace;
+        let roles = self.backend.list_roles().await?;
+
+        let mut dropped = Vec::new();
+        for (role, valid_until) in roles {
+            let Some((pod_hash, _tenant)) = parse_role_name(&role) else {
+                continue;
+            };
+
+            let expired_past_grace = valid_until.is_some_and(|exp| exp < expired_cutoff);
+            let pod_inactive = active_pod_hashes.is_some_and(|active| !active.contains(pod_hash));
+
+            if expired_past_grace || pod_inactive {
+                self.backend.drop_role(&role).await?;
+                dropped.push(role);
+            }
+        }
+
+        Ok(SweepResponse { dropped })
+    }
+
+    fn check_allowed_tenant(&self, tenant: &str) -> Result<(), DbGateError> {
+        validate_tenant(tenant)?;
+        if !self.config.allowed_tenants.contains(tenant) {
+            return Err(DbGateError::TenantNotAllowed(format!(
+                "tenant '{tenant}' is not in the allowlist"
+            )));
+        }
+        Ok(())
+    }
+}
