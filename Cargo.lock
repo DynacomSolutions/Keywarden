@@ -715,13 +715,16 @@ version = "0.1.0"
 dependencies = [
  "keywarden-broker",
  "keywarden-db-gate",
+ "keywarden-gws-gate",
  "keywarden-node",
+ "keywarden-secrets-gate",
  "keywarden-signer",
  "keywarden-token",
  "nix",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -732,10 +735,14 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "keywarden-db-gate",
+ "keywarden-gws-gate",
+ "keywarden-secrets-gate",
  "keywarden-signer",
  "keywarden-token",
  "nix",
+ "rand 0.8.8",
  "rand_core 0.6.4",
+ "rsa",
  "rustix 1.1.6",
  "rustls",
  "rustls-pemfile",
@@ -748,6 +755,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "zeroize",
 ]
 
 [[package]]

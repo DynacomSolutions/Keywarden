@@ -5,12 +5,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
+use keywarden_gws_gate::{AccessToken, GwsAccessLevel, MintTokenRequest};
+use keywarden_secrets_gate::{PodToken, SecretAction, SecretRelayRequest, SecretValue};
 use keywarden_signer::{
     parse_ed25519_public_key, verify_attestation, NodeKeyRing, SignRequest, SignResponse,
     StaticTargets, DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
 use keywarden_token::{
-    derive_principal, verify_token, SpendOutcome, TokenError, TokenKind, TrustedKeyRing,
+    derive_principal, verify_token, GwsScope, SpendOutcome, TokenError, TokenKind, TrustedKeyRing,
     VerifyOptions, AGENT_PRINCIPAL_PREFIX, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
     DEFAULT_MAX_WINDOW_MINUTES,
 };
@@ -22,9 +24,11 @@ use tokio::sync::broadcast;
 
 use crate::db_gate_client::DbGateTransport;
 use crate::error::BrokerError;
+use crate::gws_gate_client::GwsGateTransport;
 use crate::identity::{verify_secondary_sa_token, PeerIdentity, ServiceAccountVerifier};
 use crate::metrics::BrokerMetrics;
 use crate::pod_labeler::{NoopPodLabeler, PodLabeler};
+use crate::secrets_gate_client::SecretsGateTransport;
 use crate::signer_client::SignerClient;
 use crate::spool::{RevokeSpool, SpooledRevocation};
 use crate::store::{
@@ -92,6 +96,10 @@ pub struct BrokerConfig {
     pub pod_labeler: Arc<dyn PodLabeler>,
     /// Optional client for the isolated `keywarden-db-gate` role.
     pub db_gate: Option<Arc<dyn DbGateTransport>>,
+    /// Optional client for the isolated `keywarden-secrets-gate` role.
+    pub secrets_gate: Option<Arc<dyn SecretsGateTransport>>,
+    /// Optional client for the isolated `keywarden-gws-gate` role.
+    pub gws_gate: Option<Arc<dyn GwsGateTransport>>,
 }
 
 impl fmt::Debug for BrokerConfig {
@@ -102,6 +110,8 @@ impl fmt::Debug for BrokerConfig {
             .field("max_window_minutes", &self.max_window_minutes)
             .field("has_sa_verifier", &self.sa_verifier.is_some())
             .field("has_db_gate", &self.db_gate.is_some())
+            .field("has_secrets_gate", &self.secrets_gate.is_some())
+            .field("has_gws_gate", &self.gws_gate.is_some())
             .field("metrics_targets", &self.metrics_targets)
             .field("metrics_default_minutes", &self.metrics_default_minutes)
             .field("metrics_max_minutes", &self.metrics_max_minutes)
@@ -139,6 +149,8 @@ impl BrokerConfig {
             access_label_prefix: DEFAULT_ACCESS_LABEL_PREFIX.to_owned(),
             pod_labeler: Arc::new(NoopPodLabeler),
             db_gate: None,
+            secrets_gate: None,
+            gws_gate: None,
         }
     }
 }
@@ -255,6 +267,107 @@ pub struct DbReadQueryResponse {
     pub rows: Vec<serde_json::Value>,
     pub truncated: bool,
     pub bytes: usize,
+}
+
+/// Request payload for owner-approved `cloudwarden-secret` delivery.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudwardenSecretRequest {
+    pub session: String,
+    pub action: SecretAction,
+    pub project: String,
+    pub keys: Vec<String>,
+    pub pod_token: PodToken,
+    #[serde(default)]
+    pub values: BTreeMap<String, SecretValue>,
+    pub token: String,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+impl fmt::Debug for CloudwardenSecretRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudwardenSecretRequest")
+            .field("session", &self.session)
+            .field("action", &self.action)
+            .field("project", &self.project)
+            .field("keys", &self.keys)
+            .field("pod_token", &"[REDACTED]")
+            .field("value_count", &self.values.len())
+            .field("token", &"[REDACTED]")
+            .field("has_sa_token", &self.sa_token.is_some())
+            .finish()
+    }
+}
+
+/// Response payload for owner-approved `cloudwarden-secret` delivery.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudwardenSecretResponse {
+    pub action: SecretAction,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, SecretValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written: Vec<String>,
+}
+
+impl fmt::Debug for CloudwardenSecretResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.secrets.keys().map(String::as_str).collect();
+        f.debug_struct("CloudwardenSecretResponse")
+            .field("action", &self.action)
+            .field("project", &self.project)
+            .field("secret_keys", &keys)
+            .field("secrets", &"[REDACTED]")
+            .field("written", &self.written)
+            .finish()
+    }
+}
+
+/// Request payload for owner-approved `gws-token` minting.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GwsTokenRequest {
+    pub session: String,
+    pub account: String,
+    pub access: GwsAccessLevel,
+    pub token: String,
+    #[serde(default)]
+    pub sa_token: Option<String>,
+}
+
+impl fmt::Debug for GwsTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GwsTokenRequest")
+            .field("session", &self.session)
+            .field("account", &self.account)
+            .field("access", &self.access)
+            .field("token", &"[REDACTED]")
+            .field("has_sa_token", &self.sa_token.is_some())
+            .finish()
+    }
+}
+
+/// Response payload for owner-approved `gws-token` minting.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GwsTokenResponse {
+    pub account: String,
+    pub access: GwsAccessLevel,
+    pub access_token: AccessToken,
+    pub expires_at: String,
+    pub scopes: Vec<String>,
+}
+
+impl fmt::Debug for GwsTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GwsTokenResponse")
+            .field("account", &self.account)
+            .field("access", &self.access)
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 /// Request payload for `revoke_access`.
@@ -1563,6 +1676,366 @@ impl BrokerService {
         })
     }
 
+    /// Handles owner-approved `cloudwarden-secret` delivery requests.
+    ///
+    /// Verifies the secondary ServiceAccount token when configured, validates
+    /// the PASETO v4.public `cloudwarden-secret` approval token against the
+    /// caller pod and requested project, keys, and action, spends its
+    /// single-use nonce, relays the request to `secrets-gate`, and writes an
+    /// audit record without storing secret values or pod tokens.
+    pub async fn request_cloudwarden_secret(
+        &self,
+        mut peer: PeerIdentity,
+        req: CloudwardenSecretRequest,
+    ) -> Result<CloudwardenSecretResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.request_cloudwarden_secret_inner(&peer, req).await;
+        self.metrics
+            .observe_request("broker", "cloudwarden_secret", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn request_cloudwarden_secret_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: CloudwardenSecretRequest,
+    ) -> Result<CloudwardenSecretResponse, BrokerError> {
+        let secrets_gate = self.cfg.secrets_gate.as_ref().ok_or_else(|| {
+            BrokerError::Config("secrets-gate is not configured on this broker".to_owned())
+        })?;
+
+        if req.session.is_empty() || req.session.trim() != req.session {
+            return Err(BrokerError::InvalidRequest(
+                "session must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.project.is_empty() || req.project.trim() != req.project {
+            return Err(BrokerError::InvalidRequest(
+                "project must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.keys.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "keys must not be empty".to_owned(),
+            ));
+        }
+        if req.pod_token.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "pod_token must not be empty".to_owned(),
+            ));
+        }
+
+        let now = self.now();
+        let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+        opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
+        opts.max_grant_minutes = self.cfg.max_grant_minutes;
+
+        let verified = match verify_token(&req.token, &self.cfg.issuer_keys, &opts) {
+            Ok(v) => v,
+            Err(err) => {
+                let iss = match &err {
+                    TokenError::IssuerMismatch { actual, .. } => actual.as_str(),
+                    _ => "unknown",
+                };
+                self.metrics.record_approval_token(iss, "invalid");
+                return Err(BrokerError::InvalidToken(err));
+            }
+        };
+
+        let claims = &verified.claims;
+        if claims.kind != TokenKind::CloudwardenSecret {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_kind");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "expected cloudwarden-secret token kind, got '{}'",
+                claims.kind.as_str()
+            )));
+        }
+        if claims.pod != peer.pod_uid {
+            self.metrics
+                .record_approval_token(&claims.iss, "pod_mismatch");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token pod '{}' does not match caller pod '{}'",
+                claims.pod, peer.pod_uid
+            )));
+        }
+        if claims.session != req.session {
+            self.metrics
+                .record_approval_token(&claims.iss, "session_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token session does not match request session".to_owned(),
+            ));
+        }
+        if claims.minutes == 0 || claims.minutes > self.cfg.max_grant_minutes {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_minutes");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token minutes must be between 1 and {}",
+                self.cfg.max_grant_minutes
+            )));
+        }
+
+        let secret_claim = claims.secret.as_deref().ok_or_else(|| {
+            self.metrics
+                .record_approval_token(&claims.iss, "secret_mismatch");
+            BrokerError::ClaimMismatch("cloudwarden-secret token missing secret claim".to_owned())
+        })?;
+        if let Err(err) =
+            verify_cloudwarden_secret_claim(secret_claim, req.action, &req.project, &req.keys)
+        {
+            self.metrics
+                .record_approval_token(&claims.iss, "secret_mismatch");
+            return Err(err);
+        }
+
+        let grant_id = generate_grant_id();
+        let spend = self
+            .store
+            .spend_nonce(&claims.jti, &grant_id, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("spend_nonce");
+            })?;
+        match spend {
+            SpendOutcome::Spent => {
+                self.metrics.record_approval_token(&claims.iss, "valid");
+            }
+            SpendOutcome::AlreadySpent => {
+                self.metrics.record_approval_token(&claims.iss, "spent");
+                return Err(BrokerError::TokenSpent);
+            }
+            SpendOutcome::Cancelled => {
+                self.metrics.record_approval_token(&claims.iss, "cancelled");
+                return Err(BrokerError::TokenCancelled);
+            }
+        }
+
+        let relay_req = SecretRelayRequest {
+            action: req.action,
+            project: req.project.clone(),
+            keys: req.keys.clone(),
+            pod_token: req.pod_token,
+            values: req.values,
+        };
+        let relay = secrets_gate.relay(&relay_req).await?;
+
+        let action_label = match req.action {
+            SecretAction::Read => "read",
+            SecretAction::Write => "write",
+        };
+        let _ = self
+            .store
+            .append_audit(&NewAuditRecord {
+                kind: GrantKind::CloudwardenSecret.as_str().to_owned(),
+                action: action_label.to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session),
+                issuer: Some(claims.iss.clone()),
+                approver: Some(claims.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "grant_id": grant_id,
+                    "project": req.project,
+                    "keys": req.keys,
+                    "written": relay.written,
+                    "jti": claims.jti,
+                }),
+                created_at: now,
+            })
+            .await;
+
+        self.metrics
+            .record_grant(GrantKind::CloudwardenSecret.as_str(), action_label);
+
+        Ok(CloudwardenSecretResponse {
+            action: relay.action,
+            project: relay.project,
+            secrets: relay.secrets,
+            written: relay.written,
+        })
+    }
+
+    /// Handles owner-approved `gws-token` minting requests.
+    ///
+    /// Verifies the secondary ServiceAccount token when configured, validates
+    /// the PASETO v4.public `gws-token` approval token against the caller pod,
+    /// account, and scope, spends its single-use nonce, mints a short-lived
+    /// Google Workspace access token via `gws-gate`, and writes an audit record
+    /// without storing the access token.
+    pub async fn request_gws_token(
+        &self,
+        mut peer: PeerIdentity,
+        req: GwsTokenRequest,
+    ) -> Result<GwsTokenResponse, BrokerError> {
+        let t0 = Instant::now();
+        verify_secondary_sa_token(
+            self.cfg.sa_verifier.as_deref(),
+            req.sa_token.as_deref(),
+            &mut peer,
+        )?;
+        let res = self.request_gws_token_inner(&peer, req).await;
+        self.metrics
+            .observe_request("broker", "gws_token", t0.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn request_gws_token_inner(
+        &self,
+        peer: &PeerIdentity,
+        req: GwsTokenRequest,
+    ) -> Result<GwsTokenResponse, BrokerError> {
+        let gws_gate = self.cfg.gws_gate.as_ref().ok_or_else(|| {
+            BrokerError::Config("gws-gate is not configured on this broker".to_owned())
+        })?;
+
+        if req.session.is_empty() || req.session.trim() != req.session {
+            return Err(BrokerError::InvalidRequest(
+                "session must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        if req.account.is_empty() || req.account.trim() != req.account {
+            return Err(BrokerError::InvalidRequest(
+                "account must be non-empty and trimmed".to_owned(),
+            ));
+        }
+
+        let now = self.now();
+        let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+        opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
+        opts.max_grant_minutes = self.cfg.max_grant_minutes;
+
+        let verified = match verify_token(&req.token, &self.cfg.issuer_keys, &opts) {
+            Ok(v) => v,
+            Err(err) => {
+                let iss = match &err {
+                    TokenError::IssuerMismatch { actual, .. } => actual.as_str(),
+                    _ => "unknown",
+                };
+                self.metrics.record_approval_token(iss, "invalid");
+                return Err(BrokerError::InvalidToken(err));
+            }
+        };
+
+        let claims = &verified.claims;
+        if claims.kind != TokenKind::GwsToken {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_kind");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "expected gws-token kind, got '{}'",
+                claims.kind.as_str()
+            )));
+        }
+        if claims.pod != peer.pod_uid {
+            self.metrics
+                .record_approval_token(&claims.iss, "pod_mismatch");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token pod '{}' does not match caller pod '{}'",
+                claims.pod, peer.pod_uid
+            )));
+        }
+        if claims.session != req.session {
+            self.metrics
+                .record_approval_token(&claims.iss, "session_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token session does not match request session".to_owned(),
+            ));
+        }
+        if claims.account.as_deref() != Some(req.account.as_str()) {
+            self.metrics
+                .record_approval_token(&claims.iss, "account_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token account does not match request account".to_owned(),
+            ));
+        }
+        let scope_matches = matches!(
+            (claims.scope, req.access),
+            (Some(GwsScope::ReadOnly), GwsAccessLevel::ReadOnly)
+                | (Some(GwsScope::ReadWrite), GwsAccessLevel::ReadWrite)
+        );
+        if !scope_matches {
+            self.metrics
+                .record_approval_token(&claims.iss, "scope_mismatch");
+            return Err(BrokerError::ClaimMismatch(
+                "token scope does not match request access level".to_owned(),
+            ));
+        }
+        if claims.minutes == 0 || claims.minutes > self.cfg.max_grant_minutes {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_minutes");
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token minutes must be between 1 and {}",
+                self.cfg.max_grant_minutes
+            )));
+        }
+
+        let grant_id = generate_grant_id();
+        let spend = self
+            .store
+            .spend_nonce(&claims.jti, &grant_id, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("spend_nonce");
+            })?;
+        match spend {
+            SpendOutcome::Spent => {
+                self.metrics.record_approval_token(&claims.iss, "valid");
+            }
+            SpendOutcome::AlreadySpent => {
+                self.metrics.record_approval_token(&claims.iss, "spent");
+                return Err(BrokerError::TokenSpent);
+            }
+            SpendOutcome::Cancelled => {
+                self.metrics.record_approval_token(&claims.iss, "cancelled");
+                return Err(BrokerError::TokenCancelled);
+            }
+        }
+
+        let mint_req = MintTokenRequest {
+            account: req.account.clone(),
+            access: req.access,
+        };
+        let minted = gws_gate.mint_token(&mint_req).await?;
+        let expires_at = keywarden_token::format_utc_rfc3339(minted.expires_at).unwrap_or_default();
+
+        let _ = self
+            .store
+            .append_audit(&NewAuditRecord {
+                kind: GrantKind::GwsToken.as_str().to_owned(),
+                action: "mint".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session),
+                issuer: Some(claims.iss.clone()),
+                approver: Some(claims.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "grant_id": grant_id,
+                    "account": req.account,
+                    "access": req.access.as_str(),
+                    "scopes": minted.scopes,
+                    "expires_at": expires_at,
+                    "jti": claims.jti,
+                }),
+                created_at: now,
+            })
+            .await;
+
+        self.metrics
+            .record_grant(GrantKind::GwsToken.as_str(), "mint");
+
+        Ok(GwsTokenResponse {
+            account: req.account,
+            access: req.access,
+            access_token: minted.access_token,
+            expires_at,
+            scopes: minted.scopes,
+        })
+    }
+
     /// Revokes active access grants of `req.kind` (optionally filtered by `req.target`)
     /// for the calling pod and removes only the specific access labels owned by those grants.
     pub async fn revoke_access(
@@ -2126,6 +2599,74 @@ fn derive_pod_hash(pod_uid: &str) -> String {
         .strip_prefix(AGENT_PRINCIPAL_PREFIX)
         .unwrap_or(&principal)
         .to_owned()
+}
+
+fn verify_cloudwarden_secret_claim(
+    secret_claim: &str,
+    action: SecretAction,
+    project: &str,
+    keys: &[String],
+) -> Result<(), BrokerError> {
+    let (approved_action, target) = match secret_claim.split_once(':') {
+        Some(("read" | "get", rest)) => (SecretAction::Read, rest),
+        Some(("write" | "set", rest)) => (SecretAction::Write, rest),
+        Some((other, _)) => {
+            return Err(BrokerError::ClaimMismatch(format!(
+                "unsupported action prefix '{other}' in secret claim"
+            )));
+        }
+        None => (SecretAction::Read, secret_claim),
+    };
+
+    if approved_action != action {
+        return Err(BrokerError::ClaimMismatch(
+            "token secret action does not match request action".to_owned(),
+        ));
+    }
+
+    let Some((claim_project, keys_part)) = target.split_once('/') else {
+        return Err(BrokerError::ClaimMismatch(
+            "token secret claim must have format '[action:]<project>/<key>[,<key>...]'".to_owned(),
+        ));
+    };
+
+    if claim_project != project {
+        return Err(BrokerError::ClaimMismatch(
+            "token secret project does not match request project".to_owned(),
+        ));
+    }
+
+    let mut approved_keys = BTreeSet::new();
+    for raw_key in keys_part.split(',') {
+        if raw_key.is_empty() || raw_key.trim() != raw_key {
+            return Err(BrokerError::ClaimMismatch(
+                "token secret claim contains an empty or untrimmed key".to_owned(),
+            ));
+        }
+        approved_keys.insert(raw_key);
+    }
+    if approved_keys.is_empty() {
+        return Err(BrokerError::ClaimMismatch(
+            "token secret claim must list at least one key".to_owned(),
+        ));
+    }
+
+    let mut requested_keys = BTreeSet::new();
+    for key in keys {
+        if !requested_keys.insert(key.as_str()) {
+            return Err(BrokerError::InvalidRequest(
+                "keys must not contain duplicates".to_owned(),
+            ));
+        }
+    }
+
+    if requested_keys != approved_keys {
+        return Err(BrokerError::ClaimMismatch(
+            "token secret keys do not match request keys".to_owned(),
+        ));
+    }
+
+    Ok(())
 }
 
 fn generate_grant_id() -> String {

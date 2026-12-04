@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 
 use crate::broker::{
     AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, BrokerClient,
-    DbReadQueryRequest, DbReadRequest, MetricsScrapeRequest, RevokeAccessRequest, RevokeRequest,
+    CloudwardenSecretRequest, DbReadQueryRequest, DbReadRequest, GwsTokenRequest,
+    MetricsScrapeRequest, RevokeAccessRequest, RevokeRequest,
 };
 use crate::cards::{ApprovalCard, RequestCard, RevokeCard, StatusCard, CARD_VERSION};
 use crate::metrics::Metrics;
@@ -310,6 +311,10 @@ impl McpServer {
             "keywarden_request_db_read" => self.call_request_db_read(id, args, started),
             "keywarden_query_db_read" => self.call_query_db_read(id, args, started),
             "keywarden_revoke_access" => self.call_revoke_access(id, args, started),
+            "keywarden_request_cloudwarden_secret" => {
+                self.call_request_cloudwarden_secret(id, args, started)
+            }
+            "keywarden_request_gws_token" => self.call_request_gws_token(id, args, started),
             other => {
                 self.metrics.record_mcp_tool_call(
                     "unknown",
@@ -766,6 +771,109 @@ impl McpServer {
             }
         }
     }
+
+    fn call_request_cloudwarden_secret(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: CloudwardenSecretRequest = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_cloudwarden_secret",
+                    "cloudwarden-secret",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_request_cloudwarden_secret: {e}"),
+                );
+            }
+        };
+
+        match self.broker.request_cloudwarden_secret(&parsed) {
+            Ok(res) => {
+                let keys: Vec<&str> = if res.secrets.is_empty() {
+                    res.written.iter().map(String::as_str).collect()
+                } else {
+                    res.secrets.keys().map(String::as_str).collect()
+                };
+                let md = format!(
+                    "### Cloudwarden Secret Delivered\n- Action: `{}`\n- Project: `{}`\n- Keys: `{}`\n",
+                    res.action,
+                    res.project,
+                    keys.join(", ")
+                );
+                let payload =
+                    serde_json::to_value(&res).expect("CloudwardenSecretResult serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_cloudwarden_secret",
+                    "cloudwarden-secret",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, payload)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_cloudwarden_secret",
+                    "cloudwarden-secret",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
+
+    fn call_request_gws_token(&self, id: Value, args: Value, started: Instant) -> Value {
+        let parsed: GwsTokenRequest = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_gws_token",
+                    "gws-token",
+                    "invalid_input",
+                    started.elapsed(),
+                );
+                return tool_error(
+                    id,
+                    format!("invalid arguments for keywarden_request_gws_token: {e}"),
+                );
+            }
+        };
+
+        match self.broker.request_gws_token(&parsed) {
+            Ok(res) => {
+                let access_label = match res.access {
+                    GwsScope::ReadOnly => "readonly",
+                    GwsScope::ReadWrite => "readwrite",
+                };
+                let md = format!(
+                    "### Google Workspace Token Minted\n- Account: `{}`\n- Access: `{}`\n- Expires: `{}`\n- Scopes: `{}`\n",
+                    res.account,
+                    access_label,
+                    res.expires_at,
+                    res.scopes.join(", ")
+                );
+                let payload = serde_json::to_value(&res).expect("GwsTokenResult serializes");
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_gws_token",
+                    "gws-token",
+                    "ok",
+                    started.elapsed(),
+                );
+                tool_success(id, &md, payload)
+            }
+            Err(e) => {
+                self.metrics.record_mcp_tool_call(
+                    "keywarden_request_gws_token",
+                    "gws-token",
+                    "error",
+                    started.elapsed(),
+                );
+                tool_error(id, e.to_string())
+            }
+        }
+    }
 }
 
 /// Returns the strict JSON Schema definitions for all Keywarden MCP tools.
@@ -1013,6 +1121,95 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Optional target name (for example a tenant or metrics target)."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_request_cloudwarden_secret",
+            "description": "Redeem an owner-approved PASETO v4.public cloudwarden-secret token to read or write secrets via secrets-gate.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session", "action", "project", "keys", "pod_token", "token"],
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Calling session identifier matching the token."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["read", "get", "write", "set"],
+                        "description": "Secret relay action to perform."
+                    },
+                    "project": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Target Cloudwarden project name matching the token."
+                    },
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "description": "Secret key names matching the token."
+                    },
+                    "pod_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Caller projected pod token forwarded to the upstream secrets broker."
+                    },
+                    "values": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Key-value map required for write actions."
+                    },
+                    "token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Signed PASETO v4.public cloudwarden-secret approval token."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "keywarden_request_gws_token",
+            "description": "Redeem an owner-approved PASETO v4.public gws-token approval and mint a short-lived Google Workspace access token via gws-gate.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session", "account", "access", "token"],
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Calling session identifier matching the token."
+                    },
+                    "account": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Configured Google Workspace account name matching the token."
+                    },
+                    "access": {
+                        "type": "string",
+                        "enum": ["readonly", "readwrite"],
+                        "description": "Requested Google Workspace access level matching the token scope."
+                    },
+                    "token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Signed PASETO v4.public gws-token approval token."
                     },
                     "sa_token": {
                         "type": "string",

@@ -1,6 +1,6 @@
 //! Broker client abstraction, Unix domain socket RPC client and in-memory test broker.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -575,6 +575,107 @@ pub struct RevokeAccessResult {
     pub revoked_count: usize,
 }
 
+/// Request payload for `request_cloudwarden_secret` over the broker Unix socket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudwardenSecretRequest {
+    pub session: String,
+    pub action: String,
+    pub project: String,
+    pub keys: Vec<String>,
+    pub pod_token: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, String>,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_token: Option<String>,
+}
+
+impl fmt::Debug for CloudwardenSecretRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudwardenSecretRequest")
+            .field("session", &self.session)
+            .field("action", &self.action)
+            .field("project", &self.project)
+            .field("keys", &self.keys)
+            .field("pod_token", &"[REDACTED]")
+            .field("value_count", &self.values.len())
+            .field("token", &"[REDACTED]")
+            .field("has_sa_token", &self.sa_token.is_some())
+            .finish()
+    }
+}
+
+/// Response payload for `request_cloudwarden_secret`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudwardenSecretResult {
+    pub action: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written: Vec<String>,
+}
+
+impl fmt::Debug for CloudwardenSecretResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.secrets.keys().map(String::as_str).collect();
+        f.debug_struct("CloudwardenSecretResult")
+            .field("action", &self.action)
+            .field("project", &self.project)
+            .field("secret_keys", &keys)
+            .field("secrets", &"[REDACTED]")
+            .field("written", &self.written)
+            .finish()
+    }
+}
+
+/// Request payload for `request_gws_token` over the broker Unix socket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GwsTokenRequest {
+    pub session: String,
+    pub account: String,
+    pub access: GwsScope,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_token: Option<String>,
+}
+
+impl fmt::Debug for GwsTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GwsTokenRequest")
+            .field("session", &self.session)
+            .field("account", &self.account)
+            .field("access", &self.access)
+            .field("token", &"[REDACTED]")
+            .field("has_sa_token", &self.sa_token.is_some())
+            .finish()
+    }
+}
+
+/// Response payload for `request_gws_token`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GwsTokenResult {
+    pub account: String,
+    pub access: GwsScope,
+    pub access_token: String,
+    pub expires_at: String,
+    pub scopes: Vec<String>,
+}
+
+impl fmt::Debug for GwsTokenResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GwsTokenResult")
+            .field("account", &self.account)
+            .field("access", &self.access)
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
 /// Errors returned by a [`BrokerClient`] implementation.
 #[derive(Debug, Error)]
 pub enum BrokerError {
@@ -633,6 +734,15 @@ pub trait BrokerClient: Send + Sync + fmt::Debug {
 
     /// Revokes active access grants for a specific kind and optional target.
     fn revoke_access(&self, req: &RevokeAccessRequest) -> Result<RevokeAccessResult, BrokerError>;
+
+    /// Requests owner-approved `cloudwarden-secret` delivery via `secrets-gate`.
+    fn request_cloudwarden_secret(
+        &self,
+        req: &CloudwardenSecretRequest,
+    ) -> Result<CloudwardenSecretResult, BrokerError>;
+
+    /// Requests an owner-approved short-lived Google Workspace access token via `gws-gate`.
+    fn request_gws_token(&self, req: &GwsTokenRequest) -> Result<GwsTokenResult, BrokerError>;
 }
 
 /// Line-delimited JSON RPC client talking to the local Keywarden broker Unix socket.
@@ -958,6 +1068,24 @@ impl BrokerClient for UnixSocketBrokerClient {
         let body = serde_json::to_value(req)
             .map_err(|e| BrokerError::Protocol(format!("encode revoke_access: {e}")))?;
         self.call_agent_op("revoke_access", body, "revoke_access")
+    }
+
+    fn request_cloudwarden_secret(
+        &self,
+        req: &CloudwardenSecretRequest,
+    ) -> Result<CloudwardenSecretResult, BrokerError> {
+        validate_cloudwarden_secret_request(req)?;
+        let body = serde_json::to_value(req).map_err(|e| {
+            BrokerError::Protocol(format!("encode request_cloudwarden_secret: {e}"))
+        })?;
+        self.call_agent_op("request_cloudwarden_secret", body, "cloudwarden_secret")
+    }
+
+    fn request_gws_token(&self, req: &GwsTokenRequest) -> Result<GwsTokenResult, BrokerError> {
+        validate_gws_token_request(req)?;
+        let body = serde_json::to_value(req)
+            .map_err(|e| BrokerError::Protocol(format!("encode request_gws_token: {e}")))?;
+        self.call_agent_op("request_gws_token", body, "gws_token")
     }
 }
 
@@ -1514,6 +1642,127 @@ impl BrokerClient for InMemoryBrokerClient {
         guard.grants = kept;
         Ok(RevokeAccessResult { revoked_count })
     }
+
+    fn request_cloudwarden_secret(
+        &self,
+        req: &CloudwardenSecretRequest,
+    ) -> Result<CloudwardenSecretResult, BrokerError> {
+        validate_cloudwarden_secret_request(req)?;
+        let guard = self.state.lock().expect("in-memory broker lock poisoned");
+        if guard.db_down {
+            return Err(BrokerError::Remote {
+                code: "unavailable".to_owned(),
+                message: "database unavailable; secret delivery fails closed".to_owned(),
+            });
+        }
+        match req.action.as_str() {
+            "read" | "get" => {
+                let mut secrets = BTreeMap::new();
+                for key in &req.keys {
+                    secrets.insert(key.clone(), format!("mock-secret-{key}"));
+                }
+                Ok(CloudwardenSecretResult {
+                    action: "read".to_owned(),
+                    project: req.project.clone(),
+                    secrets,
+                    written: Vec::new(),
+                })
+            }
+            "write" | "set" => Ok(CloudwardenSecretResult {
+                action: "write".to_owned(),
+                project: req.project.clone(),
+                secrets: BTreeMap::new(),
+                written: req.keys.clone(),
+            }),
+            other => Err(BrokerError::InvalidRequest(format!(
+                "unsupported secret action '{other}'"
+            ))),
+        }
+    }
+
+    fn request_gws_token(&self, req: &GwsTokenRequest) -> Result<GwsTokenResult, BrokerError> {
+        validate_gws_token_request(req)?;
+        let guard = self.state.lock().expect("in-memory broker lock poisoned");
+        if guard.db_down {
+            return Err(BrokerError::Remote {
+                code: "unavailable".to_owned(),
+                message: "database unavailable; gws token minting fails closed".to_owned(),
+            });
+        }
+        let expires_at = format_utc_rfc3339(guard.now + TimeDuration::minutes(60))
+            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+        let scopes = match req.access {
+            GwsScope::ReadOnly => vec!["https://www.googleapis.com/auth/gmail.readonly".to_owned()],
+            GwsScope::ReadWrite => vec!["https://www.googleapis.com/auth/gmail.modify".to_owned()],
+        };
+        Ok(GwsTokenResult {
+            account: req.account.clone(),
+            access: req.access,
+            access_token: format!("ya29.mock-{}", req.account),
+            expires_at,
+            scopes,
+        })
+    }
+}
+
+fn validate_cloudwarden_secret_request(req: &CloudwardenSecretRequest) -> Result<(), BrokerError> {
+    if !is_non_empty_trimmed(&req.session) {
+        return Err(BrokerError::InvalidRequest(
+            "session must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if !matches!(req.action.as_str(), "read" | "get" | "write" | "set") {
+        return Err(BrokerError::InvalidRequest(
+            "action must be one of read, get, write, set".to_owned(),
+        ));
+    }
+    if !is_non_empty_trimmed(&req.project) {
+        return Err(BrokerError::InvalidRequest(
+            "project must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if req.keys.is_empty() {
+        return Err(BrokerError::InvalidRequest(
+            "keys must contain at least one key".to_owned(),
+        ));
+    }
+    for key in &req.keys {
+        if !is_non_empty_trimmed(key) {
+            return Err(BrokerError::InvalidRequest(
+                "each key must be non-empty and trimmed".to_owned(),
+            ));
+        }
+    }
+    if !is_non_empty_trimmed(&req.pod_token) {
+        return Err(BrokerError::InvalidRequest(
+            "pod_token must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if !is_non_empty_trimmed(&req.token) {
+        return Err(BrokerError::InvalidRequest(
+            "token must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_gws_token_request(req: &GwsTokenRequest) -> Result<(), BrokerError> {
+    if !is_non_empty_trimmed(&req.session) {
+        return Err(BrokerError::InvalidRequest(
+            "session must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if !is_non_empty_trimmed(&req.account) {
+        return Err(BrokerError::InvalidRequest(
+            "account must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    if !is_non_empty_trimmed(&req.token) {
+        return Err(BrokerError::InvalidRequest(
+            "token must be non-empty and trimmed".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn is_non_empty_trimmed(s: &str) -> bool {

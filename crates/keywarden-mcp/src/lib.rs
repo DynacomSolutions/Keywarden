@@ -14,8 +14,9 @@ pub mod web;
 pub use broker::{
     AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, ActiveGrant,
     ApprovalDecisionResult, ApprovalStatus, ApprovePendingRequest, BrokerClient, BrokerError,
-    BrokerStatus, ComponentHealth, DbReadQueryRequest, DbReadQueryResult, DbReadRequest,
-    DbReadResult, DenyPendingRequest, InMemoryBrokerClient, MetricsScrapeRequest,
+    BrokerStatus, CloudwardenSecretRequest, CloudwardenSecretResult, ComponentHealth,
+    DbReadQueryRequest, DbReadQueryResult, DbReadRequest, DbReadResult, DenyPendingRequest,
+    GwsTokenRequest, GwsTokenResult, InMemoryBrokerClient, MetricsScrapeRequest,
     MetricsScrapeResult, PendingRequest, RevokeAccessRequest, RevokeAccessResult, RevokeRequest,
     RevokeResult, SpoolStatus, UnixSocketBrokerClient, DEFAULT_SOCKET_PATH,
 };

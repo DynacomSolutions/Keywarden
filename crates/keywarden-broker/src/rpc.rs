@@ -19,11 +19,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use zeroize::Zeroizing;
 
 use crate::error::BrokerError;
 use crate::identity::{peer_credentials, PeerIdentity, PeerIdentityResolver};
 use crate::service::{
-    BrokerService, DbReadQueryRequest, DbReadQueryResponse, DbReadRequest, DbReadResponse,
+    BrokerService, CloudwardenSecretRequest, CloudwardenSecretResponse, DbReadQueryRequest,
+    DbReadQueryResponse, DbReadRequest, DbReadResponse, GwsTokenRequest, GwsTokenResponse,
     MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse,
     RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
     SshAccessResponse, StatusResponse, SubmitAttestationResponse,
@@ -113,6 +115,8 @@ pub enum AgentRequest {
     RequestMetricsScrape(MetricsScrapeRequest),
     RequestDbRead(DbReadRequest),
     QueryDbRead(DbReadQueryRequest),
+    RequestCloudwardenSecret(Box<CloudwardenSecretRequest>),
+    RequestGwsToken(GwsTokenRequest),
     Revoke(RevokeRequest),
     RevokeAccess(RevokeAccessRequest),
     ShadowCompare(Box<ShadowCompareRequest>),
@@ -146,6 +150,14 @@ pub enum AgentResponse {
     QueryDbRead {
         ok: bool,
         query: DbReadQueryResponse,
+    },
+    RequestCloudwardenSecret {
+        ok: bool,
+        cloudwarden_secret: CloudwardenSecretResponse,
+    },
+    RequestGwsToken {
+        ok: bool,
+        gws_token: GwsTokenResponse,
     },
     Revoke {
         ok: bool,
@@ -529,7 +541,7 @@ async fn handle_agent_conn(
     // One request per connection: the broker closes the socket after the reply, so a
     // connection (and any descriptor passed over it) is never reused.
     {
-        let mut line = String::new();
+        let mut line = Zeroizing::new(String::new());
         let read_res = tokio::time::timeout(
             Duration::from_secs(15),
             (&mut reader).take(MAX_REQ_BYTES + 1).read_line(&mut line),
@@ -588,6 +600,22 @@ async fn dispatch_agent(line: &str, peer: PeerIdentity, service: &BrokerService)
         },
         AgentRequest::QueryDbRead(req) => match service.query_db_read(peer, req).await {
             Ok(query) => AgentResponse::QueryDbRead { ok: true, query },
+            Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+        AgentRequest::RequestCloudwardenSecret(req) => {
+            match service.request_cloudwarden_secret(peer, *req).await {
+                Ok(cloudwarden_secret) => AgentResponse::RequestCloudwardenSecret {
+                    ok: true,
+                    cloudwarden_secret,
+                },
+                Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
+            }
+        }
+        AgentRequest::RequestGwsToken(req) => match service.request_gws_token(peer, req).await {
+            Ok(gws_token) => AgentResponse::RequestGwsToken {
+                ok: true,
+                gws_token,
+            },
             Err(e) => agent_err(e.code(), e.is_retryable(), e.to_string()),
         },
         AgentRequest::Revoke(req) => match service.revoke(peer, req).await {
@@ -716,7 +744,7 @@ where
     W: AsyncWriteExt + Unpin,
     T: Serialize,
 {
-    let mut buf = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    let mut buf = Zeroizing::new(serde_json::to_vec(value).map_err(std::io::Error::other)?);
     buf.push(b'\n');
     writer.write_all(&buf).await?;
     writer.flush().await

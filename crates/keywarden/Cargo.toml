@@ -13,10 +13,13 @@ workspace = true
 [dependencies]
 keywarden-broker = { path = "../keywarden-broker" }
 keywarden-db-gate = { path = "../keywarden-db-gate" }
+keywarden-gws-gate = { path = "../keywarden-gws-gate" }
 keywarden-node = { path = "../keywarden-node" }
+keywarden-secrets-gate = { path = "../keywarden-secrets-gate" }
 keywarden-signer = { path = "../keywarden-signer" }
 keywarden-token = { path = "../keywarden-token" }
 nix = { version = "0.32", default-features = false, features = ["sched"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "sync", "time"] }
+zeroize = "1"
