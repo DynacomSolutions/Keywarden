@@ -45,7 +45,7 @@ impl std::fmt::Debug for ShadowServer {
 }
 
 impl ShadowServer {
-    /// Binds `socket_path` with `0660` permissions and enforces `SO_PEERCRED` UID == `allowed_uid`.
+    /// Binds `socket_path` with `0666` permissions and enforces `SO_PEERCRED` UID == `allowed_uid`.
     pub fn bind(
         socket_path: impl Into<PathBuf>,
         allowed_uid: u32,
@@ -63,7 +63,10 @@ impl ShadowServer {
                 socket_path.display()
             ))
         })?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660))
+        // The broker runs as root without CAP_CHOWN, so it cannot give the socket to `allowed_uid` or to a group.
+        // A 0660 root:root socket made every connect from the Go broker (uid 10902) fail with EACCES.
+        // `SO_PEERCRED` is the access check, as on the agent socket.
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666))
             .map_err(|e| BrokerError::Io(format!("chmod shadow socket: {e}")))?;
         let meta = fs::symlink_metadata(&socket_path)
             .map_err(|e| BrokerError::Io(format!("stat shadow socket: {e}")))?;
