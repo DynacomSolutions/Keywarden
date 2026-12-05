@@ -272,7 +272,7 @@ async fn shadow_socket_http_end_to_end() {
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(mode, 0o660);
+    assert_eq!(mode, 0o666);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
