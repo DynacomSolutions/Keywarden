@@ -402,20 +402,58 @@ where
             .len(),
         2
     );
-    // Update of a missing grant fails and leaves no event behind.
+    // Update of a missing grant fails and leaves no event or audit row behind, even when
+    // the change carries both.
     let ghost = GrantRecord {
         id: format!("{prefix}-grant-ghost"),
         ..tx_grant.clone()
     };
+    let ghost_session = format!("{prefix}-ghost-session");
+    let audits_before_ghost = store.list_audits().await.expect("audits before ghost");
+    assert!(store
+        .write_grant_change(&GrantChange {
+            write: GrantWrite::Update,
+            grant: ghost.clone(),
+            event: Some(NewGrantEvent {
+                grant_id: ghost.id.clone(),
+                ..tx_event.clone()
+            }),
+            audit: Some(NewAuditRecord {
+                session: Some(ghost_session.clone()),
+                ..tx_audit.clone()
+            }),
+        })
+        .await
+        .is_err());
+    // The same with an audit row alone: no foreign key stops it, so the store must.
     assert!(store
         .write_grant_change(&GrantChange {
             write: GrantWrite::Update,
             grant: ghost.clone(),
             event: None,
-            audit: None,
+            audit: Some(NewAuditRecord {
+                session: Some(ghost_session.clone()),
+                ..tx_audit.clone()
+            }),
         })
         .await
         .is_err());
+    assert!(
+        store
+            .list_grant_events(&ghost.id)
+            .await
+            .expect("ghost events")
+            .is_empty(),
+        "a failed update must leave no grant event"
+    );
+    let audits_after_ghost = store.list_audits().await.expect("audits after ghost");
+    assert_eq!(audits_after_ghost.len(), audits_before_ghost.len());
+    assert!(
+        audits_after_ghost
+            .iter()
+            .all(|a| a.session.as_deref() != Some(ghost_session.as_str())),
+        "a failed update must leave no audit row"
+    );
 
     // apply_revocation revokes the session grants and records one idempotent tombstone.
     let tombstone = format!("{prefix}-tomb-apply");

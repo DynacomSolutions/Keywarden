@@ -853,7 +853,8 @@ impl Store for PostgresStore {
 
     async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
         // One statement with data-modifying CTEs: the grant row, its event and its audit
-        // entry commit together in one round trip, or none of them commit.
+        // entry commit together in one round trip, or none of them commit. The event and
+        // audit parts write only when the grant part changed a row.
         let grant = &change.grant;
         let kind = grant.kind.as_str();
         let state = grant.state.as_str();
@@ -916,7 +917,8 @@ impl Store for PostgresStore {
             sql.push_str(&format!(
                 ", e AS (INSERT INTO grant_event \
                  (grant_id, event_type, actor, details, created_at) \
-                 VALUES (${}, ${}, ${}, ${}, ${}) RETURNING 1)",
+                 SELECT ${}::text, ${}::text, ${}::text, ${}::jsonb, ${}::timestamptz \
+                 WHERE EXISTS (SELECT 1 FROM g) RETURNING 1)",
                 n + 1,
                 n + 2,
                 n + 3,
@@ -936,7 +938,9 @@ impl Store for PostgresStore {
             sql.push_str(&format!(
                 ", a AS (INSERT INTO audit \
                  (kind, action, pod, session, issuer, approver, result, details, created_at) \
-                 VALUES (${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}) RETURNING 1)",
+                 SELECT ${}::text, ${}::text, ${}::text, ${}::text, ${}::text, ${}::text, \
+                        ${}::text, ${}::jsonb, ${}::timestamptz \
+                 WHERE EXISTS (SELECT 1 FROM g) RETURNING 1)",
                 n + 1,
                 n + 2,
                 n + 3,
