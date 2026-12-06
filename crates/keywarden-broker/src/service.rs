@@ -746,8 +746,6 @@ impl BrokerService {
         }
     }
 
-    /// Returns grants owned by `pod`, merged from the local registry and, when
-    /// reachable within a short timeout, the store.
     /// Effective attestation cache lifetime: never longer than the attestation freshness window.
     fn attestation_cache_ttl(&self) -> Duration {
         let secs = self
@@ -825,6 +823,8 @@ impl BrokerService {
             .remove(node);
     }
 
+    /// Returns grants owned by `pod`, merged from the local registry and, when
+    /// reachable within a short timeout, the store.
     async fn owned_grants(&self, pod: &str, now: OffsetDateTime) -> Vec<LocalGrant> {
         let mut owned: BTreeMap<String, LocalGrant> = BTreeMap::new();
         if let Ok(map) = self.local_grants.lock() {
