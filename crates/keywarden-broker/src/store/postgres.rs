@@ -232,6 +232,24 @@ impl PostgresStore {
         BrokerError::StoreUnavailable(format!("postgres transport error: {err}"))
     }
 
+    /// Explains why a guarded grant update matched no row: a missing row is a store error,
+    /// a row that is no longer active is a [`BrokerError::GrantConflict`].
+    async fn missing_or_conflict(&self, client: Arc<Client>, grant_id: &str) -> BrokerError {
+        match client
+            .query_opt("SELECT state FROM \"grant\" WHERE id = $1", &[&grant_id])
+            .await
+        {
+            Ok(Some(row)) => {
+                let state: String = row.get("state");
+                BrokerError::GrantConflict(format!(
+                    "grant '{grant_id}' is {state} and cannot be updated"
+                ))
+            }
+            Ok(None) => BrokerError::Store(format!("grant '{grant_id}' not found")),
+            Err(e) => self.classify_pg_error(e),
+        }
+    }
+
     async fn run_with_retry<T, F, Fut>(&self, mut f: F) -> Result<T, BrokerError>
     where
         F: FnMut(Arc<Client>) -> Fut,
@@ -513,7 +531,7 @@ impl Store for PostgresStore {
                          SET principal = $2, key_fingerprint = $3, nodes = $4, \
                              expires_at = $5, state = $6, serials = $7, metadata = $8, \
                              updated_at = $9 \
-                         WHERE id = $1",
+                         WHERE id = $1 AND (state = 'active' OR $6 = 'revoked')",
                         &[
                             &grant.id,
                             &grant.principal,
@@ -529,10 +547,9 @@ impl Store for PostgresStore {
                     .await
                     .map_err(|e| self.classify_pg_error(e))?;
                 if updated == 0 {
-                    return Err(BrokerError::Store(format!(
-                        "grant '{}' not found",
-                        grant.id
-                    )));
+                    return Err(self
+                        .missing_or_conflict(Arc::clone(&client), &grant.id)
+                        .await);
                 }
                 Ok(())
             }
@@ -896,7 +913,8 @@ impl Store for PostgresStore {
                      SET principal = $2, key_fingerprint = $3, nodes = $4, \
                          expires_at = $5, state = $6, serials = $7, metadata = $8, \
                          updated_at = $9 \
-                     WHERE id = $1 RETURNING 1",
+                     WHERE id = $1 AND (state = 'active' OR $6 = 'revoked') \
+                     RETURNING 1",
                 );
                 params.extend_from_slice(&[
                     &grant.id,
@@ -972,10 +990,9 @@ impl Store for PostgresStore {
                 .map_err(|e| self.classify_pg_error(e))?;
             let n: i64 = row.get("n");
             if n == 0 {
-                return Err(BrokerError::Store(format!(
-                    "grant '{}' not found",
-                    grant.id
-                )));
+                return Err(self
+                    .missing_or_conflict(Arc::clone(&client), &grant.id)
+                    .await);
             }
             Ok(())
         })

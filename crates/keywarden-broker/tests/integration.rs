@@ -932,7 +932,7 @@ impl AgentServerTestExt for AgentServer {
 // PR 7 review regression tests
 // ---------------------------------------------------------------------------
 
-use keywarden_broker::store::{AuditRecord, GrantEvent};
+use keywarden_broker::store::{AuditRecord, GrantChange, GrantEvent, GrantWrite};
 use keywarden_broker::{
     parse_pod_uid_from_cgroup, GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent,
     NewRevocation, NodeAttestationRecord, PeerIdentity, PostgresTlsMode, RevocationRecord,
@@ -956,9 +956,23 @@ fn peer_for(pod: &str) -> PeerIdentity {
 struct HangingStore {
     inner: InMemoryStore,
     hang: AtomicBool,
+    /// Revoke the pod's grants just before the next non-revoke `update_grant` or
+    /// `write_grant_change`, to simulate a revoke between the read and the write.
+    revoke_before_write: AtomicBool,
 }
 
 impl HangingStore {
+    async fn race_revoke(&self, grant: &GrantRecord) {
+        if grant.state == GrantState::Active
+            && self.revoke_before_write.swap(false, Ordering::AcqRel)
+        {
+            self.inner
+                .mark_grants_revoked(&grant.pod, None, OffsetDateTime::now_utc())
+                .await
+                .expect("racing revoke");
+        }
+    }
+
     async fn gate(&self) {
         if self.hang.load(Ordering::Acquire) {
             tokio::time::sleep(StdDuration::from_secs(3600)).await;
@@ -1005,7 +1019,15 @@ impl Store for HangingStore {
     }
     async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
         self.gate().await;
+        self.race_revoke(grant).await;
         self.inner.update_grant(grant).await
+    }
+    async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
+        self.gate().await;
+        if change.write == GrantWrite::Update {
+            self.race_revoke(&change.grant).await;
+        }
+        self.inner.write_grant_change(change).await
     }
     async fn get_active_grant(
         &self,
@@ -1096,17 +1118,24 @@ struct Fixture {
     store: Arc<HangingStore>,
     service: Arc<BrokerService>,
     deployment_id: &'static str,
+    /// One user key for every grant of the fixture, so re-sign and extend match the grant.
+    user_key: String,
     _work: TempDir,
 }
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_nodes(&["node-a"]).await
+    }
+
+    async fn with_nodes(nodes: &[&str]) -> Self {
         let deployment_id = "pr7-deploy";
-        let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+        let signer = TestSignerHarness::start(deployment_id, nodes);
         let work = TempDir::new().expect("work tempdir");
         let store = Arc::new(HangingStore {
             inner: InMemoryStore::new(),
             hang: AtomicBool::new(false),
+            revoke_before_write: AtomicBool::new(false),
         });
         let spool = RevokeSpool::open(work.path().join("sp")).expect("open spool");
         let cfg = BrokerConfig::new(
@@ -1123,13 +1152,16 @@ impl Fixture {
             )
             .expect("broker service"),
         );
-        let att = signer.sign_node_attestation("node-a", OffsetDateTime::now_utc());
-        service.submit_attestation(&att).await.expect("attest");
+        for node in nodes {
+            let att = signer.sign_node_attestation(node, OffsetDateTime::now_utc());
+            service.submit_attestation(&att).await.expect("attest");
+        }
         Self {
             signer,
             store,
             service,
             deployment_id,
+            user_key: make_user_ed25519_pubkey(),
             _work: work,
         }
     }
@@ -1157,7 +1189,7 @@ impl Fixture {
                     user: keywarden_token::derive_principal(pod),
                     thread: "thread".to_owned(),
                     principal: keywarden_token::derive_principal(pod),
-                    public_key: make_user_ed25519_pubkey(),
+                    public_key: self.user_key.clone(),
                     nodes: vec!["node-a".to_owned()],
                     minutes: Some(20),
                     token: Some(token),
@@ -1257,6 +1289,173 @@ async fn revoke_cannot_target_another_pods_serial_or_grant() {
     assert!(!revocations
         .iter()
         .any(|r| r.pod == pod_a || r.serial == Some(grant_a.sign.serial)));
+}
+
+/// Asserts that a racing revoke made `outcome` fail with `grant_conflict` and left the grant
+/// revoked, with no active grant for the pod.
+async fn assert_stale_update_rejected(
+    fx: &Fixture,
+    pod: &str,
+    outcome: Result<SshAccessResponse, BrokerError>,
+) {
+    let err = outcome.expect_err("stale update must fail");
+    assert_eq!(err.code(), "grant_conflict", "unexpected error: {err}");
+    assert!(!err.is_retryable());
+    let active = fx
+        .store
+        .list_active_grants_for_pod(pod, OffsetDateTime::now_utc())
+        .await
+        .expect("list active");
+    assert!(active.is_empty(), "revoked grant must stay revoked");
+}
+
+async fn stale_ssh_update(
+    fx: &Fixture,
+    pod: &str,
+    kind: Option<TokenKind>,
+    nodes: usize,
+    jti: &str,
+) {
+    let node_list = ["node-a".to_owned(), "node-b".to_owned()];
+    let nodes_req: Vec<String> = node_list.iter().take(nodes).cloned().collect();
+    let token = kind.map(|k| {
+        make_token(
+            &fx.signer.issuer_sk,
+            "issuer-1",
+            "approval-service",
+            fx.deployment_id,
+            k,
+            pod,
+            "sess-stale",
+            if k == TokenKind::SshAmend {
+                vec!["node-b".to_owned()]
+            } else {
+                nodes_req.clone()
+            },
+            if k == TokenKind::SshExtend { 15 } else { 0 },
+            jti,
+            OffsetDateTime::now_utc(),
+        )
+    });
+    fx.store.revoke_before_write.store(true, Ordering::Release);
+    let outcome = fx
+        .service
+        .request_ssh(
+            peer_for(pod),
+            SshAccessRequest {
+                session: "sess-stale".to_owned(),
+                user: keywarden_token::derive_principal(pod),
+                thread: "thread".to_owned(),
+                principal: keywarden_token::derive_principal(pod),
+                public_key: fx.user_key.clone(),
+                nodes: nodes_req,
+                minutes: Some(match kind {
+                    Some(TokenKind::SshExtend) => 15,
+                    Some(_) => 0,
+                    None => 20,
+                }),
+                token,
+                sa_token: None,
+            },
+        )
+        .await;
+    assert_stale_update_rejected(fx, pod, outcome).await;
+}
+
+#[tokio::test]
+async fn stale_extend_after_revoke_fails_and_grant_stays_revoked() {
+    let fx = Fixture::new().await;
+    let pod = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    fx.issue(pod, "sess-stale", "jti-stale-issue-0123456789abc")
+        .await;
+    stale_ssh_update(
+        &fx,
+        pod,
+        Some(TokenKind::SshExtend),
+        1,
+        "jti-stale-extend-0123456789ab",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stale_resign_after_revoke_fails_and_grant_stays_revoked() {
+    let fx = Fixture::new().await;
+    let pod = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    fx.issue(pod, "sess-stale", "jti-stale-issue-0123456789abc")
+        .await;
+    stale_ssh_update(&fx, pod, None, 1, "unused").await;
+}
+
+#[tokio::test]
+async fn stale_amend_after_revoke_fails_and_grant_stays_revoked() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    fx.issue(pod, "sess-stale", "jti-stale-issue-0123456789abc")
+        .await;
+    stale_ssh_update(
+        &fx,
+        pod,
+        Some(TokenKind::SshAmend),
+        2,
+        "jti-stale-amend-0123456789abc",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn revoke_still_lands_on_revoked_grant_and_in_memory_store_rejects_stale_writes() {
+    let store = InMemoryStore::new();
+    let now = OffsetDateTime::now_utc();
+    let mut grant = GrantRecord {
+        id: "race-grant".to_owned(),
+        kind: GrantKind::Ssh,
+        pod: "race-pod".to_owned(),
+        session: "race-sess".to_owned(),
+        principal: Some("agent-0123456789".to_owned()),
+        key_fingerprint: None,
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::minutes(30),
+        state: GrantState::Active,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![1],
+        metadata: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    store.insert_grant(&grant).await.expect("insert");
+    let stale = grant.clone();
+    store
+        .mark_grants_revoked(&grant.pod, None, now)
+        .await
+        .expect("revoke");
+    // Stale non-revoke write: typed conflict, state unchanged.
+    let err = store.update_grant(&stale).await.expect_err("stale update");
+    assert_eq!(err.code(), "grant_conflict");
+    let change = GrantChange {
+        write: GrantWrite::Update,
+        grant: stale.clone(),
+        event: None,
+        audit: None,
+    };
+    let err = store
+        .write_grant_change(&change)
+        .await
+        .expect_err("stale change");
+    assert_eq!(err.code(), "grant_conflict");
+    assert!(store
+        .list_active_grants_for_pod(&grant.pod, now)
+        .await
+        .expect("list")
+        .is_empty());
+    // A revoke write always lands.
+    grant.state = GrantState::Revoked;
+    store
+        .update_grant(&grant)
+        .await
+        .expect("revoke write lands");
 }
 
 #[test]

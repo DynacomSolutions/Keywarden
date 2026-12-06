@@ -108,6 +108,29 @@ impl InMemoryStore {
     }
 }
 
+/// Refuses a non-revoke update when the stored grant is no longer active.
+///
+/// A revoke write (`state = revoked`) always lands. Any other write came from an earlier read,
+/// so it must not turn a revoked or expired grant back into a usable one.
+fn check_update_allowed(g: &Inner, grant: &GrantRecord) -> Result<(), BrokerError> {
+    match g.grants.get(&grant.id) {
+        None => Err(BrokerError::Store(format!(
+            "grant '{}' not found",
+            grant.id
+        ))),
+        Some(stored)
+            if stored.state != GrantState::Active && grant.state != GrantState::Revoked =>
+        {
+            Err(BrokerError::GrantConflict(format!(
+                "grant '{}' is {} and cannot be updated",
+                grant.id,
+                stored.state.as_str()
+            )))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Applies a [`GrantChange`] to `g`. The caller restores `g` when this returns an error.
 fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerError> {
     let grant = &change.grant;
@@ -120,14 +143,7 @@ fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerE
                 )));
             }
         }
-        GrantWrite::Update => {
-            if !g.grants.contains_key(&grant.id) {
-                return Err(BrokerError::Store(format!(
-                    "grant '{}' not found",
-                    grant.id
-                )));
-            }
-        }
+        GrantWrite::Update => check_update_allowed(g, grant)?,
     }
     g.grants.insert(grant.id.clone(), grant.clone());
     if let Some(ref event) = change.event {
@@ -241,12 +257,7 @@ impl Store for InMemoryStore {
     async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
         self.check_available()?;
         let mut g = self.lock();
-        if !g.grants.contains_key(&grant.id) {
-            return Err(BrokerError::Store(format!(
-                "grant '{}' not found",
-                grant.id
-            )));
-        }
+        check_update_allowed(&g, grant)?;
         g.grants.insert(grant.id.clone(), grant.clone());
         Ok(())
     }
