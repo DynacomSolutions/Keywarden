@@ -39,6 +39,8 @@ struct Inner {
     signer_calls: BTreeMap<(String, String), u64>,
     /// Shadow compare mismatches keyed by `field`.
     shadow_mismatches: BTreeMap<String, u64>,
+    /// Shadow tee requests dropped because the server was at capacity.
+    shadow_dropped: u64,
 }
 
 /// Thread-safe Prometheus metrics registry for the broker.
@@ -146,6 +148,17 @@ impl BrokerMetrics {
             .shadow_mismatches
             .entry(field.to_owned())
             .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_shadow_dropped_total`.
+    pub fn record_shadow_dropped(&self) {
+        self.lock().shadow_dropped += 1;
+    }
+
+    /// Returns the dropped shadow request count (for assertions in tests).
+    #[must_use]
+    pub fn shadow_dropped_count(&self) -> u64 {
+        self.lock().shadow_dropped
     }
 
     /// Returns the shadow mismatch count for `field` (for assertions in tests).
@@ -289,6 +302,13 @@ impl BrokerMetrics {
         for (field, c) in &g.shadow_mismatches {
             let _ = writeln!(o, "{m}{{field=\"{}\"}} {c}", esc(field));
         }
+
+        let m = "keywarden_shadow_dropped_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Shadow tee requests dropped at capacity.\n# TYPE {m} counter\n{m} {}",
+            g.shadow_dropped
+        );
 
         let rss = read_process_rss_bytes();
         let m = "keywarden_process_resident_memory_bytes";

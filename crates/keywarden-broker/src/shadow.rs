@@ -102,6 +102,7 @@ impl ShadowServer {
                     match accept_res {
                         Ok((stream, _)) => {
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                self.service.metrics().record_shadow_dropped();
                                 continue;
                             };
                             let svc = Arc::clone(&self.service);
@@ -351,32 +352,20 @@ async fn handle_shadow_conn(mut stream: UnixStream, allowed_uid: u32, service: A
         }
     };
 
-    match service.shadow_compare_tee(payload).await {
-        Ok(resp) => match serde_json::to_vec(&resp) {
-            Ok(json_bytes) => {
-                let _ =
-                    write_response(&mut stream, "200 OK", "application/json", &json_bytes).await;
-            }
-            Err(_) => {
-                let _ = write_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    b"serialization error\n",
-                )
-                .await;
-            }
-        },
-        Err(_) => {
-            let _ = write_response(
-                &mut stream,
-                "500 Internal Server Error",
-                "text/plain; charset=utf-8",
-                b"internal error\n",
-            )
-            .await;
-        }
-    }
+    // Reply first: the Go tee client never reads the body and times out after
+    // 500 ms. The compare runs after the reply, still inside this connection
+    // task, so it stays bounded by the connection semaphore and is drained on
+    // shutdown. The compare never signs and never writes labels.
+    let _ = write_response(
+        &mut stream,
+        "202 Accepted",
+        "text/plain; charset=utf-8",
+        b"accepted\n",
+    )
+    .await;
+    let _ = stream.shutdown().await;
+    drop(stream);
+    let _ = service.shadow_compare_tee(payload).await;
 }
 
 async fn write_response(

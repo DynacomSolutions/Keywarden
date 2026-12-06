@@ -2711,6 +2711,10 @@ impl BrokerService {
                     if self.cfg.static_targets.contains(node) {
                         continue;
                     }
+                    // Go-only nodes (no attestation key here) are out of scope.
+                    if self.cfg.node_keys.get(node).is_none() {
+                        continue;
+                    }
                     match self.store.get_node_attestation(node).await {
                         Ok(Some(att))
                             if att.expires_at >= now
@@ -2731,7 +2735,8 @@ impl BrokerService {
                     mismatches.push("attestation".to_owned());
                 }
             }
-            "ssh-revoke" if payload.decision.revoked == Some(false) => {
+            // `revoked:false` with HTTP 200 means no grant existed: a normal no-op.
+            "ssh-revoke" if !payload.decision.granted => {
                 self.metrics.record_shadow_mismatch("revoke");
                 mismatches.push("revoke".to_owned());
             }
