@@ -17,6 +17,24 @@ jobs:
   rust:
     name: Format, clippy and unit tests
     runs-on: ubuntu-latest
+    # Throwaway Postgres for the SQL store contract suite. The major version
+    # matches the production CNPG cluster (17). The container dies with the job.
+    services:
+      postgres:
+        image: postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
+        env:
+          POSTGRES_USER: keywarden_ci
+          POSTGRES_PASSWORD: keywarden_ci
+          POSTGRES_DB: keywarden_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U keywarden_ci -d keywarden_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      KEYWARDEN_TEST_DATABASE_URL: postgresql://keywarden_ci:keywarden_ci@localhost:5432/keywarden_ci
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -37,3 +55,13 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Run Postgres contract suite and show proof
+        run: |
+          cargo test -p keywarden-broker --test integration \
+            postgres_store_contract_suite_when_env_configured \
+            -- --exact --nocapture --test-threads=1
+          rows=$(PGPASSWORD=keywarden_ci psql -h localhost -U keywarden_ci -d keywarden_ci -tAc \
+            "SELECT (SELECT count(*) FROM approval_spent) + (SELECT count(*) FROM \"grant\")")
+          echo "rows written by the contract suite: ${rows}"
+          test "${rows}" -gt 0
