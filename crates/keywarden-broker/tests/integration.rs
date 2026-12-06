@@ -290,6 +290,7 @@ async fn postgres_store_contract_suite_when_env_configured() {
         &prefix,
     )
     .await;
+    panic!("TEMPORARY failure proof for PR 26");
 }
 
 #[tokio::test]
