@@ -37,6 +37,9 @@ pub enum BrokerError {
     /// Grant not found, expired, or violates window limits.
     #[error("grant error: {0}")]
     GrantError(String),
+    /// A grant write lost a race with a revoke: the stored grant is no longer active.
+    #[error("grant conflict: {0}")]
+    GrantConflict(String),
     /// Node attestation failed verification.
     #[error("invalid attestation: {0}")]
     InvalidAttestation(#[from] SignerError),
@@ -115,6 +118,7 @@ impl BrokerError {
             Self::NodeError(_) => "node_error",
             Self::TargetPolicy(_) => "target_policy",
             Self::GrantError(_) => "grant_error",
+            Self::GrantConflict(_) => "grant_conflict",
             Self::InvalidAttestation(_) => "invalid_attestation",
             Self::SignerFailed { code, .. } => code.as_str(),
             Self::SignerUnavailable(_) => "signer_unavailable",

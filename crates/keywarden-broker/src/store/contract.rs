@@ -512,4 +512,99 @@ where
         .await
         .expect("other session")
         .is_some());
+
+    // 8. Stale update after a concurrent revoke: two sessions. Session A reads the active
+    // grant, session B revokes it, then session A writes its stale copy back. The write must
+    // fail with `grant_conflict` and the grant must stay revoked. A revoke write still lands.
+    let race_pod = format!("{prefix}-race-pod");
+    let race_session = format!("{prefix}-race-sess");
+    let race_grant = GrantRecord {
+        id: format!("{prefix}-grant-stale"),
+        pod: race_pod.clone(),
+        session: race_session.clone(),
+        serials: vec![70],
+        ..grant.clone()
+    };
+    store
+        .insert_grant(&race_grant)
+        .await
+        .expect("insert race grant");
+    let session_b = reopen().await;
+    let read_by_a = store
+        .get_active_grant(
+            &race_pod,
+            &race_session,
+            GrantKind::Ssh,
+            now + Duration::seconds(10),
+        )
+        .await
+        .expect("session A read")
+        .expect("session A sees active grant");
+    session_b
+        .mark_grants_revoked(&race_pod, Some(&race_session), now + Duration::seconds(11))
+        .await
+        .expect("session B revoke");
+    // An in-memory `reopen` handle is a detached snapshot, so repeat the revoke on `store`.
+    // On PostgreSQL both handles share one database and this second call changes nothing.
+    store
+        .mark_grants_revoked(&race_pod, Some(&race_session), now + Duration::seconds(11))
+        .await
+        .expect("repeat revoke on session A handle");
+    let mut stale = read_by_a;
+    stale.serials.push(71);
+    stale.updated_at = now + Duration::seconds(12);
+    let err = store
+        .update_grant(&stale)
+        .await
+        .expect_err("stale update_grant must fail");
+    assert_eq!(err.code(), "grant_conflict", "update_grant: {err}");
+    let err = store
+        .write_grant_change(&GrantChange {
+            write: GrantWrite::Update,
+            grant: stale.clone(),
+            event: Some(NewGrantEvent {
+                grant_id: stale.id.clone(),
+                event_type: "extend".to_owned(),
+                actor: "owner-1".to_owned(),
+                details: json!({}),
+                created_at: now,
+            }),
+            audit: None,
+        })
+        .await
+        .expect_err("stale write_grant_change must fail");
+    assert_eq!(err.code(), "grant_conflict", "write_grant_change: {err}");
+    assert!(store
+        .get_active_grant(
+            &race_pod,
+            &race_session,
+            GrantKind::Ssh,
+            now + Duration::seconds(10)
+        )
+        .await
+        .expect("get after stale write")
+        .is_none());
+    assert!(
+        store
+            .list_grant_events(&stale.id)
+            .await
+            .expect("events")
+            .is_empty(),
+        "a rejected stale write must not append its event"
+    );
+    let mut revoke_write = stale;
+    revoke_write.state = GrantState::Revoked;
+    store
+        .update_grant(&revoke_write)
+        .await
+        .expect("revoke write lands on a revoked grant");
+    let missing = GrantRecord {
+        id: format!("{prefix}-grant-never-existed"),
+        ..race_grant
+    };
+    let err = store
+        .update_grant(&missing)
+        .await
+        .expect_err("update of a missing grant fails");
+    assert_eq!(err.code(), "store_error", "missing grant: {err}");
 }
