@@ -20,7 +20,7 @@ use keywarden_broker::{
     GwsGateClient, InMemoryStore, KubePodLabeler, LinuxPeerIdentityResolver, MetricsHttpServer,
     NamespaceRestrictedVerifier, NodeServer, PostgresConfig, PostgresStore, RevokeSpool,
     SecretsGateClient, ShadowServer, SignerClient, Store, TokenReviewVerifier,
-    DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_SA_DIR,
+    DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
     parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
@@ -152,7 +152,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -409,6 +409,7 @@ struct BrokerCli {
     kube_pod_labeler: bool,
     max_grant_minutes: u32,
     max_window_minutes: u32,
+    attestation_cache_seconds: i64,
     require_sa_token: bool,
     sa_audience: Option<String>,
     allowed_namespaces: Vec<String>,
@@ -479,6 +480,7 @@ where
     let mut kube_pod_labeler = false;
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
+    let mut attestation_cache_seconds = DEFAULT_ATTESTATION_CACHE_SECONDS;
     let mut require_sa_token = false;
     let mut sa_audience: Option<String> = None;
     let mut allowed_namespaces: Vec<String> = Vec::new();
@@ -587,6 +589,14 @@ where
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --max-window-minutes '{raw}'"))?;
             }
+            "--attestation-cache-seconds" => {
+                let raw = next_val("--attestation-cache-seconds")?;
+                attestation_cache_seconds = raw
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| format!("invalid --attestation-cache-seconds '{raw}'"))?;
+            }
             "--static-targets" => {
                 static_targets_path = Some(PathBuf::from(next_val("--static-targets")?));
             }
@@ -684,6 +694,7 @@ where
         kube_pod_labeler,
         max_grant_minutes,
         max_window_minutes,
+        attestation_cache_seconds,
         require_sa_token,
         sa_audience,
         allowed_namespaces,
@@ -753,6 +764,7 @@ where
         kube_pod_labeler,
         max_grant_minutes,
         max_window_minutes,
+        attestation_cache_seconds,
         require_sa_token,
         sa_audience,
         allowed_namespaces,
@@ -771,6 +783,7 @@ where
     let mut broker_cfg = BrokerConfig::new(deployment_id, issuer_keys, node_keys);
     broker_cfg.max_grant_minutes = max_grant_minutes;
     broker_cfg.max_window_minutes = max_window_minutes;
+    broker_cfg.attestation_cache_seconds = attestation_cache_seconds;
     broker_cfg.metrics_targets = metrics_targets;
     broker_cfg.access_label_prefix = access_label_prefix;
     if kube_pod_labeler {

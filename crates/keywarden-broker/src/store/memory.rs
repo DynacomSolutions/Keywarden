@@ -10,8 +10,8 @@ use time::OffsetDateTime;
 
 use crate::error::BrokerError;
 use crate::store::{
-    AuditRecord, GrantEvent, GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent,
-    NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
+    AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
+    NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -106,6 +106,65 @@ impl InMemoryStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Applies a [`GrantChange`] to `g`. The caller restores `g` when this returns an error.
+fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerError> {
+    let grant = &change.grant;
+    match change.write {
+        GrantWrite::Insert => {
+            if g.grants.contains_key(&grant.id) {
+                return Err(BrokerError::Store(format!(
+                    "grant '{}' already exists",
+                    grant.id
+                )));
+            }
+        }
+        GrantWrite::Update => {
+            if !g.grants.contains_key(&grant.id) {
+                return Err(BrokerError::Store(format!(
+                    "grant '{}' not found",
+                    grant.id
+                )));
+            }
+        }
+    }
+    g.grants.insert(grant.id.clone(), grant.clone());
+    if let Some(ref event) = change.event {
+        if !g.grants.contains_key(&event.grant_id) {
+            return Err(BrokerError::Store(format!(
+                "grant '{}' not found for grant_event",
+                event.grant_id
+            )));
+        }
+        g.next_event_id += 1;
+        let rec = GrantEvent {
+            id: g.next_event_id,
+            grant_id: event.grant_id.clone(),
+            event_type: event.event_type.clone(),
+            actor: event.actor.clone(),
+            details: event.details.clone(),
+            created_at: event.created_at,
+        };
+        g.grant_events.push(rec);
+    }
+    if let Some(ref audit) = change.audit {
+        g.next_audit_id += 1;
+        let rec = AuditRecord {
+            id: g.next_audit_id,
+            kind: audit.kind.clone(),
+            action: audit.action.clone(),
+            pod: audit.pod.clone(),
+            session: audit.session.clone(),
+            issuer: audit.issuer.clone(),
+            approver: audit.approver.clone(),
+            result: audit.result.clone(),
+            details: audit.details.clone(),
+            created_at: audit.created_at,
+        };
+        g.audits.push(rec);
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -361,6 +420,70 @@ impl Store for InMemoryStore {
         self.check_available()?;
         let g = self.lock();
         Ok(g.node_attestations.get(node).cloned())
+    }
+
+    async fn get_node_attestations(
+        &self,
+        nodes: &[String],
+    ) -> Result<Vec<NodeAttestationRecord>, BrokerError> {
+        self.check_available()?;
+        let g = self.lock();
+        let mut seen = std::collections::BTreeSet::new();
+        Ok(nodes
+            .iter()
+            .filter(|n| seen.insert(n.as_str()))
+            .filter_map(|n| g.node_attestations.get(n).cloned())
+            .collect())
+    }
+
+    async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
+        self.check_available()?;
+        let mut g = self.lock();
+        let backup = g.clone();
+        let res = apply_grant_change(&mut g, change);
+        if res.is_err() {
+            *g = backup;
+        }
+        res
+    }
+
+    async fn apply_revocation(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        self.check_available()?;
+        let mut g = self.lock();
+        for rec in g.grants.values_mut() {
+            let session_match = session.is_none_or(|s| rec.session == s);
+            if rec.pod == pod && session_match && rec.state == GrantState::Active {
+                rec.state = GrantState::Revoked;
+                rec.updated_at = revocation.created_at;
+            }
+        }
+        if let Some(ref tid) = revocation.tombstone_id {
+            if let Some(existing) = g
+                .revocations
+                .iter()
+                .find(|r| r.tombstone_id.as_deref() == Some(tid.as_str()))
+            {
+                return Ok(existing.clone());
+            }
+        }
+        g.next_revocation_id += 1;
+        let rec = RevocationRecord {
+            id: g.next_revocation_id,
+            tombstone_id: revocation.tombstone_id.clone(),
+            serial: revocation.serial,
+            grant_id: revocation.grant_id.clone(),
+            pod: revocation.pod.clone(),
+            nodes: revocation.nodes.clone(),
+            reason: revocation.reason.clone(),
+            created_at: revocation.created_at,
+        };
+        g.revocations.push(rec.clone());
+        Ok(rec)
     }
 
     async fn list_node_attestations(&self) -> Result<Vec<NodeAttestationRecord>, BrokerError> {

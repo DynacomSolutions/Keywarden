@@ -217,19 +217,21 @@ impl RevokeSpool {
         let mut flushed = 0usize;
 
         for (path, item) in pending {
-            let _ = store
-                .mark_grants_revoked(&item.pod, item.session.as_deref(), item.created_at)
-                .await?;
+            // One store call revokes the pod's grants and records the tombstone together.
             store
-                .record_revocation(&NewRevocation {
-                    tombstone_id: Some(item.tombstone_id.clone()),
-                    serial: item.serial,
-                    grant_id: item.grant_id.clone(),
-                    pod: item.pod.clone(),
-                    nodes: item.nodes.clone(),
-                    reason: item.reason.clone(),
-                    created_at: item.created_at,
-                })
+                .apply_revocation(
+                    &item.pod,
+                    item.session.as_deref(),
+                    &NewRevocation {
+                        tombstone_id: Some(item.tombstone_id.clone()),
+                        serial: item.serial,
+                        grant_id: item.grant_id.clone(),
+                        pod: item.pod.clone(),
+                        nodes: item.nodes.clone(),
+                        reason: item.reason.clone(),
+                        created_at: item.created_at,
+                    },
+                )
                 .await?;
             self.remove(&path)?;
             flushed += 1;

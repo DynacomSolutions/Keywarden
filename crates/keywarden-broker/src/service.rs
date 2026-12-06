@@ -34,8 +34,8 @@ use crate::secrets_gate_client::SecretsGateTransport;
 use crate::signer_client::SignerClient;
 use crate::spool::{RevokeSpool, SpooledRevocation};
 use crate::store::{
-    GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent, NodeAttestationRecord,
-    RevocationRecord, Store,
+    GrantChange, GrantKind, GrantRecord, GrantState, GrantWrite, NewAuditRecord, NewGrantEvent,
+    NodeAttestationRecord, RevocationRecord, Store,
 };
 
 /// Default duration in minutes for an auto-approved `metrics-scrape` grant.
@@ -48,6 +48,10 @@ pub const DEFAULT_METRICS_MAX_TARGETS: usize = 4;
 pub const DEFAULT_METRICS_PER_HOUR: usize = 20;
 /// Default Kubernetes label prefix for per-grant access labels.
 pub const DEFAULT_ACCESS_LABEL_PREFIX: &str = "keywarden.io/access";
+/// Default time in seconds that a ready node attestation stays in the broker cache.
+///
+/// The effective value never exceeds `attestation_max_age_seconds`. Zero disables the cache.
+pub const DEFAULT_ATTESTATION_CACHE_SECONDS: i64 = 15;
 /// Maximum allowed character length for a `metrics-scrape` reason.
 const MAX_METRICS_REASON_CHARS: usize = 256;
 
@@ -66,6 +70,18 @@ struct LocalGrant {
     expires_at: OffsetDateTime,
 }
 
+/// A ready node attestation held in the short-lived broker cache.
+#[derive(Debug, Clone)]
+struct CachedAttestation {
+    record: NodeAttestationRecord,
+    fetched_at: OffsetDateTime,
+}
+
+/// Returns `true` when an attestation passes the readiness checks at `now`.
+fn attestation_ready(rec: &NodeAttestationRecord, now: OffsetDateTime) -> bool {
+    rec.expires_at >= now && rec.sshd_config_ok && rec.revoked_keys_readable && rec.loopback_test_ok
+}
+
 type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 /// Static configuration for [`BrokerService`].
@@ -79,6 +95,9 @@ pub struct BrokerConfig {
     pub token_clock_skew_seconds: i64,
     pub attestation_max_age_seconds: i64,
     pub attestation_clock_skew_seconds: i64,
+    /// Seconds a ready node attestation stays cached. Clamped to `attestation_max_age_seconds`.
+    /// Zero disables the cache. Only ready, unexpired records are cached.
+    pub attestation_cache_seconds: i64,
     pub sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
     /// Declared targets without a node daemon. Empty by default: every target needs attestation.
     pub static_targets: StaticTargets,
@@ -144,6 +163,7 @@ impl BrokerConfig {
             token_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECONDS,
             attestation_max_age_seconds: DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
             attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
+            attestation_cache_seconds: DEFAULT_ATTESTATION_CACHE_SECONDS,
             sa_verifier: None,
             static_targets: StaticTargets::default(),
             metrics_targets: BTreeMap::new(),
@@ -597,6 +617,7 @@ pub struct BrokerService {
     clock: ClockFn,
     local_grants: Mutex<BTreeMap<String, Vec<LocalGrant>>>,
     metrics_rate: Mutex<BTreeMap<String, Vec<OffsetDateTime>>>,
+    attestation_cache: Mutex<BTreeMap<String, CachedAttestation>>,
 }
 
 impl fmt::Debug for BrokerService {
@@ -653,6 +674,7 @@ impl BrokerService {
             clock,
             local_grants: Mutex::new(BTreeMap::new()),
             metrics_rate: Mutex::new(BTreeMap::new()),
+            attestation_cache: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -700,6 +722,89 @@ impl BrokerService {
 
     /// Returns grants owned by `pod`, merged from the local registry and, when
     /// reachable within a short timeout, the store.
+    /// Effective attestation cache lifetime: never longer than the attestation freshness window.
+    fn attestation_cache_ttl(&self) -> Duration {
+        let secs = self
+            .cfg
+            .attestation_cache_seconds
+            .min(self.cfg.attestation_max_age_seconds)
+            .max(0);
+        Duration::seconds(secs)
+    }
+
+    /// Loads attestations for `nodes` with one store round trip for all cache misses.
+    ///
+    /// Returns one entry per distinct node (`None` when the store has no record). A cache entry
+    /// is used only while it is younger than the effective cache lifetime and still passes the
+    /// readiness checks at `now`. Records that are not ready are never cached, so a denial is
+    /// always re-read from the store.
+    async fn load_attestations(
+        &self,
+        nodes: &[String],
+        now: OffsetDateTime,
+    ) -> Result<BTreeMap<String, Option<NodeAttestationRecord>>, BrokerError> {
+        let ttl = self.attestation_cache_ttl();
+        let mut found: BTreeMap<String, Option<NodeAttestationRecord>> = BTreeMap::new();
+        let mut misses: Vec<String> = Vec::new();
+        {
+            let cache = self
+                .attestation_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for node in nodes {
+                if found.contains_key(node) || misses.contains(node) {
+                    continue;
+                }
+                match cache.get(node) {
+                    Some(c)
+                        if ttl > Duration::ZERO
+                            && c.fetched_at <= now
+                            && now - c.fetched_at < ttl
+                            && attestation_ready(&c.record, now) =>
+                    {
+                        found.insert(node.clone(), Some(c.record.clone()));
+                    }
+                    _ => misses.push(node.clone()),
+                }
+            }
+        }
+        if misses.is_empty() {
+            return Ok(found);
+        }
+        let fetched = self.store.get_node_attestations(&misses).await?;
+        let mut cache = self
+            .attestation_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for node in &misses {
+            let rec = fetched.iter().find(|r| &r.node == node).cloned();
+            match rec {
+                Some(r) if ttl > Duration::ZERO && attestation_ready(&r, now) => {
+                    cache.insert(
+                        node.clone(),
+                        CachedAttestation {
+                            record: r.clone(),
+                            fetched_at: now,
+                        },
+                    );
+                    found.insert(node.clone(), Some(r));
+                }
+                other => {
+                    cache.remove(node);
+                    found.insert(node.clone(), other);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn invalidate_attestation(&self, node: &str) {
+        self.attestation_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(node);
+    }
+
     async fn owned_grants(&self, pod: &str, now: OffsetDateTime) -> Vec<LocalGrant> {
         let mut owned: BTreeMap<String, LocalGrant> = BTreeMap::new();
         if let Ok(map) = self.local_grants.lock() {
@@ -930,33 +1035,38 @@ impl BrokerService {
             .check_grant(&req_set, req.minutes)
             .map_err(|e| BrokerError::TargetPolicy(e.to_string()))?;
 
-        // Fetch fresh attestations for all requested nodes from store. A declared static target
-        // has no node daemon and is the only kind that skips this step.
+        // Fetch attestations for all requested nodes in one batch (cache first). A declared
+        // static target has no node daemon and is the only kind that skips this step. The
+        // active grant read is independent, so it overlaps the attestation read. Its result
+        // is used, and its error reported, only after the attestation and token checks pass.
+        let attested_nodes: Vec<String> = req
+            .nodes
+            .iter()
+            .filter(|n| !self.cfg.static_targets.contains(n))
+            .cloned()
+            .collect();
+        let (loaded, existing_read) = tokio::join!(
+            self.load_attestations(&attested_nodes, now),
+            self.store
+                .get_active_grant(&peer.pod_uid, &req.session, GrantKind::Ssh, now)
+        );
+        let loaded = loaded.inspect_err(|_| {
+            self.metrics.record_store_error("get_node_attestation");
+        })?;
         let mut att_tokens = Vec::with_capacity(req.nodes.len());
         for node in &req.nodes {
             if self.cfg.static_targets.contains(node) {
                 continue;
             }
-            let rec = self
-                .store
-                .get_node_attestation(node)
-                .await
-                .inspect_err(|_| {
-                    self.metrics.record_store_error("get_node_attestation");
-                })?
-                .ok_or_else(|| {
-                    BrokerError::NodeError(format!("node '{node}' has no attestation"))
-                })?;
-            if rec.expires_at < now
-                || !rec.sshd_config_ok
-                || !rec.revoked_keys_readable
-                || !rec.loopback_test_ok
-            {
+            let rec = loaded.get(node).and_then(Option::as_ref).ok_or_else(|| {
+                BrokerError::NodeError(format!("node '{node}' has no attestation"))
+            })?;
+            if !attestation_ready(rec, now) {
                 return Err(BrokerError::NodeError(format!(
                     "node '{node}' attestation is stale or failed readiness checks"
                 )));
             }
-            att_tokens.push(rec.token);
+            att_tokens.push(rec.token.clone());
         }
 
         if let Some(ref raw_token) = req.token {
@@ -1004,13 +1114,9 @@ impl BrokerService {
             }
 
             // Look up existing active grant when extending or amending.
-            let existing = self
-                .store
-                .get_active_grant(&peer.pod_uid, &req.session, GrantKind::Ssh, now)
-                .await
-                .inspect_err(|_| {
-                    self.metrics.record_store_error("get_active_grant");
-                })?;
+            let existing = existing_read.inspect_err(|_| {
+                self.metrics.record_store_error("get_active_grant");
+            })?;
 
             let approved_set: BTreeSet<String> = match (&existing, claims.kind) {
                 (Some(g), TokenKind::SshAmend) => {
@@ -1096,7 +1202,8 @@ impl BrokerService {
                 valid_before,
             );
 
-            let action = match claims.kind {
+            // The grant row, its lifecycle event and its audit entry commit in one transaction.
+            let (action, write, grant) = match claims.kind {
                 TokenKind::Ssh => {
                     let record = GrantRecord {
                         id: grant_id.clone(),
@@ -1120,10 +1227,7 @@ impl BrokerService {
                         created_at: now,
                         updated_at: now,
                     };
-                    self.store.insert_grant(&record).await.inspect_err(|_| {
-                        self.metrics.record_store_error("insert_grant");
-                    })?;
-                    "issue"
+                    ("issue", GrantWrite::Insert, record)
                 }
                 TokenKind::SshExtend | TokenKind::SshAmend => {
                     let mut record = existing.ok_or_else(|| {
@@ -1133,21 +1237,19 @@ impl BrokerService {
                     record.expires_at = valid_before;
                     record.serials.push(sign_resp.serial);
                     record.updated_at = now;
-                    self.store.update_grant(&record).await.inspect_err(|_| {
-                        self.metrics.record_store_error("update_grant");
-                    })?;
-                    if claims.kind == TokenKind::SshExtend {
+                    let action = if claims.kind == TokenKind::SshExtend {
                         "extend"
                     } else {
                         "amend"
-                    }
+                    };
+                    (action, GrantWrite::Update, record)
                 }
                 _ => unreachable!(),
             };
-
-            let _ = self
-                .store
-                .append_grant_event(&NewGrantEvent {
+            let change = GrantChange {
+                write,
+                grant,
+                event: Some(NewGrantEvent {
                     grant_id: grant_id.clone(),
                     event_type: action.to_owned(),
                     actor: claims.approver.clone(),
@@ -1157,12 +1259,8 @@ impl BrokerService {
                         "issuer": claims.iss,
                     }),
                     created_at: now,
-                })
-                .await;
-
-            let _ = self
-                .store
-                .append_audit(&NewAuditRecord {
+                }),
+                audit: Some(NewAuditRecord {
                     kind: GrantKind::Ssh.as_str().to_owned(),
                     action: action.to_owned(),
                     pod: Some(peer.pod_uid.clone()),
@@ -1176,8 +1274,17 @@ impl BrokerService {
                         "break_glass": claims.iss == "break-glass",
                     }),
                     created_at: now,
-                })
-                .await;
+                }),
+            };
+            self.store
+                .write_grant_change(&change)
+                .await
+                .inspect_err(|_| {
+                    self.metrics.record_store_error(match write {
+                        GrantWrite::Insert => "insert_grant",
+                        GrantWrite::Update => "update_grant",
+                    });
+                })?;
 
             self.metrics.record_grant(GrantKind::Ssh.as_str(), action);
             Ok(SshAccessResponse {
@@ -1186,10 +1293,7 @@ impl BrokerService {
             })
         } else {
             // Re-sign without a new approval token within the active grant window.
-            let mut record = self
-                .store
-                .get_active_grant(&peer.pod_uid, &req.session, GrantKind::Ssh, now)
-                .await
+            let mut record = existing_read
                 .inspect_err(|_| {
                     self.metrics.record_store_error("get_active_grant");
                 })?
@@ -1233,22 +1337,27 @@ impl BrokerService {
             );
             record.serials.push(sign_resp.serial);
             record.updated_at = now;
-            self.store.update_grant(&record).await.inspect_err(|_| {
-                self.metrics.record_store_error("update_grant");
-            })?;
-            let _ = self
-                .store
-                .append_grant_event(&NewGrantEvent {
-                    grant_id: record.id.clone(),
-                    event_type: "resign".to_owned(),
-                    actor: peer.pod_uid.clone(),
-                    details: json!({
-                        "serial": sign_resp.serial,
-                        "nodes": req.nodes,
-                    }),
-                    created_at: now,
+            let event = NewGrantEvent {
+                grant_id: record.id.clone(),
+                event_type: "resign".to_owned(),
+                actor: peer.pod_uid.clone(),
+                details: json!({
+                    "serial": sign_resp.serial,
+                    "nodes": req.nodes,
+                }),
+                created_at: now,
+            };
+            self.store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: record.clone(),
+                    event: Some(event),
+                    audit: None,
                 })
-                .await;
+                .await
+                .inspect_err(|_| {
+                    self.metrics.record_store_error("update_grant");
+                })?;
             self.metrics.record_grant(GrantKind::Ssh.as_str(), "resign");
             Ok(SshAccessResponse {
                 grant_id: record.id,
@@ -2356,41 +2465,41 @@ impl BrokerService {
         for mut grant in to_revoke {
             grant.state = GrantState::Revoked;
             grant.updated_at = now;
-            self.store.update_grant(&grant).await.inspect_err(|_| {
-                self.metrics.record_store_error("update_grant");
-            })?;
+            self.store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: grant.clone(),
+                    event: Some(NewGrantEvent {
+                        grant_id: grant.id.clone(),
+                        event_type: "revoke".to_owned(),
+                        actor: peer.pod_uid.clone(),
+                        details: json!({
+                            "targets": grant.nodes,
+                        }),
+                        created_at: now,
+                    }),
+                    audit: Some(NewAuditRecord {
+                        kind: kind.as_str().to_owned(),
+                        action: "revoke".to_owned(),
+                        pod: Some(peer.pod_uid.clone()),
+                        session: Some(grant.session.clone()),
+                        issuer: Some("broker".to_owned()),
+                        approver: Some(peer.pod_uid.clone()),
+                        result: "ok".to_owned(),
+                        details: json!({
+                            "grant_id": grant.id,
+                            "targets": grant.nodes,
+                        }),
+                        created_at: now,
+                    }),
+                })
+                .await
+                .inspect_err(|_| {
+                    self.metrics.record_store_error("update_grant");
+                })?;
             for key in self.label_keys_for_grant(&grant) {
                 labels_to_remove.insert(key);
             }
-            let _ = self
-                .store
-                .append_grant_event(&NewGrantEvent {
-                    grant_id: grant.id.clone(),
-                    event_type: "revoke".to_owned(),
-                    actor: peer.pod_uid.clone(),
-                    details: json!({
-                        "targets": grant.nodes,
-                    }),
-                    created_at: now,
-                })
-                .await;
-            let _ = self
-                .store
-                .append_audit(&NewAuditRecord {
-                    kind: kind.as_str().to_owned(),
-                    action: "revoke".to_owned(),
-                    pod: Some(peer.pod_uid.clone()),
-                    session: Some(grant.session.clone()),
-                    issuer: Some("broker".to_owned()),
-                    approver: Some(peer.pod_uid.clone()),
-                    result: "ok".to_owned(),
-                    details: json!({
-                        "grant_id": grant.id,
-                        "targets": grant.nodes,
-                    }),
-                    created_at: now,
-                })
-                .await;
             self.metrics.record_grant(kind.as_str(), "revoke");
             revoked_count += 1;
         }
@@ -2607,17 +2716,15 @@ impl BrokerService {
 
         // 4. Attestation check for observed nodes.
         let mut all_attested = !req.observed_nodes.is_empty();
-        for node in &req.observed_nodes {
-            match self.store.get_node_attestation(node).await {
-                Ok(Some(att))
-                    if att.expires_at >= now
-                        && att.sshd_config_ok
-                        && att.revoked_keys_readable
-                        && att.loopback_test_ok => {}
-                _ => {
-                    all_attested = false;
+        match self.load_attestations(&req.observed_nodes, now).await {
+            Ok(loaded) => {
+                for node in &req.observed_nodes {
+                    if !matches!(loaded.get(node), Some(Some(att)) if attestation_ready(att, now)) {
+                        all_attested = false;
+                    }
                 }
             }
+            Err(_) => all_attested = false,
         }
         if req.observed_allowed && !all_attested {
             self.metrics.record_shadow_mismatch("attestation");
@@ -2707,6 +2814,7 @@ impl BrokerService {
                 }
 
                 let mut all_attested = !payload.nodes.is_empty();
+                let mut to_check: Vec<String> = Vec::new();
                 for node in &payload.nodes {
                     if self.cfg.static_targets.contains(node) {
                         continue;
@@ -2719,14 +2827,19 @@ impl BrokerService {
                         }
                         continue;
                     }
-                    match self.store.get_node_attestation(node).await {
-                        Ok(Some(att))
-                            if att.expires_at >= now
-                                && att.sshd_config_ok
-                                && att.revoked_keys_readable
-                                && att.loopback_test_ok => {}
-                        Ok(Some(_)) | Ok(None) => {
-                            all_attested = false;
+                    to_check.push(node.clone());
+                }
+                if !to_check.is_empty() {
+                    match self.load_attestations(&to_check, now).await {
+                        Ok(loaded) => {
+                            for node in &to_check {
+                                if !matches!(
+                                    loaded.get(node),
+                                    Some(Some(att)) if attestation_ready(att, now)
+                                ) {
+                                    all_attested = false;
+                                }
+                            }
                         }
                         Err(_) => {
                             self.metrics.record_store_error("get_node_attestation");
@@ -2803,6 +2916,8 @@ impl BrokerService {
             .inspect_err(|_| {
                 self.metrics.record_store_error("upsert_node_attestation");
             })?;
+        // Drop the cached copy so a new (possibly failed) attestation takes effect at once.
+        self.invalidate_attestation(&record.node);
 
         let age = (now - verified.timestamp).as_seconds_f64();
         self.metrics.set_node_attestation_age(&record.node, age);

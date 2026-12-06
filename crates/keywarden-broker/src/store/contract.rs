@@ -7,8 +7,8 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
 use crate::store::{
-    GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent, NewRevocation,
-    NodeAttestationRecord, Store,
+    GrantChange, GrantKind, GrantRecord, GrantState, GrantWrite, NewAuditRecord, NewGrantEvent,
+    NewRevocation, NodeAttestationRecord, Store,
 };
 
 /// Runs the full [`Store`] contract suite against `store`.
@@ -265,4 +265,193 @@ where
         .expect("reopened attestation")
         .expect("attestation persists across restart");
     assert_eq!(reopened_att.ca_fingerprint, "SHA256:cafp");
+
+    // 9. Batch and single-transaction paths give the same results as the per-record calls.
+    let node_b = format!("{prefix}-node-b");
+    let missing = format!("{prefix}-node-none");
+    store
+        .upsert_node_attestation(&NodeAttestationRecord {
+            node: node_b.clone(),
+            ..att.clone()
+        })
+        .await
+        .expect("upsert attestation b");
+    let mut batch = store
+        .get_node_attestations(&[
+            node_name.clone(),
+            missing.clone(),
+            node_b.clone(),
+            node_name.clone(),
+        ])
+        .await
+        .expect("batch attestation read");
+    batch.sort_by(|a, b| a.node.cmp(&b.node));
+    assert_eq!(
+        batch.len(),
+        2,
+        "missing nodes are absent, duplicates collapse"
+    );
+    assert_eq!(batch[0].node, node_name);
+    assert_eq!(batch[1].node, node_b);
+    assert!(store
+        .get_node_attestations(&[])
+        .await
+        .expect("empty batch")
+        .is_empty());
+
+    let tx_grant_id = format!("{prefix}-grant-tx");
+    let tx_grant = GrantRecord {
+        id: tx_grant_id.clone(),
+        session: format!("{prefix}-sess-tx"),
+        ..grant.clone()
+    };
+    let tx_event = NewGrantEvent {
+        grant_id: tx_grant_id.clone(),
+        event_type: "issue".to_owned(),
+        actor: "owner-1".to_owned(),
+        details: json!({"serial": 42}),
+        created_at: now,
+    };
+    let tx_audit = NewAuditRecord {
+        kind: "ssh".to_owned(),
+        action: "issue".to_owned(),
+        pod: Some(pod.clone()),
+        session: Some(tx_grant.session.clone()),
+        issuer: Some("approval-service".to_owned()),
+        approver: Some("owner-1".to_owned()),
+        result: "ok".to_owned(),
+        details: json!({"grant_id": tx_grant_id}),
+        created_at: now,
+    };
+    let audits_before = store.list_audits().await.expect("audits before").len();
+    store
+        .write_grant_change(&GrantChange {
+            write: GrantWrite::Insert,
+            grant: tx_grant.clone(),
+            event: Some(tx_event.clone()),
+            audit: Some(tx_audit.clone()),
+        })
+        .await
+        .expect("write grant change insert");
+    assert_eq!(
+        store
+            .list_grant_events(&tx_grant_id)
+            .await
+            .expect("tx events")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store.list_audits().await.expect("audits after").len(),
+        audits_before + 1
+    );
+    // A duplicate insert fails as a whole: no second event or audit row.
+    assert!(store
+        .write_grant_change(&GrantChange {
+            write: GrantWrite::Insert,
+            grant: tx_grant.clone(),
+            event: Some(tx_event.clone()),
+            audit: Some(tx_audit.clone()),
+        })
+        .await
+        .is_err());
+    assert_eq!(
+        store
+            .list_grant_events(&tx_grant_id)
+            .await
+            .expect("tx events")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store.list_audits().await.expect("audits after").len(),
+        audits_before + 1
+    );
+    // Update with event only (the re-sign shape).
+    let mut updated = tx_grant.clone();
+    updated.serials.push(43);
+    updated.updated_at = now + Duration::seconds(1);
+    store
+        .write_grant_change(&GrantChange {
+            write: GrantWrite::Update,
+            grant: updated.clone(),
+            event: Some(NewGrantEvent {
+                event_type: "resign".to_owned(),
+                ..tx_event.clone()
+            }),
+            audit: None,
+        })
+        .await
+        .expect("write grant change update");
+    let stored = store
+        .get_active_grant(
+            &pod,
+            &tx_grant.session,
+            GrantKind::Ssh,
+            now + Duration::seconds(10),
+        )
+        .await
+        .expect("get tx grant")
+        .expect("tx grant active");
+    assert_eq!(stored.serials, vec![42, 43]);
+    assert_eq!(
+        store
+            .list_grant_events(&tx_grant_id)
+            .await
+            .expect("tx events")
+            .len(),
+        2
+    );
+    // Update of a missing grant fails and leaves no event behind.
+    let ghost = GrantRecord {
+        id: format!("{prefix}-grant-ghost"),
+        ..tx_grant.clone()
+    };
+    assert!(store
+        .write_grant_change(&GrantChange {
+            write: GrantWrite::Update,
+            grant: ghost.clone(),
+            event: None,
+            audit: None,
+        })
+        .await
+        .is_err());
+
+    // apply_revocation revokes the session grants and records one idempotent tombstone.
+    let tombstone = format!("{prefix}-tomb-apply");
+    let rev = NewRevocation {
+        tombstone_id: Some(tombstone.clone()),
+        serial: Some(43),
+        grant_id: tx_grant_id.clone(),
+        pod: pod.clone(),
+        nodes: vec!["node-a".to_owned()],
+        reason: "contract".to_owned(),
+        created_at: now + Duration::seconds(2),
+    };
+    let first = store
+        .apply_revocation(&pod, Some(&tx_grant.session), &rev)
+        .await
+        .expect("apply revocation");
+    let again = store
+        .apply_revocation(&pod, Some(&tx_grant.session), &rev)
+        .await
+        .expect("apply revocation twice");
+    assert_eq!(first.id, again.id, "tombstone id makes the call idempotent");
+    assert_eq!(first.serial, Some(43));
+    assert!(store
+        .get_active_grant(
+            &pod,
+            &tx_grant.session,
+            GrantKind::Ssh,
+            now + Duration::seconds(10)
+        )
+        .await
+        .expect("get after revoke")
+        .is_none());
+    // The other session of the same pod stays active when a session is given.
+    assert!(store
+        .get_active_grant(&pod, &session, GrantKind::Ssh, now + Duration::seconds(10))
+        .await
+        .expect("other session")
+        .is_some());
 }
