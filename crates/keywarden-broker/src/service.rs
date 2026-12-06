@@ -82,6 +82,32 @@ fn attestation_ready(rec: &NodeAttestationRecord, now: OffsetDateTime) -> bool {
     rec.expires_at >= now && rec.sshd_config_ok && rec.revoked_keys_readable && rec.loopback_test_ok
 }
 
+/// Puts `rec` in the cache unless the cache already holds a record with a newer `attested_at`.
+///
+/// A slow reader may fetch an old record, then a newer one is cached after
+/// `submit_attestation` invalidated. The older record must not overwrite the newer one.
+/// Returns the record the caller must use: the newer cached one, or `rec`.
+fn cache_fill(
+    cache: &mut BTreeMap<String, CachedAttestation>,
+    node: &str,
+    rec: NodeAttestationRecord,
+    now: OffsetDateTime,
+) -> NodeAttestationRecord {
+    if let Some(c) = cache.get(node) {
+        if c.record.attested_at > rec.attested_at {
+            return c.record.clone();
+        }
+    }
+    cache.insert(
+        node.to_owned(),
+        CachedAttestation {
+            record: rec.clone(),
+            fetched_at: now,
+        },
+    );
+    rec
+}
+
 type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 /// Static configuration for [`BrokerService`].
@@ -780,14 +806,8 @@ impl BrokerService {
             let rec = fetched.iter().find(|r| &r.node == node).cloned();
             match rec {
                 Some(r) if ttl > Duration::ZERO && attestation_ready(&r, now) => {
-                    cache.insert(
-                        node.clone(),
-                        CachedAttestation {
-                            record: r.clone(),
-                            fetched_at: now,
-                        },
-                    );
-                    found.insert(node.clone(), Some(r));
+                    let used = cache_fill(&mut cache, node, r, now);
+                    found.insert(node.clone(), Some(used));
                 }
                 other => {
                     cache.remove(node);
@@ -3080,4 +3100,54 @@ fn generate_grant_id() -> String {
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     format!("grt-{}", hex::encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(attested_at: OffsetDateTime, token: &str) -> NodeAttestationRecord {
+        NodeAttestationRecord {
+            node: "n0".to_owned(),
+            token: token.to_owned(),
+            ca_fingerprint: "SHA256:test".to_owned(),
+            attested_at,
+            expires_at: attested_at + Duration::seconds(120),
+            sshd_config_ok: true,
+            revoked_keys_readable: true,
+            loopback_test_ok: true,
+            updated_at: attested_at,
+        }
+    }
+
+    #[test]
+    fn cache_fill_never_replaces_a_newer_record_with_an_older_one() {
+        let t = OffsetDateTime::from_unix_timestamp(1_760_000_000).unwrap();
+        let mut cache = BTreeMap::new();
+        let newer = rec(t + Duration::seconds(10), "new");
+        let older = rec(t, "old");
+
+        // The newer record is cached first, then the slow reader returns the older one.
+        assert_eq!(cache_fill(&mut cache, "n0", newer.clone(), t).token, "new");
+        let used = cache_fill(&mut cache, "n0", older, t + Duration::seconds(1));
+        assert_eq!(used.token, "new", "caller uses the newer cached record");
+        assert_eq!(cache["n0"].record.token, "new");
+        assert_eq!(
+            cache["n0"].fetched_at, t,
+            "fetch time of the newer entry is kept"
+        );
+
+        // An equal or newer record replaces the entry and refreshes the fetch time.
+        let same = rec(t + Duration::seconds(10), "same");
+        assert_eq!(
+            cache_fill(&mut cache, "n0", same, t + Duration::seconds(2)).token,
+            "same"
+        );
+        let newest = rec(t + Duration::seconds(20), "newest");
+        assert_eq!(
+            cache_fill(&mut cache, "n0", newest, t + Duration::seconds(3)).token,
+            "newest"
+        );
+        assert_eq!(cache["n0"].record.token, "newest");
+    }
 }
