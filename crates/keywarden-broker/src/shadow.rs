@@ -24,6 +24,8 @@ const MAX_LINE_BYTES: u64 = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 /// Overall deadline for reading the request head and body.
 const SHADOW_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for one compare, so a hung store cannot hold a connection permit.
+const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// HTTP/1.1-over-Unix-socket server receiving Phase A shadow tee payloads.
 pub struct ShadowServer {
@@ -33,6 +35,7 @@ pub struct ShadowServer {
     socket_id: (u64, u64),
     allowed_uid: u32,
     service: Arc<BrokerService>,
+    compare_timeout: Duration,
 }
 
 impl std::fmt::Debug for ShadowServer {
@@ -76,7 +79,15 @@ impl ShadowServer {
             socket_id: (meta.dev(), meta.ino()),
             allowed_uid,
             service,
+            compare_timeout: DEFAULT_COMPARE_TIMEOUT,
         })
+    }
+
+    /// Overrides the per-compare timeout (default 5 s).
+    #[must_use]
+    pub fn with_compare_timeout(mut self, timeout: Duration) -> Self {
+        self.compare_timeout = timeout;
+        self
     }
 
     /// Returns the bound shadow socket path.
@@ -102,13 +113,15 @@ impl ShadowServer {
                     match accept_res {
                         Ok((stream, _)) => {
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                self.service.metrics().record_shadow_dropped();
                                 continue;
                             };
                             let svc = Arc::clone(&self.service);
                             let allowed_uid = self.allowed_uid;
+                            let compare_timeout = self.compare_timeout;
                             tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_shadow_conn(stream, allowed_uid, svc).await;
+                                handle_shadow_conn(stream, allowed_uid, svc, compare_timeout).await;
                             });
                         }
                         Err(e) => return Err(BrokerError::Io(format!("shadow accept error: {e}"))),
@@ -271,7 +284,12 @@ where
     Ok(body)
 }
 
-async fn handle_shadow_conn(mut stream: UnixStream, allowed_uid: u32, service: Arc<BrokerService>) {
+async fn handle_shadow_conn(
+    mut stream: UnixStream,
+    allowed_uid: u32,
+    service: Arc<BrokerService>,
+    compare_timeout: Duration,
+) {
     let Ok(cred) = stream.peer_cred() else {
         return;
     };
@@ -351,30 +369,28 @@ async fn handle_shadow_conn(mut stream: UnixStream, allowed_uid: u32, service: A
         }
     };
 
-    match service.shadow_compare_tee(payload).await {
-        Ok(resp) => match serde_json::to_vec(&resp) {
-            Ok(json_bytes) => {
-                let _ =
-                    write_response(&mut stream, "200 OK", "application/json", &json_bytes).await;
-            }
-            Err(_) => {
-                let _ = write_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "text/plain; charset=utf-8",
-                    b"serialization error\n",
-                )
-                .await;
-            }
-        },
+    // Reply first: the Go tee client never reads the body and times out after
+    // 500 ms. The compare runs after the reply, still inside this connection
+    // task, so it stays bounded by the connection semaphore and is drained on
+    // shutdown. The compare never signs and never writes labels.
+    let _ = write_response(
+        &mut stream,
+        "202 Accepted",
+        "text/plain; charset=utf-8",
+        b"accepted\n",
+    )
+    .await;
+    let _ = stream.shutdown().await;
+    drop(stream);
+    match tokio::time::timeout(compare_timeout, service.shadow_compare_tee(payload)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            service.metrics().record_shadow_compare_error();
+            eprintln!("warning: shadow compare failed: {e}");
+        }
         Err(_) => {
-            let _ = write_response(
-                &mut stream,
-                "500 Internal Server Error",
-                "text/plain; charset=utf-8",
-                b"internal error\n",
-            )
-            .await;
+            service.metrics().record_shadow_compare_timeout();
+            eprintln!("warning: shadow compare timed out after {compare_timeout:?}");
         }
     }
 }

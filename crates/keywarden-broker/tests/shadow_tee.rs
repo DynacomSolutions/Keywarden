@@ -25,20 +25,82 @@ fn fixed_now() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_760_000_000).expect("valid timestamp")
 }
 
+fn test_node_keys() -> NodeKeyRing {
+    let mut ring = NodeKeyRing::new();
+    for (i, node) in ["node-a", "node-missing", "node-stale"].iter().enumerate() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[u8::try_from(i).unwrap() + 1; 32]);
+        ring.insert_bytes(*node, sk.verifying_key().to_bytes())
+            .expect("insert node key");
+    }
+    ring
+}
+
 fn build_service(
     dir: &TempDir,
     static_targets: StaticTargets,
 ) -> (Arc<BrokerService>, Arc<InMemoryStore>) {
+    let store = Arc::new(InMemoryStore::new());
+    let svc = build_service_with_store(dir, static_targets, store.clone());
+    (svc, store)
+}
+
+fn build_service_with_store(
+    dir: &TempDir,
+    static_targets: StaticTargets,
+    store: Arc<dyn Store>,
+) -> Arc<BrokerService> {
     let spool = RevokeSpool::open(dir.path().join("spool")).expect("open spool");
     let signer = SignerClient::new(dir.path().join("unused-signer.sock"), current_uid());
-    let mut cfg = BrokerConfig::new("test-deploy", TrustedKeyRing::new(), NodeKeyRing::new());
+    let mut cfg = BrokerConfig::new("test-deploy", TrustedKeyRing::new(), test_node_keys());
     cfg.max_grant_minutes = 60;
     cfg.static_targets = static_targets;
-    let store = Arc::new(InMemoryStore::new());
-    let store_dyn: Arc<dyn Store> = store.clone();
-    let svc = BrokerService::with_clock(cfg, store_dyn, signer, spool, Arc::new(fixed_now))
+    let svc = BrokerService::with_clock(cfg, store, signer, spool, Arc::new(fixed_now))
         .expect("create broker service");
-    (Arc::new(svc), store)
+    Arc::new(svc)
+}
+
+/// Store wrapper that delays `get_node_attestation`, to model a slow Postgres.
+#[derive(Debug)]
+struct SlowStore {
+    inner: InMemoryStore,
+    delay: std::time::Duration,
+}
+
+macro_rules! slow_store_impl {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait::async_trait]
+        impl Store for SlowStore {
+            async fn get_node_attestation(
+                &self,
+                node: &str,
+            ) -> Result<Option<NodeAttestationRecord>, keywarden_broker::BrokerError> {
+                tokio::time::sleep(self.delay).await;
+                self.inner.get_node_attestation(node).await
+            }
+            $(async fn $name(&self, $($arg: $ty),*) -> $ret { self.inner.$name($($arg),*).await })*
+        }
+    };
+}
+
+slow_store_impl! {
+        ping() -> Result<(), keywarden_broker::BrokerError>;
+        spend_nonce(jti: &str, grant_id: &str, at: OffsetDateTime) -> Result<keywarden_token::SpendOutcome, keywarden_broker::BrokerError>;
+        spend_shadow_nonce(jti: &str, grant_id: &str, at: OffsetDateTime) -> Result<keywarden_token::SpendOutcome, keywarden_broker::BrokerError>;
+        cancel_nonce(jti: &str, reason: &str, at: OffsetDateTime) -> Result<(), keywarden_broker::BrokerError>;
+        insert_grant(grant: &keywarden_broker::store::GrantRecord) -> Result<(), keywarden_broker::BrokerError>;
+        update_grant(grant: &keywarden_broker::store::GrantRecord) -> Result<(), keywarden_broker::BrokerError>;
+        get_active_grant(pod: &str, session: &str, kind: keywarden_broker::store::GrantKind, now: OffsetDateTime) -> Result<Option<keywarden_broker::store::GrantRecord>, keywarden_broker::BrokerError>;
+        list_active_grants_for_pod(pod: &str, now: OffsetDateTime) -> Result<Vec<keywarden_broker::store::GrantRecord>, keywarden_broker::BrokerError>;
+        count_active_grants_by_kind(now: OffsetDateTime) -> Result<Vec<(keywarden_broker::store::GrantKind, u64)>, keywarden_broker::BrokerError>;
+        mark_grants_revoked(pod: &str, session: Option<&str>, at: OffsetDateTime) -> Result<Vec<keywarden_broker::store::GrantRecord>, keywarden_broker::BrokerError>;
+        append_grant_event(event: &keywarden_broker::store::NewGrantEvent) -> Result<keywarden_broker::store::GrantEvent, keywarden_broker::BrokerError>;
+        list_grant_events(grant_id: &str) -> Result<Vec<keywarden_broker::store::GrantEvent>, keywarden_broker::BrokerError>;
+        record_revocation(revocation: &keywarden_broker::store::NewRevocation) -> Result<keywarden_broker::store::RevocationRecord, keywarden_broker::BrokerError>;
+        list_revocations_after(last_id: i64) -> Result<Vec<keywarden_broker::store::RevocationRecord>, keywarden_broker::BrokerError>;
+        upsert_node_attestation(attestation: &NodeAttestationRecord) -> Result<(), keywarden_broker::BrokerError>;
+        list_node_attestations() -> Result<Vec<NodeAttestationRecord>, keywarden_broker::BrokerError>;
+        append_audit(audit: &keywarden_broker::store::NewAuditRecord) -> Result<keywarden_broker::store::AuditRecord, keywarden_broker::BrokerError>;
+        list_audits() -> Result<Vec<keywarden_broker::store::AuditRecord>, keywarden_broker::BrokerError>;
 }
 
 async fn insert_fresh_attestation(store: &InMemoryStore, node: &str) {
@@ -213,30 +275,62 @@ async fn shadow_compare_tee_skips_static_targets() {
 }
 
 #[tokio::test]
-async fn shadow_compare_tee_revoke_mismatch() {
+async fn shadow_compare_tee_revoke_no_grant_is_match_and_non_2xx_is_mismatch() {
     let dir = TempDir::new().expect("tmp");
     let (svc, _store) = build_service(&dir, StaticTargets::default());
 
-    let mut payload = sample_grant_payload(vec![], 0, false);
-    payload.action = "ssh-revoke".to_owned();
-    payload.decision.revoked = Some(false);
+    // HTTP 200 with revoked:false means no grant existed: a normal no-op.
+    let mut noop = sample_grant_payload(vec![], 0, true);
+    noop.action = "ssh-revoke".to_owned();
+    noop.decision.status = 200;
+    noop.decision.revoked = Some(false);
+    let resp = svc.shadow_compare_tee(noop).await.expect("shadow compare");
+    assert!(resp.matched);
+    assert_eq!(svc.metrics().shadow_mismatch_count("revoke"), 0);
 
-    let resp = svc
-        .shadow_compare_tee(payload)
-        .await
-        .expect("shadow compare");
+    // HTTP 200 with revoked:true also matches.
+    let mut ok_payload = sample_grant_payload(vec![], 0, true);
+    ok_payload.action = "ssh-revoke".to_owned();
+    ok_payload.decision.revoked = Some(true);
+    assert!(
+        svc.shadow_compare_tee(ok_payload)
+            .await
+            .expect("shadow compare")
+            .matched
+    );
+
+    // Non-2xx from Go (e.g. 502) is a mismatch.
+    let mut bad = sample_grant_payload(vec![], 0, false);
+    bad.action = "ssh-revoke".to_owned();
+    bad.decision.status = 502;
+    bad.decision.revoked = Some(false);
+    let resp = svc.shadow_compare_tee(bad).await.expect("shadow compare");
     assert!(!resp.matched);
     assert_eq!(resp.mismatches, vec!["revoke"]);
     assert_eq!(svc.metrics().shadow_mismatch_count("revoke"), 1);
+}
 
-    let mut ok_payload = sample_grant_payload(vec![], 0, false);
-    ok_payload.action = "ssh-revoke".to_owned();
-    ok_payload.decision.revoked = Some(true);
-    let ok_resp = svc
-        .shadow_compare_tee(ok_payload)
+#[tokio::test]
+async fn shadow_compare_tee_skips_go_only_nodes() {
+    let dir = TempDir::new().expect("tmp");
+    let (svc, _store) = build_service(&dir, StaticTargets::default());
+
+    // `macbook-agent` has no node key here, so it is Go-only.
+    let resp = svc
+        .shadow_compare_tee(sample_grant_payload(vec!["macbook-agent"], 15, true))
         .await
         .expect("shadow compare");
-    assert!(ok_resp.matched);
+    assert!(resp.matched, "{resp:?}");
+    assert_eq!(svc.metrics().shadow_mismatch_count("attestation"), 0);
+    assert_eq!(svc.metrics().shadow_node_skipped_count("macbook-agent"), 1);
+
+    // A non-granted request does not count (keeps labels bounded).
+    let resp = svc
+        .shadow_compare_tee(sample_grant_payload(vec!["macbook-agent"], 15, false))
+        .await
+        .expect("shadow compare");
+    assert!(resp.matched);
+    assert_eq!(svc.metrics().shadow_node_skipped_count("macbook-agent"), 1);
 }
 
 #[tokio::test]
@@ -277,7 +371,7 @@ async fn shadow_socket_http_end_to_end() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
 
-    // 1. Valid POST /shadow returns 200 OK with ShadowCompareResponse JSON.
+    // 1. Valid POST /shadow returns 202 Accepted at once; the compare runs after.
     let json_body = serde_json::json!({
         "version": 1,
         "time": "2026-01-01T00:00:00Z",
@@ -297,19 +391,23 @@ async fn shadow_socket_http_end_to_end() {
         json_body
     );
     let resp = send_http_unix(&sock_path, req.as_bytes()).await;
-    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp}");
-    assert!(resp.contains("Content-Type: application/json\r\n"));
-    let (_, body) = resp.split_once("\r\n\r\n").expect("http split");
-    let parsed: ShadowCompareResponse = serde_json::from_str(body).expect("parse json");
-    assert_eq!(
-        parsed,
-        ShadowCompareResponse {
-            matched: true,
-            mismatches: vec![],
-            shadow_token_spent: false,
-        }
+    assert!(
+        resp.starts_with("HTTP/1.1 202 Accepted\r\n"),
+        "resp: {resp}"
     );
 
+    // A mismatching payload is still counted, after the reply.
+    let bad_body = json_body.replace("node-a", "node-missing");
+    let bad_req = format!(
+        "POST /shadow HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        bad_body.len(),
+        bad_body
+    );
+    let resp = send_http_unix(&sock_path, bad_req.as_bytes()).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 202 Accepted\r\n"),
+        "resp: {resp}"
+    );
     // 2. Wrong path returns 404 Not Found.
     let resp_404 = send_http_unix(
         &sock_path,
@@ -354,10 +452,11 @@ async fn shadow_socket_http_end_to_end() {
         "resp: {resp_400}"
     );
 
-    // Graceful shutdown unlinks the socket.
+    // Graceful shutdown drains in-flight compares and unlinks the socket.
     let _ = shutdown_tx.send(true);
     handle.await.expect("join").expect("serve ok");
     assert!(!sock_path.exists());
+    assert_eq!(svc.metrics().shadow_mismatch_count("attestation"), 1);
 }
 
 #[tokio::test]
@@ -393,4 +492,98 @@ async fn shadow_socket_rejects_wrong_peer_uid() {
 
     let _ = shutdown_tx.send(true);
     handle.await.expect("join").expect("serve ok");
+}
+
+#[tokio::test]
+async fn shadow_socket_replies_fast_with_slow_store() {
+    let dir = TempDir::new().expect("tmp");
+    let store = Arc::new(SlowStore {
+        inner: InMemoryStore::new(),
+        delay: std::time::Duration::from_millis(1500),
+    });
+    let svc = build_service_with_store(&dir, StaticTargets::default(), store);
+
+    let sock_path = dir.path().join("shadow-slow.sock");
+    let server =
+        ShadowServer::bind(&sock_path, current_uid(), Arc::clone(&svc)).expect("bind shadow");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let body = serde_json::json!({
+        "version": 1, "time": "2026-01-01T00:00:00Z", "source": "external-issuer",
+        "action": "ssh", "pod": { "name": "agent-0", "uid": "pod-uid-123" },
+        "nodes": ["node-a"], "minutes": 15,
+        "decision": { "status": 200, "granted": true }
+    })
+    .to_string();
+    let req = format!(
+        "POST /shadow HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let t0 = std::time::Instant::now();
+    let resp = send_http_unix(&sock_path, req.as_bytes()).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 202 Accepted\r\n"),
+        "resp: {resp}"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "reply took {:?}",
+        t0.elapsed()
+    );
+
+    // Shutdown drains the in-flight compare, which then records the mismatch.
+    let _ = shutdown_tx.send(true);
+    handle.await.expect("join").expect("serve ok");
+    assert_eq!(svc.metrics().shadow_mismatch_count("attestation"), 1);
+}
+
+#[tokio::test]
+async fn shadow_compare_timeout_releases_permit() {
+    let dir = TempDir::new().expect("tmp");
+    let store = Arc::new(SlowStore {
+        inner: InMemoryStore::new(),
+        delay: std::time::Duration::from_secs(3600),
+    });
+    let svc = build_service_with_store(&dir, StaticTargets::default(), store);
+
+    let sock_path = dir.path().join("shadow-hung.sock");
+    let server = ShadowServer::bind(&sock_path, current_uid(), Arc::clone(&svc))
+        .expect("bind shadow")
+        .with_compare_timeout(std::time::Duration::from_millis(100));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let body = serde_json::json!({
+        "version": 1, "time": "2026-01-01T00:00:00Z", "source": "external-issuer",
+        "action": "ssh", "pod": { "name": "agent-0", "uid": "pod-uid-123" },
+        "nodes": ["node-a"], "minutes": 15,
+        "decision": { "status": 200, "granted": true }
+    })
+    .to_string();
+    let req = format!(
+        "POST /shadow HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    // More requests than the 32 permits: all get 202 only if permits are released.
+    for _ in 0..40 {
+        let resp = send_http_unix(&sock_path, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 202 Accepted\r\n"),
+            "resp: {resp}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Shutdown drains: the hung computes end by timeout, not after an hour.
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+        .await
+        .expect("drain finished by timeout")
+        .expect("join")
+        .expect("serve ok");
+    assert_eq!(svc.metrics().shadow_compare_timeout_count(), 40);
+    assert_eq!(svc.metrics().shadow_dropped_count(), 0);
 }

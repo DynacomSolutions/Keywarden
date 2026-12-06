@@ -377,6 +377,30 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
         }
     }
 
+    // 1b. The node binary sends the field `attestation`, not `token`.
+    {
+        let att_token = signer.sign_node_attestation("node-a", now);
+        let raw = serde_json::json!({"op": "submit_attestation", "attestation": att_token});
+        let mut stream = UnixStream::connect(&node_sock)
+            .await
+            .expect("connect node sock");
+        let mut bytes = serde_json::to_vec(&raw).expect("encode");
+        bytes.push(b'\n');
+        stream.write_all(&bytes).await.expect("write");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("read");
+        match serde_json::from_str::<NodeResponse>(line.trim()).expect("decode") {
+            NodeResponse::SubmitAttestation {
+                ok: true,
+                attestation,
+            } => {
+                assert_eq!(attestation.node, "node-a");
+            }
+            other => panic!("unexpected node-format response: {other:?}"),
+        }
+    }
+
     // 2. Agent calls status.
     match agent_rpc(&stable_sock, &AgentRequest::Status { sa_token: None }).await {
         AgentResponse::Status { ok: true, status } => {

@@ -190,6 +190,8 @@ pub enum AgentResponse {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum NodeRequest {
     SubmitAttestation {
+        /// The node binary sends this field as `attestation`.
+        #[serde(alias = "attestation")]
         token: String,
     },
     ListRevocations {
