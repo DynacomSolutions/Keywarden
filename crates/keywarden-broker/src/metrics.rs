@@ -35,6 +35,8 @@ struct Inner {
     tombstone_lag_seconds: BTreeMap<String, f64>,
     /// Store errors keyed by `op`.
     store_errors: BTreeMap<String, u64>,
+    /// Audit or event writes that failed after the grant change landed, keyed by `op`.
+    audit_write_failures: BTreeMap<String, u64>,
     /// Signer calls keyed by `(op, result)`.
     signer_calls: BTreeMap<(String, String), u64>,
     /// Shadow compare mismatches keyed by `field`.
@@ -136,6 +138,15 @@ impl BrokerMetrics {
     /// Increments `keywarden_store_errors_total{op}`.
     pub fn record_store_error(&self, op: &str) {
         *self.lock().store_errors.entry(op.to_owned()).or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_audit_write_failures_total{op}`.
+    pub fn record_audit_write_failure(&self, op: &str) {
+        *self
+            .lock()
+            .audit_write_failures
+            .entry(op.to_owned())
+            .or_insert(0) += 1;
     }
 
     /// Increments `keywarden_signer_calls_total{op,result}`.
@@ -324,6 +335,15 @@ impl BrokerMetrics {
             "# HELP {m} Store errors by operation.\n# TYPE {m} counter"
         );
         for (op, c) in &g.store_errors {
+            let _ = writeln!(o, "{m}{{op=\"{}\"}} {c}", esc(op));
+        }
+
+        let m = "keywarden_audit_write_failures_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Event or audit writes that failed while the grant change still landed.\n# TYPE {m} counter"
+        );
+        for (op, c) in &g.audit_write_failures {
             let _ = writeln!(o, "{m}{{op=\"{}\"}} {c}", esc(op));
         }
 

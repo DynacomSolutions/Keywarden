@@ -45,8 +45,8 @@ pub use service::{
     RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
     SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
     TeeShadowLimits, TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX,
-    DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS,
-    DEFAULT_METRICS_PER_HOUR,
+    DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_METRICS_DEFAULT_MINUTES,
+    DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS, DEFAULT_METRICS_PER_HOUR,
 };
 pub use shadow::ShadowServer;
 pub use signer_client::SignerClient;
@@ -54,9 +54,10 @@ pub use spool::{RevokeSpool, SpooledRevocation};
 pub use store::memory::{InMemorySnapshot, InMemoryStore};
 pub use store::postgres::{PostgresConfig, PostgresStore, PostgresTlsMode};
 pub use store::{
-    retry_on_unavailable, AuditRecord, GrantEvent, GrantKind, GrantRecord, GrantState,
-    NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
-    INIT_MIGRATION_SQL,
+    apply_revocation_stepwise, get_node_attestations_stepwise, retry_on_unavailable,
+    write_grant_change_stepwise, AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord,
+    GrantState, GrantWrite, NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord,
+    RevocationRecord, Store, INIT_MIGRATION_SQL,
 };
 
 pub(crate) mod rfc3339_utc {

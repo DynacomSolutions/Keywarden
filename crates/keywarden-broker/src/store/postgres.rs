@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Config as PgConfig, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -22,8 +23,9 @@ use crate::error::BrokerError;
 const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_lock(hashtext('keywarden_migrations'))";
 const MIGRATION_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtext('keywarden_migrations'))";
 use crate::store::{
-    AuditRecord, GrantEvent, GrantKind, GrantRecord, GrantState, NewAuditRecord, NewGrantEvent,
-    NewRevocation, NodeAttestationRecord, RevocationRecord, Store, INIT_MIGRATION_SQL,
+    AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
+    NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
+    INIT_MIGRATION_SQL,
 };
 
 /// Connect timeout applied to every new PostgreSQL connection.
@@ -822,6 +824,204 @@ impl Store for PostgresStore {
                 .await
                 .map_err(|e| self.classify_pg_error(e))?;
             Ok(row.as_ref().map(row_to_attestation))
+        })
+        .await
+    }
+
+    async fn get_node_attestations(
+        &self,
+        nodes: &[String],
+    ) -> Result<Vec<NodeAttestationRecord>, BrokerError> {
+        let mut unique: Vec<String> = nodes.to_vec();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.run_with_retry(|client| {
+            let unique = unique.clone();
+            async move {
+                let rows = client
+                    .query("SELECT * FROM node_attest WHERE node = ANY($1)", &[&unique])
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                Ok(rows.iter().map(row_to_attestation).collect())
+            }
+        })
+        .await
+    }
+
+    async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
+        // One statement with data-modifying CTEs: the grant row, its event and its audit
+        // entry commit together in one round trip, or none of them commit. The event and
+        // audit parts write only when the grant part changed a row.
+        let grant = &change.grant;
+        let kind = grant.kind.as_str();
+        let state = grant.state.as_str();
+        let serials = serials_to_i64(&grant.serials);
+        let mut sql = String::from("WITH g AS (");
+        let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
+        match change.write {
+            GrantWrite::Insert => {
+                sql.push_str(
+                    "INSERT INTO \"grant\" \
+                     (id, kind, pod, session, principal, key_fingerprint, nodes, \
+                      first_grant_at, expires_at, state, approver, issuer, serials, \
+                      metadata, created_at, updated_at) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) \
+                     RETURNING 1",
+                );
+                params.extend_from_slice(&[
+                    &grant.id,
+                    &kind,
+                    &grant.pod,
+                    &grant.session,
+                    &grant.principal,
+                    &grant.key_fingerprint,
+                    &grant.nodes,
+                    &grant.first_grant_at,
+                    &grant.expires_at,
+                    &state,
+                    &grant.approver,
+                    &grant.issuer,
+                    &serials,
+                    &grant.metadata,
+                    &grant.created_at,
+                    &grant.updated_at,
+                ]);
+            }
+            GrantWrite::Update => {
+                sql.push_str(
+                    "UPDATE \"grant\" \
+                     SET principal = $2, key_fingerprint = $3, nodes = $4, \
+                         expires_at = $5, state = $6, serials = $7, metadata = $8, \
+                         updated_at = $9 \
+                     WHERE id = $1 RETURNING 1",
+                );
+                params.extend_from_slice(&[
+                    &grant.id,
+                    &grant.principal,
+                    &grant.key_fingerprint,
+                    &grant.nodes,
+                    &grant.expires_at,
+                    &state,
+                    &serials,
+                    &grant.metadata,
+                    &grant.updated_at,
+                ]);
+            }
+        }
+        sql.push(')');
+        if let Some(ref event) = change.event {
+            let n = params.len();
+            sql.push_str(&format!(
+                ", e AS (INSERT INTO grant_event \
+                 (grant_id, event_type, actor, details, created_at) \
+                 SELECT ${}::text, ${}::text, ${}::text, ${}::jsonb, ${}::timestamptz \
+                 WHERE EXISTS (SELECT 1 FROM g) RETURNING 1)",
+                n + 1,
+                n + 2,
+                n + 3,
+                n + 4,
+                n + 5
+            ));
+            params.extend_from_slice(&[
+                &event.grant_id,
+                &event.event_type,
+                &event.actor,
+                &event.details,
+                &event.created_at,
+            ]);
+        }
+        if let Some(ref audit) = change.audit {
+            let n = params.len();
+            sql.push_str(&format!(
+                ", a AS (INSERT INTO audit \
+                 (kind, action, pod, session, issuer, approver, result, details, created_at) \
+                 SELECT ${}::text, ${}::text, ${}::text, ${}::text, ${}::text, ${}::text, \
+                        ${}::text, ${}::jsonb, ${}::timestamptz \
+                 WHERE EXISTS (SELECT 1 FROM g) RETURNING 1)",
+                n + 1,
+                n + 2,
+                n + 3,
+                n + 4,
+                n + 5,
+                n + 6,
+                n + 7,
+                n + 8,
+                n + 9
+            ));
+            params.extend_from_slice(&[
+                &audit.kind,
+                &audit.action,
+                &audit.pod,
+                &audit.session,
+                &audit.issuer,
+                &audit.approver,
+                &audit.result,
+                &audit.details,
+                &audit.created_at,
+            ]);
+        }
+        sql.push_str(" SELECT (SELECT count(*) FROM g)::BIGINT AS n");
+        let (sql, params) = (&sql, &params);
+        self.run_with_retry(|client| async move {
+            let row = client
+                .query_one(sql.as_str(), params)
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            let n: i64 = row.get("n");
+            if n == 0 {
+                return Err(BrokerError::Store(format!(
+                    "grant '{}' not found",
+                    grant.id
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn apply_revocation(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        // One statement: revoke the grants and insert the tombstone, or return the existing
+        // tombstone for a repeated `tombstone_id` (idempotent spool flush). `DO UPDATE` with
+        // the same value makes `RETURNING` yield the row even when a concurrent session
+        // committed it during this statement, which a snapshot `SELECT` could not see.
+        let serial = revocation.serial.map(|s| s as i64);
+        self.run_with_retry(|client| async move {
+            let row = client
+                .query_one(
+                    "WITH upd AS ( \
+                       UPDATE \"grant\" SET state = 'revoked', updated_at = $1 \
+                       WHERE pod = $2 AND ($3::text IS NULL OR session = $3::text) \
+                         AND state = 'active' RETURNING 1), \
+                     ins AS ( \
+                       INSERT INTO revocation \
+                       (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                       VALUES ($4, $5, $6, $7, $8, $9, $1) \
+                       ON CONFLICT (tombstone_id) DO UPDATE \
+                         SET tombstone_id = excluded.tombstone_id RETURNING *) \
+                     SELECT * FROM ins",
+                    &[
+                        &revocation.created_at,
+                        &pod,
+                        &session,
+                        &revocation.tombstone_id,
+                        &serial,
+                        &revocation.grant_id,
+                        &revocation.pod,
+                        &revocation.nodes,
+                        &revocation.reason,
+                    ],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            Ok(row_to_revocation(&row))
         })
         .await
     }
