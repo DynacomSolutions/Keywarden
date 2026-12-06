@@ -758,12 +758,12 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
         revocations: vec![
             RevocationEntry {
                 id: 2,
-                serial: 2002,
+                serial: Some(2002),
                 user: Some("agent-0123456789".to_owned()),
             },
             RevocationEntry {
                 id: 1,
-                serial: 1001,
+                serial: Some(1001),
                 user: None,
             },
         ],
@@ -804,7 +804,7 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
         .revocations
         .push(RevocationEntry {
             id: 3,
-            serial: 3003,
+            serial: Some(3003),
             user: Some("agent-abcdef0123".to_owned()),
         });
     let second = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("second sync");
@@ -834,6 +834,66 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
 }
 
 #[test]
+fn revocation_entry_accepts_null_or_missing_serial() {
+    let null: RevocationEntry =
+        serde_json::from_str(r#"{"id":7,"serial":null,"user":null}"#).expect("null serial");
+    assert_eq!(null.serial, None);
+    let missing: RevocationEntry = serde_json::from_str(r#"{"id":8}"#).expect("missing serial");
+    assert_eq!(missing.serial, None);
+    let set: RevocationEntry = serde_json::from_str(r#"{"id":9,"serial":42}"#).expect("serial");
+    assert_eq!(set.serial, Some(42));
+}
+
+#[test]
+fn revocation_sync_skips_serialless_tombstone_and_still_advances() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+
+    let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca_pub_str = ca_priv.public_key().to_openssh().unwrap();
+    fs::write(&cfg.ca_public_key_file, format!("{ca_pub_str}\n")).unwrap();
+
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![
+            RevocationEntry {
+                id: 1,
+                serial: None,
+                user: None,
+            },
+            RevocationEntry {
+                id: 2,
+                serial: Some(5002),
+                user: None,
+            },
+        ],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = MockSessionRuntime {
+        active: Mutex::new(BTreeMap::new()),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 0,
+    };
+
+    let res = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("sync succeeds");
+    assert_eq!(res.applied_count, 2);
+    assert_eq!(res.last_revocation_id, 2);
+    assert_eq!(res.total_serials, 1);
+    let persisted = read_revocation_state(&cfg.state_dir).unwrap();
+    assert_eq!(
+        persisted.revoked_serials.into_iter().collect::<Vec<_>>(),
+        vec![5002]
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
 fn revocation_and_termination_reject_non_agent_usernames() {
     let tmp = TempDir::new().expect("tempdir");
     let cfg = test_config(&tmp);
@@ -856,17 +916,17 @@ fn revocation_and_termination_reject_non_agent_usernames() {
         revocations: vec![
             RevocationEntry {
                 id: 1,
-                serial: 4001,
+                serial: Some(4001),
                 user: Some("root".to_owned()),
             },
             RevocationEntry {
                 id: 2,
-                serial: 4002,
+                serial: Some(4002),
                 user: Some("thomas".to_owned()),
             },
             RevocationEntry {
                 id: 3,
-                serial: 4003,
+                serial: Some(4003),
                 user: Some("agent-0123456789".to_owned()),
             },
         ],

@@ -43,7 +43,10 @@ const MAX_BROKER_RESPONSE_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationEntry {
     pub id: u64,
-    pub serial: u64,
+    /// Certificate serial. The broker may send `null` or omit it (`RevocationRecord.serial` is
+    /// optional). Such a tombstone cannot enter the KRL, so the node logs and skips it.
+    #[serde(default)]
+    pub serial: Option<u64>,
     #[serde(default)]
     pub user: Option<String>,
 }
@@ -393,8 +396,16 @@ pub fn sync_revocations_once(
                     continue;
                 }
                 state.last_revocation_id = entry.id;
-                state.revoked_serials.insert(entry.serial);
-                newly_revoked_serials.insert(entry.serial);
+                match entry.serial {
+                    Some(serial) => {
+                        state.revoked_serials.insert(serial);
+                        newly_revoked_serials.insert(serial);
+                    }
+                    None => eprintln!(
+                        "keywarden-node: revocation {} has no serial, skipping KRL entry",
+                        entry.id
+                    ),
+                }
                 if let Some(user) = entry.user {
                     if is_valid_user(&user) {
                         affected_users.insert(user);
