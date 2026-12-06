@@ -1048,6 +1048,35 @@ fn userdb_serves_concurrent_connections_while_first_is_idle() {
     handle.join().expect("userdb thread joined");
 }
 
+/// Linux errno for `ETXTBSY` ("Text file busy").
+const ETXTBSY: i32 = 26;
+
+/// Writes an executable shell script that is safe to run straight away.
+///
+/// A parallel test can fork a child (for example `ssh-keygen`) while this
+/// thread still holds the write descriptor. The child keeps that descriptor
+/// until it calls `exec`, so executing the script in that window fails with
+/// `ETXTBSY`. The code under test hides spawn errors, which makes the test
+/// flaky. After the write, this helper executes the script until the spawn
+/// no longer fails with `ETXTBSY`. From then on no child holds a write
+/// descriptor, so later runs are safe.
+fn write_executable_script(path: &Path, content: &str) {
+    fs::write(path, content).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    for _ in 0..200 {
+        match Command::new(path).arg("--probe").output() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => return,
+        }
+    }
+    panic!(
+        "script still busy (ETXTBSY) after 200 attempts: {}",
+        path.display()
+    );
+}
+
 #[test]
 fn reap_skips_mismatched_uid_and_initialises_journal_cursor_on_first_run() {
     let tmp = TempDir::new().expect("tempdir");
@@ -1116,7 +1145,7 @@ fn reap_skips_mismatched_uid_and_initialises_journal_cursor_on_first_run() {
 
     // Fake journalctl to test first-run cursor initialisation and subsequent counting.
     let fake_jctl = tmp.path().join("fake-journalctl.sh");
-    fs::write(
+    write_executable_script(
         &fake_jctl,
         "#!/bin/sh\n\
          for arg in \"$@\"; do\n\
@@ -1129,9 +1158,7 @@ fn reap_skips_mismatched_uid_and_initialises_journal_cursor_on_first_run() {
          echo 'Accepted publickey for agent-0123456789 from 10.0.0.1 port 2345 ssh2'\n\
          echo 'Accepted publickey for agent-abcdef0123 from 10.0.0.1 port 3456 ssh2'\n\
          echo 'Accepted publickey for root from 10.0.0.1 port 4567 ssh2'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_jctl, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let cursor_path = cfg.state_dir.join("journal.cursor");
     assert!(!cursor_path.exists());
