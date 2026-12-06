@@ -264,8 +264,14 @@ async fn in_memory_store_passes_contract_suite_and_transient_retry() {
 #[tokio::test]
 async fn postgres_store_contract_suite_when_env_configured() {
     let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        // CI must never skip this suite silently.
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
         return;
     };
+    eprintln!("postgres contract suite: running against a live database");
     let pg = Arc::new(
         PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn.clone()))
             .await
