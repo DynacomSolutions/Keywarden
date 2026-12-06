@@ -322,6 +322,15 @@ async fn shadow_compare_tee_skips_go_only_nodes() {
         .expect("shadow compare");
     assert!(resp.matched, "{resp:?}");
     assert_eq!(svc.metrics().shadow_mismatch_count("attestation"), 0);
+    assert_eq!(svc.metrics().shadow_node_skipped_count("macbook-agent"), 1);
+
+    // A non-granted request does not count (keeps labels bounded).
+    let resp = svc
+        .shadow_compare_tee(sample_grant_payload(vec!["macbook-agent"], 15, false))
+        .await
+        .expect("shadow compare");
+    assert!(resp.matched);
+    assert_eq!(svc.metrics().shadow_node_skipped_count("macbook-agent"), 1);
 }
 
 #[tokio::test]
@@ -399,14 +408,6 @@ async fn shadow_socket_http_end_to_end() {
         resp.starts_with("HTTP/1.1 202 Accepted\r\n"),
         "resp: {resp}"
     );
-    for _ in 0..100 {
-        if svc.metrics().shadow_mismatch_count("attestation") == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(svc.metrics().shadow_mismatch_count("attestation"), 1);
-
     // 2. Wrong path returns 404 Not Found.
     let resp_404 = send_http_unix(
         &sock_path,
@@ -451,10 +452,11 @@ async fn shadow_socket_http_end_to_end() {
         "resp: {resp_400}"
     );
 
-    // Graceful shutdown unlinks the socket.
+    // Graceful shutdown drains in-flight compares and unlinks the socket.
     let _ = shutdown_tx.send(true);
     handle.await.expect("join").expect("serve ok");
     assert!(!sock_path.exists());
+    assert_eq!(svc.metrics().shadow_mismatch_count("attestation"), 1);
 }
 
 #[tokio::test]
@@ -535,4 +537,53 @@ async fn shadow_socket_replies_fast_with_slow_store() {
     let _ = shutdown_tx.send(true);
     handle.await.expect("join").expect("serve ok");
     assert_eq!(svc.metrics().shadow_mismatch_count("attestation"), 1);
+}
+
+#[tokio::test]
+async fn shadow_compare_timeout_releases_permit() {
+    let dir = TempDir::new().expect("tmp");
+    let store = Arc::new(SlowStore {
+        inner: InMemoryStore::new(),
+        delay: std::time::Duration::from_secs(3600),
+    });
+    let svc = build_service_with_store(&dir, StaticTargets::default(), store);
+
+    let sock_path = dir.path().join("shadow-hung.sock");
+    let server = ShadowServer::bind(&sock_path, current_uid(), Arc::clone(&svc))
+        .expect("bind shadow")
+        .with_compare_timeout(std::time::Duration::from_millis(100));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let body = serde_json::json!({
+        "version": 1, "time": "2026-01-01T00:00:00Z", "source": "external-issuer",
+        "action": "ssh", "pod": { "name": "agent-0", "uid": "pod-uid-123" },
+        "nodes": ["node-a"], "minutes": 15,
+        "decision": { "status": 200, "granted": true }
+    })
+    .to_string();
+    let req = format!(
+        "POST /shadow HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    // More requests than the 32 permits: all get 202 only if permits are released.
+    for _ in 0..40 {
+        let resp = send_http_unix(&sock_path, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 202 Accepted\r\n"),
+            "resp: {resp}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Shutdown drains: the hung computes end by timeout, not after an hour.
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+        .await
+        .expect("drain finished by timeout")
+        .expect("join")
+        .expect("serve ok");
+    assert_eq!(svc.metrics().shadow_compare_timeout_count(), 40);
+    assert_eq!(svc.metrics().shadow_dropped_count(), 0);
 }

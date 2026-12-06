@@ -2713,6 +2713,10 @@ impl BrokerService {
                     }
                     // Go-only nodes (no attestation key here) are out of scope.
                     if self.cfg.node_keys.get(node).is_none() {
+                        // Watch this during the gate: an empty key ring skips every node.
+                        if payload.decision.granted {
+                            self.metrics.record_shadow_node_skipped(node);
+                        }
                         continue;
                     }
                     match self.store.get_node_attestation(node).await {

@@ -41,6 +41,12 @@ struct Inner {
     shadow_mismatches: BTreeMap<String, u64>,
     /// Shadow tee requests dropped because the server was at capacity.
     shadow_dropped: u64,
+    /// Granted shadow requests that skipped a node without a node key, by node.
+    shadow_nodes_skipped: BTreeMap<String, u64>,
+    /// Shadow compares that hit the compare timeout.
+    shadow_compare_timeouts: u64,
+    /// Shadow compares that returned an error.
+    shadow_compare_errors: u64,
 }
 
 /// Thread-safe Prometheus metrics registry for the broker.
@@ -153,6 +159,47 @@ impl BrokerMetrics {
     /// Increments `keywarden_shadow_dropped_total`.
     pub fn record_shadow_dropped(&self) {
         self.lock().shadow_dropped += 1;
+    }
+
+    /// Increments `keywarden_shadow_nodes_skipped_total{node}`.
+    pub fn record_shadow_node_skipped(&self, node: &str) {
+        *self
+            .lock()
+            .shadow_nodes_skipped
+            .entry(node.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    /// Returns the skipped count for `node` (for assertions in tests).
+    #[must_use]
+    pub fn shadow_node_skipped_count(&self, node: &str) -> u64 {
+        self.lock()
+            .shadow_nodes_skipped
+            .get(node)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Increments `keywarden_shadow_compare_timeouts_total`.
+    pub fn record_shadow_compare_timeout(&self) {
+        self.lock().shadow_compare_timeouts += 1;
+    }
+
+    /// Returns the compare timeout count (for assertions in tests).
+    #[must_use]
+    pub fn shadow_compare_timeout_count(&self) -> u64 {
+        self.lock().shadow_compare_timeouts
+    }
+
+    /// Increments `keywarden_shadow_compare_errors_total`.
+    pub fn record_shadow_compare_error(&self) {
+        self.lock().shadow_compare_errors += 1;
+    }
+
+    /// Returns the compare error count (for assertions in tests).
+    #[must_use]
+    pub fn shadow_compare_error_count(&self) -> u64 {
+        self.lock().shadow_compare_errors
     }
 
     /// Returns the dropped shadow request count (for assertions in tests).
@@ -308,6 +355,27 @@ impl BrokerMetrics {
             o,
             "# HELP {m} Shadow tee requests dropped at capacity.\n# TYPE {m} counter\n{m} {}",
             g.shadow_dropped
+        );
+
+        let m = "keywarden_shadow_nodes_skipped_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Granted shadow requests that skipped a node without a node key.\n# TYPE {m} counter"
+        );
+        for (node, c) in &g.shadow_nodes_skipped {
+            let _ = writeln!(o, "{m}{{node=\"{}\"}} {c}", esc(node));
+        }
+        let m = "keywarden_shadow_compare_timeouts_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Shadow compares that hit the compare timeout.\n# TYPE {m} counter\n{m} {}",
+            g.shadow_compare_timeouts
+        );
+        let m = "keywarden_shadow_compare_errors_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Shadow compares that returned an error.\n# TYPE {m} counter\n{m} {}",
+            g.shadow_compare_errors
         );
 
         let rss = read_process_rss_bytes();

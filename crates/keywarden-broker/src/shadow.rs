@@ -24,6 +24,8 @@ const MAX_LINE_BYTES: u64 = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 /// Overall deadline for reading the request head and body.
 const SHADOW_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for one compare, so a hung store cannot hold a connection permit.
+const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// HTTP/1.1-over-Unix-socket server receiving Phase A shadow tee payloads.
 pub struct ShadowServer {
@@ -33,6 +35,7 @@ pub struct ShadowServer {
     socket_id: (u64, u64),
     allowed_uid: u32,
     service: Arc<BrokerService>,
+    compare_timeout: Duration,
 }
 
 impl std::fmt::Debug for ShadowServer {
@@ -76,7 +79,15 @@ impl ShadowServer {
             socket_id: (meta.dev(), meta.ino()),
             allowed_uid,
             service,
+            compare_timeout: DEFAULT_COMPARE_TIMEOUT,
         })
+    }
+
+    /// Overrides the per-compare timeout (default 5 s).
+    #[must_use]
+    pub fn with_compare_timeout(mut self, timeout: Duration) -> Self {
+        self.compare_timeout = timeout;
+        self
     }
 
     /// Returns the bound shadow socket path.
@@ -107,9 +118,10 @@ impl ShadowServer {
                             };
                             let svc = Arc::clone(&self.service);
                             let allowed_uid = self.allowed_uid;
+                            let compare_timeout = self.compare_timeout;
                             tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_shadow_conn(stream, allowed_uid, svc).await;
+                                handle_shadow_conn(stream, allowed_uid, svc, compare_timeout).await;
                             });
                         }
                         Err(e) => return Err(BrokerError::Io(format!("shadow accept error: {e}"))),
@@ -272,7 +284,12 @@ where
     Ok(body)
 }
 
-async fn handle_shadow_conn(mut stream: UnixStream, allowed_uid: u32, service: Arc<BrokerService>) {
+async fn handle_shadow_conn(
+    mut stream: UnixStream,
+    allowed_uid: u32,
+    service: Arc<BrokerService>,
+    compare_timeout: Duration,
+) {
     let Ok(cred) = stream.peer_cred() else {
         return;
     };
@@ -365,7 +382,17 @@ async fn handle_shadow_conn(mut stream: UnixStream, allowed_uid: u32, service: A
     .await;
     let _ = stream.shutdown().await;
     drop(stream);
-    let _ = service.shadow_compare_tee(payload).await;
+    match tokio::time::timeout(compare_timeout, service.shadow_compare_tee(payload)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            service.metrics().record_shadow_compare_error();
+            eprintln!("warning: shadow compare failed: {e}");
+        }
+        Err(_) => {
+            service.metrics().record_shadow_compare_timeout();
+            eprintln!("warning: shadow compare timed out after {compare_timeout:?}");
+        }
+    }
 }
 
 async fn write_response(
