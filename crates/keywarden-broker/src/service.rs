@@ -2465,38 +2465,56 @@ impl BrokerService {
         for mut grant in to_revoke {
             grant.state = GrantState::Revoked;
             grant.updated_at = now;
-            self.store
+            let event = NewGrantEvent {
+                grant_id: grant.id.clone(),
+                event_type: "revoke".to_owned(),
+                actor: peer.pod_uid.clone(),
+                details: json!({
+                    "targets": grant.nodes,
+                }),
+                created_at: now,
+            };
+            let audit = NewAuditRecord {
+                kind: kind.as_str().to_owned(),
+                action: "revoke".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(grant.session.clone()),
+                issuer: Some("broker".to_owned()),
+                approver: Some(peer.pod_uid.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "grant_id": grant.id,
+                    "targets": grant.nodes,
+                }),
+                created_at: now,
+            };
+            let combined = self
+                .store
                 .write_grant_change(&GrantChange {
                     write: GrantWrite::Update,
                     grant: grant.clone(),
-                    event: Some(NewGrantEvent {
-                        grant_id: grant.id.clone(),
-                        event_type: "revoke".to_owned(),
-                        actor: peer.pod_uid.clone(),
-                        details: json!({
-                            "targets": grant.nodes,
-                        }),
-                        created_at: now,
-                    }),
-                    audit: Some(NewAuditRecord {
-                        kind: kind.as_str().to_owned(),
-                        action: "revoke".to_owned(),
-                        pod: Some(peer.pod_uid.clone()),
-                        session: Some(grant.session.clone()),
-                        issuer: Some("broker".to_owned()),
-                        approver: Some(peer.pod_uid.clone()),
-                        result: "ok".to_owned(),
-                        details: json!({
-                            "grant_id": grant.id,
-                            "targets": grant.nodes,
-                        }),
-                        created_at: now,
-                    }),
+                    event: Some(event.clone()),
+                    audit: Some(audit.clone()),
                 })
-                .await
-                .inspect_err(|_| {
+                .await;
+            if let Err(err) = combined {
+                self.metrics.record_store_error("update_grant");
+                if err.is_retryable() {
+                    return Err(err);
+                }
+                // Fail closed toward less access: the revoke must land even when
+                // the event or audit part fails. Write the grant alone, then
+                // try the audit trail on a best-effort basis.
+                self.store.update_grant(&grant).await.inspect_err(|_| {
                     self.metrics.record_store_error("update_grant");
                 })?;
+                if self.store.append_grant_event(&event).await.is_err() {
+                    self.metrics.record_audit_write_failure("grant_event");
+                }
+                if self.store.append_audit(&audit).await.is_err() {
+                    self.metrics.record_audit_write_failure("audit");
+                }
+            }
             for key in self.label_keys_for_grant(&grant) {
                 labels_to_remove.insert(key);
             }
