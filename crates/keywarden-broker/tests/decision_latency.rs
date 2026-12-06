@@ -7,7 +7,7 @@
 //! round trip on PostgreSQL.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
@@ -73,6 +73,12 @@ struct CountingStore {
     delay: StdDuration,
     calls: Mutex<BTreeMap<&'static str, usize>>,
     fail_attestation_reads: AtomicBool,
+    /// Reads that include this node fail with a store error.
+    fail_node: Mutex<Option<String>>,
+    /// 0 none, 1 non-transient store error, 2 transient `StoreUnavailable`.
+    fail_grant_change: AtomicU8,
+    /// Event and audit appends fail, and a native grant change with them rolls back.
+    fail_audit: AtomicBool,
 }
 
 impl CountingStore {
@@ -83,6 +89,9 @@ impl CountingStore {
             delay: StdDuration::ZERO,
             calls: Mutex::new(BTreeMap::new()),
             fail_attestation_reads: AtomicBool::new(false),
+            fail_node: Mutex::new(None),
+            fail_grant_change: AtomicU8::new(0),
+            fail_audit: AtomicBool::new(false),
         })
     }
 
@@ -93,6 +102,9 @@ impl CountingStore {
             delay,
             calls: Mutex::new(BTreeMap::new()),
             fail_attestation_reads: AtomicBool::new(false),
+            fail_node: Mutex::new(None),
+            fail_grant_change: AtomicU8::new(0),
+            fail_audit: AtomicBool::new(false),
         })
     }
 
@@ -119,7 +131,26 @@ impl CountingStore {
         self.count("get_node_attestation") + self.count("get_node_attestations")
     }
 
-    fn maybe_fail_read(&self) -> Result<(), BrokerError> {
+    fn check_grant_change_failure(&self, change: &GrantChange) -> Result<(), BrokerError> {
+        match self.fail_grant_change.load(Ordering::Acquire) {
+            1 => return Err(BrokerError::Store("injected grant change failure".into())),
+            2 => return Err(BrokerError::StoreUnavailable("injected outage".into())),
+            _ => {}
+        }
+        let has_trail = change.event.is_some() || change.audit.is_some();
+        if has_trail && self.fail_audit.load(Ordering::Acquire) {
+            return Err(BrokerError::Store("injected audit failure".into()));
+        }
+        Ok(())
+    }
+
+    fn maybe_fail_read(&self, nodes: &[String]) -> Result<(), BrokerError> {
+        let failing = self.fail_node.lock().unwrap().clone();
+        if failing.is_some_and(|f| nodes.contains(&f)) {
+            return Err(BrokerError::StoreUnavailable(
+                "injected node read failure".into(),
+            ));
+        }
         if self.fail_attestation_reads.load(Ordering::Acquire) {
             return Err(BrokerError::StoreUnavailable(
                 "injected read failure".into(),
@@ -143,7 +174,7 @@ macro_rules! counted_store_impl {
         node: &str,
     ) -> Result<Option<NodeAttestationRecord>, BrokerError> {
         self.hit("get_node_attestation").await;
-        self.maybe_fail_read()?;
+        self.maybe_fail_read(&[node.to_owned()])?;
         self.inner.get_node_attestation(node).await
     }
 
@@ -155,8 +186,24 @@ macro_rules! counted_store_impl {
             return get_node_attestations_stepwise(self, nodes).await;
         }
         self.hit("get_node_attestations").await;
-        self.maybe_fail_read()?;
+        self.maybe_fail_read(nodes)?;
         self.inner.get_node_attestations(nodes).await
+    }
+
+    async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError> {
+        self.hit("append_grant_event").await;
+        if self.fail_audit.load(Ordering::Acquire) {
+            return Err(BrokerError::Store("injected event failure".into()));
+        }
+        self.inner.append_grant_event(event).await
+    }
+
+    async fn append_audit(&self, audit: &NewAuditRecord) -> Result<AuditRecord, BrokerError> {
+        self.hit("append_audit").await;
+        if self.fail_audit.load(Ordering::Acquire) {
+            return Err(BrokerError::Store("injected audit failure".into()));
+        }
+        self.inner.append_audit(audit).await
     }
 
     async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
@@ -164,6 +211,7 @@ macro_rules! counted_store_impl {
             return write_grant_change_stepwise(self, change).await;
         }
         self.hit("write_grant_change").await;
+        self.check_grant_change_failure(change)?;
         self.inner.write_grant_change(change).await
     }
 
@@ -194,13 +242,11 @@ counted_store_impl! {
         list_active_grants_for_pod(pod: &str, now: OffsetDateTime) -> Result<Vec<GrantRecord>, BrokerError>;
         count_active_grants_by_kind(now: OffsetDateTime) -> Result<Vec<(GrantKind, u64)>, BrokerError>;
         mark_grants_revoked(pod: &str, session: Option<&str>, at: OffsetDateTime) -> Result<Vec<GrantRecord>, BrokerError>;
-        append_grant_event(event: &NewGrantEvent) -> Result<GrantEvent, BrokerError>;
         list_grant_events(grant_id: &str) -> Result<Vec<GrantEvent>, BrokerError>;
         record_revocation(revocation: &NewRevocation) -> Result<RevocationRecord, BrokerError>;
         list_revocations_after(last_id: i64) -> Result<Vec<RevocationRecord>, BrokerError>;
         upsert_node_attestation(attestation: &NodeAttestationRecord) -> Result<(), BrokerError>;
         list_node_attestations() -> Result<Vec<NodeAttestationRecord>, BrokerError>;
-        append_audit(audit: &NewAuditRecord) -> Result<AuditRecord, BrokerError>;
         list_audits() -> Result<Vec<AuditRecord>, BrokerError>;
 }
 
@@ -410,6 +456,265 @@ async fn shadow_tee_attestation_decision_matches_old_loop_for_all_combinations()
             }
         }
     }
+}
+
+/// Old-loop decision for a node list that may hold duplicates and static targets.
+/// A name in `statics` skips the check. Every other name looks up its state in `states`.
+fn oracle_named(nodes: &[&str], statics: &[&str], states: &BTreeMap<&str, AttState>) -> String {
+    for node in nodes {
+        if statics.contains(node) {
+            continue;
+        }
+        match states[node] {
+            AttState::Ready => {}
+            AttState::Missing => return format!("node '{node}' has no attestation"),
+            _ => return format!("node '{node}' attestation is stale or failed readiness checks"),
+        }
+    }
+    "proceed".to_owned()
+}
+
+/// Duplicates in the node list and static targets give the same decision as the old loop.
+#[tokio::test]
+async fn request_ssh_decision_matches_old_loop_for_duplicates_and_static_targets() {
+    let statics = ["s0"];
+    let lists: [&[&str]; 8] = [
+        &["n0", "n0"],
+        &["n0", "n1", "n0"],
+        &["n1", "n0", "n1", "n1"],
+        &["s0"],
+        &["s0", "s0"],
+        &["s0", "n0"],
+        &["n0", "s0", "n1", "s0", "n0"],
+        &["n1", "s0", "n1"],
+    ];
+    let pod = "pod-uid-dups";
+    let key = user_pubkey();
+    let mut checked = 0;
+    for native in [false, true] {
+        for ttl in [0, 15] {
+            for list in lists {
+                for a in ALL_STATES {
+                    for b in ALL_STATES {
+                        let states = BTreeMap::from([("n0", a), ("n1", b)]);
+                        let dir = TempDir::new().unwrap();
+                        let store = CountingStore::new(native);
+                        let (svc, clock) =
+                            clocked_service(&dir, store.clone(), &["n0", "n1", "s0"], |cfg| {
+                                cfg.attestation_cache_seconds = ttl;
+                                cfg.static_targets =
+                                    keywarden_signer::StaticTargets::new(BTreeMap::from([(
+                                        "s0".to_owned(),
+                                        keywarden_signer::StaticTarget::default(),
+                                    )]))
+                                    .expect("static targets");
+                            });
+                        let now = *clock.lock().unwrap();
+                        seed(&store, &["n0", "n1"], &[a, b], now).await;
+                        let want = oracle_named(list, &statics, &states);
+                        for _ in 0..2 {
+                            let got = outcome_text(
+                                svc.request_ssh(peer_for(pod), ssh_req(list, pod, &key))
+                                    .await,
+                            );
+                            assert_eq!(
+                                got, want,
+                                "native={native} ttl={ttl} list={list:?} states={states:?}"
+                            );
+                        }
+                        if list.iter().all(|n| statics.contains(n)) {
+                            assert_eq!(
+                                store.attestation_reads(),
+                                0,
+                                "a list of static targets reads no attestation"
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 2 * 2 * 8 * 36);
+}
+
+/// A store error in the middle of the node list is returned as a store error and never as a
+/// grant. The old loop returned a node decision when an earlier node was not ready, and the
+/// store error otherwise. The batch read fails as a whole, so it reports the store error for
+/// every state of the other nodes. This is the one known difference. It denies access too, and
+/// the client retries a store error.
+#[tokio::test]
+async fn store_error_in_the_middle_of_the_list_denies_access() {
+    let nodes = ["n0", "n1", "n2"];
+    let pod = "pod-uid-mid-error";
+    let key = user_pubkey();
+    for native in [false, true] {
+        for ttl in [0, 15] {
+            for a in ALL_STATES {
+                for c in ALL_STATES {
+                    let states = [a, AttState::Ready, c];
+                    let dir = TempDir::new().unwrap();
+                    let store = CountingStore::new(native);
+                    let (svc, clock) = clocked_service(&dir, store.clone(), &nodes, |cfg| {
+                        cfg.attestation_cache_seconds = ttl;
+                    });
+                    let now = *clock.lock().unwrap();
+                    seed(&store, &nodes, &states, now).await;
+                    *store.fail_node.lock().unwrap() = Some("n1".to_owned());
+                    let res = svc
+                        .request_ssh(peer_for(pod), ssh_req(&nodes, pod, &key))
+                        .await;
+                    assert!(
+                        matches!(res, Err(BrokerError::StoreUnavailable(_))),
+                        "native={native} ttl={ttl} states={states:?}: {res:?}"
+                    );
+                    // Once the store recovers, the decision equals the old loop again.
+                    *store.fail_node.lock().unwrap() = None;
+                    let got = outcome_text(
+                        svc.request_ssh(peer_for(pod), ssh_req(&nodes, pod, &key))
+                            .await,
+                    );
+                    assert_eq!(got, oracle(&nodes, &states), "states={states:?}");
+                }
+            }
+        }
+    }
+}
+
+fn seeded_grant(kind: GrantKind, pod: &str, now: OffsetDateTime) -> GrantRecord {
+    GrantRecord {
+        id: format!("grt-{}-{pod}", kind.as_str()),
+        kind,
+        pod: pod.to_owned(),
+        session: "sess".to_owned(),
+        principal: None,
+        key_fingerprint: None,
+        nodes: vec!["n0".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::hours(1),
+        state: keywarden_broker::store::GrantState::Active,
+        approver: "owner".to_owned(),
+        issuer: "issuer".to_owned(),
+        serials: vec![],
+        metadata: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn revoke_req(kind: GrantKind) -> RevokeAccessRequest {
+    RevokeAccessRequest {
+        kind: kind.as_str().to_owned(),
+        target: None,
+        sa_token: None,
+    }
+}
+
+/// A failed event or audit write must never keep a grant active. The revoke lands on its own,
+/// for every grant kind that `revoke_access` serves, and a metric counts the lost audit write.
+#[tokio::test]
+async fn revoke_access_still_revokes_when_the_audit_write_fails() {
+    let pod = "pod-fail-closed";
+    for native in [false, true] {
+        for kind in [GrantKind::Ssh, GrantKind::MetricsScrape, GrantKind::DbRead] {
+            let dir = TempDir::new().unwrap();
+            let store = CountingStore::new(native);
+            let (svc, clock) = clocked_service(&dir, store.clone(), &["n0"], |_| {});
+            let now = *clock.lock().unwrap();
+            let grant = seeded_grant(kind, pod, now);
+            store.inner.insert_grant(&grant).await.unwrap();
+            store.fail_audit.store(true, Ordering::Release);
+
+            let res = svc
+                .revoke_access(peer_for(pod), revoke_req(kind))
+                .await
+                .expect("revoke_access succeeds");
+            assert_eq!(res.revoked_count, 1, "native={native} kind={kind:?}");
+            assert!(
+                store
+                    .inner
+                    .list_active_grants_for_pod(pod, now)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "the grant must be revoked: native={native} kind={kind:?}"
+            );
+            assert!(store.inner.list_audits().await.unwrap().is_empty());
+            let metrics = svc.render_metrics().await;
+            assert!(
+                metrics.contains("keywarden_audit_write_failures_total{op=\"audit\"} 1"),
+                "audit failure metric missing: {metrics}"
+            );
+            assert!(
+                metrics.contains("keywarden_audit_write_failures_total{op=\"grant_event\"} 1"),
+                "event failure metric missing: {metrics}"
+            );
+        }
+    }
+}
+
+/// A non-transient failure of the combined write falls back to a plain revoke and the audit
+/// trail is still written when the store accepts it.
+#[tokio::test]
+async fn revoke_access_falls_back_to_a_plain_revoke_and_keeps_the_audit_trail() {
+    let pod = "pod-fallback";
+    for kind in [GrantKind::Ssh, GrantKind::MetricsScrape, GrantKind::DbRead] {
+        let dir = TempDir::new().unwrap();
+        let store = CountingStore::new(true);
+        let (svc, clock) = clocked_service(&dir, store.clone(), &["n0"], |_| {});
+        let now = *clock.lock().unwrap();
+        store
+            .inner
+            .insert_grant(&seeded_grant(kind, pod, now))
+            .await
+            .unwrap();
+        store.fail_grant_change.store(1, Ordering::Release);
+        let res = svc
+            .revoke_access(peer_for(pod), revoke_req(kind))
+            .await
+            .expect("revoke_access succeeds");
+        assert_eq!(res.revoked_count, 1, "kind={kind:?}");
+        assert!(store
+            .inner
+            .list_active_grants_for_pod(pod, now)
+            .await
+            .unwrap()
+            .is_empty());
+        let audits = store.inner.list_audits().await.unwrap();
+        assert_eq!(audits.len(), 1, "kind={kind:?}");
+        assert_eq!(audits[0].action, "revoke");
+        assert!(!svc
+            .render_metrics()
+            .await
+            .contains("keywarden_audit_write_failures_total{"));
+    }
+}
+
+/// A transient outage is still returned to the client, which retries. Nothing is half written.
+#[tokio::test]
+async fn revoke_access_returns_a_transient_store_error_for_retry() {
+    let pod = "pod-transient";
+    let dir = TempDir::new().unwrap();
+    let store = CountingStore::new(true);
+    let (svc, clock) = clocked_service(&dir, store.clone(), &["n0"], |_| {});
+    let now = *clock.lock().unwrap();
+    store
+        .inner
+        .insert_grant(&seeded_grant(GrantKind::Ssh, pod, now))
+        .await
+        .unwrap();
+    store.fail_grant_change.store(2, Ordering::Release);
+    let err = svc
+        .revoke_access(peer_for(pod), revoke_req(GrantKind::Ssh))
+        .await
+        .expect_err("transient error");
+    assert!(matches!(err, BrokerError::StoreUnavailable(_)), "{err:?}");
+    store.fail_grant_change.store(0, Ordering::Release);
+    let res = svc
+        .revoke_access(peer_for(pod), revoke_req(GrantKind::Ssh))
+        .await
+        .expect("retry succeeds");
+    assert_eq!(res.revoked_count, 1);
 }
 
 fn tee_payload(nodes: &[&str]) -> TeeShadowPayload {
