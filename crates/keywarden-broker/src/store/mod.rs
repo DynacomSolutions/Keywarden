@@ -221,6 +221,74 @@ pub struct NewAuditRecord {
     pub created_at: OffsetDateTime,
 }
 
+/// How [`GrantChange::grant`] reaches the `grant` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantWrite {
+    /// Insert a new grant row.
+    Insert,
+    /// Update an existing grant row.
+    Update,
+}
+
+/// One grant write with its lifecycle event and audit entry.
+///
+/// A driver may apply the three parts in one transaction (one round trip on PostgreSQL).
+/// [`Store::write_grant_change`] applies them all or none for drivers that support it.
+#[derive(Debug, Clone)]
+pub struct GrantChange {
+    pub write: GrantWrite,
+    pub grant: GrantRecord,
+    pub event: Option<NewGrantEvent>,
+    pub audit: Option<NewAuditRecord>,
+}
+
+/// Applies a [`GrantChange`] as separate store calls (one round trip each).
+///
+/// Used as the default for drivers without a native single-transaction path.
+pub async fn write_grant_change_stepwise<S: Store + ?Sized>(
+    store: &S,
+    change: &GrantChange,
+) -> Result<(), BrokerError> {
+    match change.write {
+        GrantWrite::Insert => store.insert_grant(&change.grant).await?,
+        GrantWrite::Update => store.update_grant(&change.grant).await?,
+    }
+    if let Some(ref event) = change.event {
+        store.append_grant_event(event).await?;
+    }
+    if let Some(ref audit) = change.audit {
+        store.append_audit(audit).await?;
+    }
+    Ok(())
+}
+
+/// Marks grants revoked and records a tombstone as separate store calls.
+pub async fn apply_revocation_stepwise<S: Store + ?Sized>(
+    store: &S,
+    pod: &str,
+    session: Option<&str>,
+    revocation: &NewRevocation,
+) -> Result<RevocationRecord, BrokerError> {
+    let _ = store
+        .mark_grants_revoked(pod, session, revocation.created_at)
+        .await?;
+    store.record_revocation(revocation).await
+}
+
+/// Reads attestations for `nodes` as one store call per node.
+pub async fn get_node_attestations_stepwise<S: Store + ?Sized>(
+    store: &S,
+    nodes: &[String],
+) -> Result<Vec<NodeAttestationRecord>, BrokerError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if let Some(rec) = store.get_node_attestation(node).await? {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
 /// Asynchronous persistence contract for the Keywarden broker.
 ///
 /// Implementations must execute nonce spend and cancel checks inside a single
@@ -328,6 +396,38 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         &self,
         node: &str,
     ) -> Result<Option<NodeAttestationRecord>, BrokerError>;
+
+    /// Fetches the latest attestations for several nodes in one call.
+    ///
+    /// Returns the records that exist, in no particular order. A node with no record is
+    /// absent from the result. Any store error fails the whole call.
+    async fn get_node_attestations(
+        &self,
+        nodes: &[String],
+    ) -> Result<Vec<NodeAttestationRecord>, BrokerError> {
+        get_node_attestations_stepwise(self, nodes).await
+    }
+
+    /// Writes a grant row, its lifecycle event and its audit entry.
+    ///
+    /// Drivers should override this to apply all parts in one transaction. The default
+    /// applies them one by one.
+    async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
+        write_grant_change_stepwise(self, change).await
+    }
+
+    /// Marks active grants revoked and records a revocation tombstone.
+    ///
+    /// Drivers should override this to apply both parts in one transaction. Idempotent per
+    /// `revocation.tombstone_id`, like [`Store::record_revocation`].
+    async fn apply_revocation(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        apply_revocation_stepwise(self, pod, session, revocation).await
+    }
 
     /// Lists all stored node attestations.
     async fn list_node_attestations(&self) -> Result<Vec<NodeAttestationRecord>, BrokerError>;
