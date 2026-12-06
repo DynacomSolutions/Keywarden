@@ -476,6 +476,26 @@ where
         .expect("apply revocation twice");
     assert_eq!(first.id, again.id, "tombstone id makes the call idempotent");
     assert_eq!(first.serial, Some(43));
+    // Two sessions flush the same tombstone at the same time: both succeed and see one row.
+    let other = reopen().await;
+    for i in 0..8 {
+        let racing = NewRevocation {
+            tombstone_id: Some(format!("{prefix}-tomb-race-{i}")),
+            ..rev.clone()
+        };
+        let a = Arc::clone(&store);
+        let b = Arc::clone(&other);
+        let (pa, pb) = (pod.clone(), pod.clone());
+        let (sa, sb) = (tx_grant.session.clone(), tx_grant.session.clone());
+        let (ra, rb) = (racing.clone(), racing.clone());
+        let (x, y) = tokio::join!(
+            tokio::spawn(async move { a.apply_revocation(&pa, Some(&sa), &ra).await }),
+            tokio::spawn(async move { b.apply_revocation(&pb, Some(&sb), &rb).await }),
+        );
+        let x = x.expect("join a").expect("concurrent flush a succeeds");
+        let y = y.expect("join b").expect("concurrent flush b succeeds");
+        assert_eq!(x.id, y.id, "concurrent flushes share one tombstone row");
+    }
     assert!(store
         .get_active_grant(
             &pod,

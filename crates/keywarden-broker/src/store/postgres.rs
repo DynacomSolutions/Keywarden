@@ -989,7 +989,9 @@ impl Store for PostgresStore {
         revocation: &NewRevocation,
     ) -> Result<RevocationRecord, BrokerError> {
         // One statement: revoke the grants and insert the tombstone, or return the existing
-        // tombstone for a repeated `tombstone_id` (idempotent spool flush).
+        // tombstone for a repeated `tombstone_id` (idempotent spool flush). `DO UPDATE` with
+        // the same value makes `RETURNING` yield the row even when a concurrent session
+        // committed it during this statement, which a snapshot `SELECT` could not see.
         let serial = revocation.serial.map(|s| s as i64);
         self.run_with_retry(|client| async move {
             let row = client
@@ -1002,11 +1004,9 @@ impl Store for PostgresStore {
                        INSERT INTO revocation \
                        (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
                        VALUES ($4, $5, $6, $7, $8, $9, $1) \
-                       ON CONFLICT (tombstone_id) DO NOTHING RETURNING *) \
-                     SELECT * FROM ins \
-                     UNION ALL \
-                     SELECT * FROM revocation \
-                       WHERE tombstone_id = $4 AND NOT EXISTS (SELECT 1 FROM ins)",
+                       ON CONFLICT (tombstone_id) DO UPDATE \
+                         SET tombstone_id = excluded.tombstone_id RETURNING *) \
+                     SELECT * FROM ins",
                     &[
                         &revocation.created_at,
                         &pod,
