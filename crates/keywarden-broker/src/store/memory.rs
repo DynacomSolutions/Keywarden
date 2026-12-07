@@ -131,6 +131,22 @@ fn check_update_allowed(g: &Inner, grant: &GrantRecord) -> Result<(), BrokerErro
     }
 }
 
+/// Returns `grant` with the serials already stored on the row added first, so an update never
+/// drops a serial that a concurrent re-sign wrote (the Postgres store does the same in SQL).
+fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
+    let mut merged = grant.clone();
+    if let Some(stored) = g.grants.get(&grant.id) {
+        let mut serials = stored.serials.clone();
+        for s in &grant.serials {
+            if !serials.contains(s) {
+                serials.push(*s);
+            }
+        }
+        merged.serials = serials;
+    }
+    merged
+}
+
 /// Applies a [`GrantChange`] to `g`. The caller restores `g` when this returns an error.
 fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerError> {
     let grant = &change.grant;
@@ -145,7 +161,11 @@ fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerE
         }
         GrantWrite::Update => check_update_allowed(g, grant)?,
     }
-    g.grants.insert(grant.id.clone(), grant.clone());
+    let merged = match change.write {
+        GrantWrite::Insert => grant.clone(),
+        GrantWrite::Update => with_stored_serials(g, grant),
+    };
+    g.grants.insert(grant.id.clone(), merged);
     if let Some(ref event) = change.event {
         if !g.grants.contains_key(&event.grant_id) {
             return Err(BrokerError::Store(format!(
@@ -258,7 +278,8 @@ impl Store for InMemoryStore {
         self.check_available()?;
         let mut g = self.lock();
         check_update_allowed(&g, grant)?;
-        g.grants.insert(grant.id.clone(), grant.clone());
+        let merged = with_stored_serials(&g, grant);
+        g.grants.insert(grant.id.clone(), merged);
         Ok(())
     }
 
@@ -466,12 +487,33 @@ impl Store for InMemoryStore {
     ) -> Result<RevocationRecord, BrokerError> {
         self.check_available()?;
         let mut g = self.lock();
+        let mut revoked = Vec::new();
         for rec in g.grants.values_mut() {
             let session_match = session.is_none_or(|s| rec.session == s);
             if rec.pod == pod && session_match && rec.state == GrantState::Active {
                 rec.state = GrantState::Revoked;
                 rec.updated_at = revocation.created_at;
+                revoked.push(rec.clone());
             }
+        }
+        // Tombstone every serial stored on the revoked rows, not only the requested one.
+        for extra in super::extra_serial_tombstones(&revoked, revocation) {
+            let tid = extra.tombstone_id.clone();
+            if g.revocations.iter().any(|r| r.tombstone_id == tid) {
+                continue;
+            }
+            g.next_revocation_id += 1;
+            let id = g.next_revocation_id;
+            g.revocations.push(RevocationRecord {
+                id,
+                tombstone_id: tid,
+                serial: extra.serial,
+                grant_id: extra.grant_id,
+                pod: extra.pod,
+                nodes: extra.nodes,
+                reason: extra.reason,
+                created_at: extra.created_at,
+            });
         }
         if let Some(ref tid) = revocation.tombstone_id {
             if let Some(existing) = g

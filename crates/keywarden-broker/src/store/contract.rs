@@ -6,6 +6,7 @@ use keywarden_token::SpendOutcome;
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
+use crate::error::BrokerError;
 use crate::store::{
     GrantChange, GrantKind, GrantRecord, GrantState, GrantWrite, NewAuditRecord, NewGrantEvent,
     NewRevocation, NodeAttestationRecord, Store,
@@ -607,4 +608,204 @@ where
         .await
         .expect_err("update of a missing grant fails");
     assert_eq!(err.code(), "store_error", "missing grant: {err}");
+
+    // 9. A serial added by a re-sign before the revoke must get a tombstone, even when the
+    // revoke names only the old serial. Session B re-signs (adds serial 81), then session A
+    // applies a revoke that carries serial 80 only.
+    let tomb_pod = format!("{prefix}-tomb-pod");
+    let tomb_session = format!("{prefix}-tomb-sess");
+    let tomb_grant = GrantRecord {
+        id: format!("{prefix}-grant-tomb"),
+        pod: tomb_pod.clone(),
+        session: tomb_session.clone(),
+        serials: vec![80],
+        ..grant.clone()
+    };
+    store
+        .insert_grant(&tomb_grant)
+        .await
+        .expect("insert tombstone grant");
+    let mut resigned = tomb_grant.clone();
+    resigned.serials.push(81);
+    resigned.updated_at = now + Duration::seconds(20);
+    reopen()
+        .await
+        .update_grant(&resigned)
+        .await
+        .expect("session B re-sign");
+    // An in-memory `reopen` handle is detached, so repeat the write on `store`. On PostgreSQL
+    // it writes the same serials again.
+    store
+        .update_grant(&resigned)
+        .await
+        .expect("repeat re-sign on session A handle");
+    let revoke_old = |tid: &str, serial: u64| NewRevocation {
+        tombstone_id: Some(format!("{prefix}-{tid}")),
+        serial: Some(serial),
+        grant_id: tomb_grant.id.clone(),
+        pod: tomb_pod.clone(),
+        nodes: vec!["node-a".to_owned()],
+        reason: "contract".to_owned(),
+        created_at: now + Duration::seconds(21),
+    };
+    store
+        .apply_revocation(&tomb_pod, Some(&tomb_session), &revoke_old("tomb-old", 80))
+        .await
+        .expect("revoke with the old serial");
+    let covered = |recs: &[crate::store::RevocationRecord], serial: u64| {
+        recs.iter()
+            .any(|r| r.grant_id == tomb_grant.id && r.serial == Some(serial))
+    };
+    let recs = store.list_revocations_after(0).await.expect("list");
+    assert!(covered(&recs, 80), "old serial has a tombstone");
+    assert!(covered(&recs, 81), "re-signed serial has a tombstone");
+    // A repeat flush stays idempotent: no duplicate tombstone per serial.
+    store
+        .apply_revocation(&tomb_pod, Some(&tomb_session), &revoke_old("tomb-old", 80))
+        .await
+        .expect("repeat revoke");
+    let again = store.list_revocations_after(0).await.expect("list again");
+    assert_eq!(
+        again
+            .iter()
+            .filter(|r| r.grant_id == tomb_grant.id && r.serial == Some(81))
+            .count(),
+        1,
+        "one tombstone per serial"
+    );
+
+    // Concurrent: a re-sign write races a revoke. Each outcome keeps the invariant that a
+    // serial stored on the grant is either tombstoned or its write was refused.
+    for i in 0..8u64 {
+        let race = GrantRecord {
+            id: format!("{prefix}-grant-tomb-race-{i}"),
+            pod: format!("{prefix}-tomb-race-pod-{i}"),
+            session: format!("{prefix}-tomb-race-sess-{i}"),
+            serials: vec![90 + i * 10],
+            ..grant.clone()
+        };
+        store.insert_grant(&race).await.expect("insert race grant");
+        let late = 91 + i * 10;
+        let mut resign = race.clone();
+        resign.serials.push(late);
+        resign.updated_at = now + Duration::seconds(30);
+        let writer = Arc::clone(&store);
+        let revoker = Arc::clone(&store);
+        let rev = NewRevocation {
+            tombstone_id: Some(format!("{prefix}-tomb-race-rev-{i}")),
+            serial: Some(race.serials[0]),
+            grant_id: race.id.clone(),
+            pod: race.pod.clone(),
+            nodes: vec!["node-a".to_owned()],
+            reason: "contract".to_owned(),
+            created_at: now + Duration::seconds(31),
+        };
+        let (rp, rs) = (race.pod.clone(), race.session.clone());
+        let (write, revoke) = tokio::join!(
+            tokio::spawn(async move { writer.update_grant(&resign).await }),
+            tokio::spawn(async move { revoker.apply_revocation(&rp, Some(&rs), &rev).await }),
+        );
+        let write = write.expect("join write");
+        revoke.expect("join revoke").expect("revoke succeeds");
+        let recs = store.list_revocations_after(0).await.expect("list race");
+        let tombstoned = recs
+            .iter()
+            .any(|r| r.grant_id == race.id && r.serial == Some(late));
+        assert!(
+            write.is_err() || tombstoned,
+            "serial {late} was written but has no tombstone"
+        );
+        if let Err(err) = write {
+            assert_eq!(err.code(), "grant_conflict", "{err}");
+        }
+    }
+}
+
+async fn resign<S: Store + ?Sized>(
+    store: &S,
+    grant: &GrantRecord,
+    via_change: bool,
+) -> Result<(), BrokerError> {
+    if via_change {
+        store
+            .write_grant_change(&GrantChange {
+                write: GrantWrite::Update,
+                grant: grant.clone(),
+                event: None,
+                audit: None,
+            })
+            .await
+    } else {
+        store.update_grant(grant).await
+    }
+}
+
+/// Two handles to one store re-sign the same grant at the same time, then a revoke runs.
+/// Every serial a re-sign returned to a client must end up tombstoned. `a` and `b` must be
+/// separate handles (separate connections on PostgreSQL) so the row lock really waits.
+/// With `via_change` the two re-signs use `write_grant_change` instead of `update_grant`.
+pub async fn run_concurrent_resign_revoke_check<S: Store + 'static>(
+    a: Arc<S>,
+    b: Arc<S>,
+    prefix: &str,
+    via_change: bool,
+) {
+    let prefix = &format!("{prefix}{}", if via_change { "-chg" } else { "" });
+    let now = OffsetDateTime::now_utc();
+    for i in 0..8u64 {
+        let base = 1000 + i * 10;
+        let grant = GrantRecord {
+            id: format!("{prefix}-resign-grant-{i}"),
+            kind: GrantKind::Ssh,
+            pod: format!("{prefix}-resign-pod-{i}"),
+            session: format!("{prefix}-resign-sess-{i}"),
+            principal: Some("agent-0123456789".to_owned()),
+            key_fingerprint: Some("SHA256:testfp".to_owned()),
+            nodes: vec!["node-a".to_owned()],
+            first_grant_at: now,
+            expires_at: now + Duration::hours(1),
+            state: GrantState::Active,
+            approver: "owner-1".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: vec![base],
+            metadata: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        a.insert_grant(&grant).await.expect("insert resign grant");
+        // Both writers read serials [base] and add one serial each.
+        let mut one = grant.clone();
+        one.serials.push(base + 1);
+        one.updated_at = now + Duration::seconds(1);
+        let mut two = grant.clone();
+        two.serials.push(base + 2);
+        two.updated_at = now + Duration::seconds(1);
+        let (wa, wb) = (Arc::clone(&a), Arc::clone(&b));
+        let (r1, r2) = tokio::join!(
+            tokio::spawn(async move { resign(&*wa, &one, via_change).await }),
+            tokio::spawn(async move { resign(&*wb, &two, via_change).await }),
+        );
+        r1.expect("join one").expect("re-sign one lands");
+        r2.expect("join two").expect("re-sign two lands");
+        let rev = NewRevocation {
+            tombstone_id: Some(format!("{prefix}-resign-rev-{i}")),
+            serial: Some(base),
+            grant_id: grant.id.clone(),
+            pod: grant.pod.clone(),
+            nodes: vec!["node-a".to_owned()],
+            reason: "contract".to_owned(),
+            created_at: now + Duration::seconds(2),
+        };
+        a.apply_revocation(&grant.pod, Some(&grant.session), &rev)
+            .await
+            .expect("revoke after the race");
+        let recs = a.list_revocations_after(0).await.expect("list revocations");
+        for serial in [base, base + 1, base + 2] {
+            assert!(
+                recs.iter()
+                    .any(|r| r.grant_id == grant.id && r.serial == Some(serial)),
+                "serial {serial} returned to a client has no tombstone"
+            );
+        }
+    }
 }

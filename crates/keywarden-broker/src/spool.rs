@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use rand_core::{OsRng, RngCore};
 use rustix::fs::{flock, FlockOperation, OFlags};
@@ -68,6 +69,8 @@ mod rfc3339_utc {
 pub struct RevokeSpool {
     dir: PathBuf,
     lock_path: PathBuf,
+    /// Spool files moved aside because they could not be read or parsed.
+    quarantined: Arc<AtomicU64>,
 }
 
 impl RevokeSpool {
@@ -80,9 +83,40 @@ impl RevokeSpool {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| BrokerError::Spool(format!("chmod spool dir '{}': {e}", dir.display())))?;
         let lock_path = dir.join("spool.lock");
-        let this = Self { dir, lock_path };
+        let this = Self {
+            dir,
+            lock_path,
+            quarantined: Arc::new(AtomicU64::new(0)),
+        };
         drop(this.open_lock_file()?);
         Ok(this)
+    }
+
+    /// Returns how many unreadable spool files this handle moved to a `.corrupt` name.
+    #[must_use]
+    pub fn quarantined_total(&self) -> u64 {
+        self.quarantined.load(Ordering::Relaxed)
+    }
+
+    /// Moves a corrupt spool file aside so it cannot block signing or the flush.
+    ///
+    /// Fails closed: when the rename fails, the file stays in place and the caller
+    /// must stop, because a valid revoke could otherwise stay hidden.
+    fn quarantine(&self, path: &Path, reason: &str) -> Result<(), BrokerError> {
+        let mut target = path.as_os_str().to_owned();
+        target.push(".corrupt");
+        fs::rename(path, PathBuf::from(&target)).map_err(|e| {
+            BrokerError::Spool(format!(
+                "cannot quarantine spool file '{}' ({reason}): {e}",
+                path.display()
+            ))
+        })?;
+        self.quarantined.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "keywarden-broker: quarantined spool file '{}': {reason}",
+            path.display()
+        );
+        Ok(())
     }
 
     /// Returns the spool directory path.
@@ -173,17 +207,30 @@ impl RevokeSpool {
         let mut items = Vec::with_capacity(paths.len());
         for path in paths {
             let mut raw = String::new();
-            OpenOptions::new()
+            let read = OpenOptions::new()
                 .read(true)
                 .custom_flags(nofollow_flag())
                 .open(&path)
-                .and_then(|mut f| f.read_to_string(&mut raw))
-                .map_err(|e| {
-                    BrokerError::Spool(format!("read tombstone '{}': {e}", path.display()))
-                })?;
-            let item: SpooledRevocation = serde_json::from_str(&raw).map_err(|e| {
-                BrokerError::Spool(format!("parse tombstone '{}': {e}", path.display()))
-            })?;
+                .and_then(|mut f| f.read_to_string(&mut raw));
+            if let Err(e) = read {
+                // Only invalid content (for example non-UTF-8 bytes) is corrupt.
+                // Any other error may hide a valid revoke, so signing must stop.
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    self.quarantine(&path, &format!("read failed: {e}"))?;
+                    continue;
+                }
+                return Err(BrokerError::Spool(format!(
+                    "read spool file '{}': {e}",
+                    path.display()
+                )));
+            }
+            let item: SpooledRevocation = match serde_json::from_str(&raw) {
+                Ok(item) => item,
+                Err(e) => {
+                    self.quarantine(&path, &format!("parse failed: {e}"))?;
+                    continue;
+                }
+            };
             items.push((path, item));
         }
         Ok(items)
@@ -238,5 +285,121 @@ impl RevokeSpool {
         }
 
         Ok((flushed, total.saturating_sub(flushed)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::memory::InMemoryStore;
+
+    fn item(id: &str) -> SpooledRevocation {
+        SpooledRevocation {
+            tombstone_id: id.to_owned(),
+            serial: Some(7),
+            grant_id: "g1".to_owned(),
+            pod: "pod-1".to_owned(),
+            session: Some("sess-1".to_owned()),
+            nodes: vec!["node-a".to_owned()],
+            reason: "test".to_owned(),
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_spool_file_is_quarantined_and_does_not_block_list_or_flush() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+        let good = spool.enqueue(&item("rev-good")).expect("enqueue");
+        let bad = spool.dir().join("00000000000000000000000-000000-bad.json");
+        fs::write(&bad, b"{not json").expect("write corrupt file");
+
+        let listed = spool.list().expect("list survives a corrupt file");
+        assert_eq!(listed.len(), 1, "the good tombstone is still listed");
+        assert_eq!(listed[0].0, good);
+        assert_eq!(spool.quarantined_total(), 1);
+        assert!(!bad.exists(), "corrupt file is moved away");
+        assert!(
+            spool
+                .dir()
+                .join("00000000000000000000000-000000-bad.json.corrupt")
+                .exists(),
+            "corrupt file keeps a quarantine name"
+        );
+
+        let store = InMemoryStore::new();
+        let (flushed, remaining) = spool.flush_to_store(&store).await.expect("flush");
+        assert_eq!((flushed, remaining), (1, 0));
+        assert_eq!(spool.list().expect("list again").len(), 0);
+        assert_eq!(spool.quarantined_total(), 1, "no repeat quarantine");
+    }
+
+    /// Returns true when the process ignores file permissions (for example root).
+    fn ignores_permissions(probe: &Path) -> bool {
+        fs::write(probe, b"x").expect("write probe");
+        fs::set_permissions(probe, fs::Permissions::from_mode(0o000)).expect("chmod probe");
+        let open = File::open(probe).is_ok();
+        fs::set_permissions(probe, fs::Permissions::from_mode(0o600)).expect("restore probe");
+        open
+    }
+
+    #[test]
+    fn non_parse_read_error_fails_closed_and_leaves_the_file() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+        if ignores_permissions(&dir.path().join("probe")) {
+            return;
+        }
+        let good = spool.enqueue(&item("rev-good")).expect("enqueue");
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        let err = spool
+            .list()
+            .expect_err("unreadable file must fail the list");
+        assert!(err.to_string().contains("read spool file"), "{err}");
+        assert!(good.exists(), "valid revoke stays in place");
+        assert_eq!(spool.quarantined_total(), 0);
+        assert!(!spool
+            .dir()
+            .join(format!(
+                "{}.corrupt",
+                good.file_name().and_then(|n| n.to_str()).expect("name")
+            ))
+            .exists());
+        assert!(spool.depth().is_err(), "depth also fails closed");
+
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o600)).expect("restore");
+        assert_eq!(spool.list().expect("list after recovery").len(), 1);
+    }
+
+    #[test]
+    fn invalid_utf8_file_is_quarantined() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+        let bad = spool.dir().join("00000000000000000000000-000000-bin.json");
+        fs::write(&bad, [0xff, 0xfe, 0x00]).expect("write bad bytes");
+        assert!(spool.list().expect("list").is_empty());
+        assert_eq!(spool.quarantined_total(), 1);
+        assert!(!bad.exists());
+    }
+
+    #[test]
+    fn failed_quarantine_rename_fails_closed() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+        if ignores_permissions(&dir.path().join("probe")) {
+            return;
+        }
+        let bad = spool.dir().join("00000000000000000000000-000000-bad.json");
+        fs::write(&bad, b"{not json").expect("write corrupt file");
+        // A read-only directory lets the rename fail while the file stays readable.
+        fs::set_permissions(spool.dir(), fs::Permissions::from_mode(0o500)).expect("chmod dir");
+
+        let result = spool.list();
+        fs::set_permissions(spool.dir(), fs::Permissions::from_mode(0o700)).expect("restore dir");
+        let err = result.expect_err("failed rename must fail the list");
+        assert!(err.to_string().contains("cannot quarantine"), "{err}");
+        assert!(bad.exists(), "file stays in place");
+        assert_eq!(spool.quarantined_total(), 0);
     }
 }

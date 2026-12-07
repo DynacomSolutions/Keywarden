@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use ed25519_dalek::SigningKey;
-use keywarden_broker::store::contract::run_store_contract_suite;
+use keywarden_broker::store::contract::{
+    run_concurrent_resign_revoke_check, run_store_contract_suite,
+};
 use keywarden_broker::{
     retry_on_unavailable, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
     BrokerConfig, BrokerError, BrokerService, InMemoryStore, MetricsHttpServer, NodeRequest,
@@ -290,6 +292,36 @@ async fn postgres_store_contract_suite_when_env_configured() {
         &prefix,
     )
     .await;
+
+    // Two separate handles (two connections): the row lock really makes one re-sign wait.
+    let second = Arc::new(
+        PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("second pg handle"),
+    );
+    let first =
+        Arc::new(PostgresStore::new(PostgresConfig::without_tls(dsn)).expect("first pg handle"));
+    for via_change in [false, true] {
+        run_concurrent_resign_revoke_check(
+            Arc::clone(&first),
+            Arc::clone(&second),
+            &format!("{prefix}-rs"),
+            via_change,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn in_memory_store_keeps_every_resigned_serial_for_revoke() {
+    let store = Arc::new(InMemoryStore::new());
+    for via_change in [false, true] {
+        run_concurrent_resign_revoke_check(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            "mem-rs",
+            via_change,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -623,12 +655,17 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
             ok: true,
             revocations,
         } => {
-            assert_eq!(revocations.len(), 1);
-            assert!(revocations[0].id > 0);
-            assert_eq!(
-                revocations[0].tombstone_id.as_deref(),
-                Some(rev_resp.tombstone_id.as_str())
-            );
+            // The flush revokes the whole grant row, so it also tombstones the other
+            // serials stored on the row (the extend sign and the re-sign).
+            assert!(revocations.len() > 1, "{revocations:?}");
+            assert!(revocations.iter().all(|r| r.id > 0));
+            let primary = revocations
+                .iter()
+                .find(|r| r.tombstone_id.as_deref() == Some(rev_resp.tombstone_id.as_str()))
+                .expect("requested tombstone present");
+            assert_eq!(primary.serial, Some(first_grant.sign.serial));
+            let serials: BTreeSet<_> = revocations.iter().filter_map(|r| r.serial).collect();
+            assert_eq!(serials.len(), revocations.len(), "one tombstone per serial");
         }
         other => panic!("unexpected flushed list_revocations: {other:?}"),
     }
@@ -959,9 +996,21 @@ struct HangingStore {
     /// Revoke the pod's grants just before the next non-revoke `update_grant` or
     /// `write_grant_change`, to simulate a revoke between the read and the write.
     revoke_before_write: AtomicBool,
+    /// Fail revoke writes with `StoreUnavailable` while reads still work, so a revoke waits
+    /// in the spool and the store still shows the grant as active.
+    block_revoke_writes: AtomicBool,
 }
 
 impl HangingStore {
+    fn check_revoke_writes(&self) -> Result<(), BrokerError> {
+        if self.block_revoke_writes.load(Ordering::Acquire) {
+            return Err(BrokerError::StoreUnavailable(
+                "revoke writes blocked by test".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn race_revoke(&self, grant: &GrantRecord) {
         if grant.state == GrantState::Active
             && self.revoke_before_write.swap(false, Ordering::AcqRel)
@@ -1061,6 +1110,7 @@ impl Store for HangingStore {
         at: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
         self.gate().await;
+        self.check_revoke_writes()?;
         self.inner.mark_grants_revoked(pod, session, at).await
     }
     async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError> {
@@ -1076,6 +1126,7 @@ impl Store for HangingStore {
         revocation: &NewRevocation,
     ) -> Result<RevocationRecord, BrokerError> {
         self.gate().await;
+        self.check_revoke_writes()?;
         self.inner.record_revocation(revocation).await
     }
     async fn list_revocations_after(
@@ -1136,6 +1187,7 @@ impl Fixture {
             inner: InMemoryStore::new(),
             hang: AtomicBool::new(false),
             revoke_before_write: AtomicBool::new(false),
+            block_revoke_writes: AtomicBool::new(false),
         });
         let spool = RevokeSpool::open(work.path().join("sp")).expect("open spool");
         let cfg = BrokerConfig::new(
@@ -1626,6 +1678,121 @@ async fn revoke_is_fast_when_store_hangs() {
     assert!(records
         .iter()
         .any(|r| r.pod == pod && r.serial == Some(grant.sign.serial)));
+}
+
+fn resign_req(pod: &str, session: &str, key: &str) -> SshAccessRequest {
+    SshAccessRequest {
+        session: session.to_owned(),
+        user: keywarden_token::derive_principal(pod),
+        thread: "thread".to_owned(),
+        principal: keywarden_token::derive_principal(pod),
+        public_key: key.to_owned(),
+        nodes: vec!["node-a".to_owned()],
+        minutes: Some(20),
+        token: None,
+        sa_token: None,
+    }
+}
+
+#[tokio::test]
+async fn resign_is_refused_while_a_revoke_waits_in_the_spool() {
+    let fx = Fixture::new().await;
+    let pod = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    fx.issue(pod, "sess-spool", "jti-spool-0123456789abcdef")
+        .await;
+    fx.store.block_revoke_writes.store(true, Ordering::Release);
+    let resp = fx
+        .service
+        .revoke(peer_for(pod), revoke_req(Some("sess-spool"), None, None))
+        .await
+        .expect("revoke is spooled");
+    assert!(!resp.flushed);
+    assert_eq!(resp.spool_depth, 1);
+
+    // The store still shows the grant as active, but the spooled revoke must stop a new serial.
+    let err = fx
+        .service
+        .request_ssh(peer_for(pod), resign_req(pod, "sess-spool", &fx.user_key))
+        .await
+        .expect_err("re-sign must fail while the revoke waits");
+    assert_eq!(err.code(), "grant_error", "{err}");
+    // Another session of the same pod is not affected by a session-scoped revoke.
+    let other = fx
+        .service
+        .request_ssh(peer_for(pod), resign_req(pod, "sess-other", &fx.user_key))
+        .await;
+    assert!(
+        !matches!(&other, Err(e) if e.code() == "grant_error" && e.to_string().contains("waiting to flush")),
+        "{other:?}"
+    );
+}
+
+#[tokio::test]
+async fn spooled_flush_tombstones_serials_added_after_the_spool_snapshot() {
+    let fx = Fixture::new().await;
+    let pod = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    let first = fx
+        .issue(pod, "sess-late", "jti-late-0123456789abcdefg")
+        .await;
+    fx.store.block_revoke_writes.store(true, Ordering::Release);
+    let resp = fx
+        .service
+        .revoke(peer_for(pod), revoke_req(Some("sess-late"), None, None))
+        .await
+        .expect("revoke is spooled");
+    assert!(!resp.flushed);
+
+    // A re-sign that committed after the broker listed the serials: add a serial to the row.
+    let now = OffsetDateTime::now_utc();
+    let mut row = fx
+        .store
+        .inner
+        .list_active_grants_for_pod(pod, now)
+        .await
+        .expect("list")
+        .pop()
+        .expect("grant still active in the store");
+    let late_serial = first.sign.serial.wrapping_add(1_000_003);
+    row.serials.push(late_serial);
+    fx.store
+        .inner
+        .update_grant(&row)
+        .await
+        .expect("late serial");
+
+    fx.store.block_revoke_writes.store(false, Ordering::Release);
+    let (flushed, remaining) = fx.service.flush_spool().await.expect("flush");
+    assert_eq!((flushed, remaining), (1, 0));
+    let tombstones = fx
+        .store
+        .inner
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    for serial in [first.sign.serial, late_serial] {
+        assert!(
+            tombstones.iter().any(|r| r.serial == Some(serial)),
+            "serial {serial} has no tombstone: {tombstones:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grant_conflict_is_counted_as_conflict_not_store_error() {
+    let fx = Fixture::new().await;
+    let pod = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    fx.issue(pod, "sess-stale", "jti-stale-issue-0123456789abc")
+        .await;
+    stale_ssh_update(&fx, pod, None, 1, "unused").await;
+    let metrics = fx.service.render_metrics().await;
+    assert!(
+        metrics.contains("keywarden_grants_total{kind=\"ssh\",action=\"conflict\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        !metrics.contains("keywarden_store_errors_total{op=\"update_grant\"}"),
+        "{metrics}"
+    );
 }
 
 #[test]

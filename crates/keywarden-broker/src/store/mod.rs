@@ -269,10 +269,44 @@ pub async fn apply_revocation_stepwise<S: Store + ?Sized>(
     session: Option<&str>,
     revocation: &NewRevocation,
 ) -> Result<RevocationRecord, BrokerError> {
-    let _ = store
+    let revoked = store
         .mark_grants_revoked(pod, session, revocation.created_at)
         .await?;
-    store.record_revocation(revocation).await
+    let primary = store.record_revocation(revocation).await?;
+    for extra in extra_serial_tombstones(&revoked, revocation) {
+        store.record_revocation(&extra).await?;
+    }
+    Ok(primary)
+}
+
+/// Builds tombstones for every serial of the revoked grants except `revocation.serial`.
+///
+/// A re-sign can add a serial to a grant after the caller listed its serials. The revoke must
+/// cover the serials stored on the row it revokes. Each extra tombstone has the stable ID
+/// `grant:<grant id>:<serial>`, so a repeated flush stays idempotent.
+#[must_use]
+pub fn extra_serial_tombstones(
+    revoked: &[GrantRecord],
+    revocation: &NewRevocation,
+) -> Vec<NewRevocation> {
+    revoked
+        .iter()
+        .flat_map(|grant| {
+            grant
+                .serials
+                .iter()
+                .filter(|serial| Some(**serial) != revocation.serial)
+                .map(|serial| NewRevocation {
+                    tombstone_id: Some(format!("grant:{}:{serial}", grant.id)),
+                    serial: Some(*serial),
+                    grant_id: grant.id.clone(),
+                    pod: grant.pod.clone(),
+                    nodes: revocation.nodes.clone(),
+                    reason: revocation.reason.clone(),
+                    created_at: revocation.created_at,
+                })
+        })
+        .collect()
 }
 
 /// Reads attestations for `nodes` as one store call per node.
