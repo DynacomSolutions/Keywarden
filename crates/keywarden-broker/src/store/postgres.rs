@@ -38,7 +38,7 @@ macro_rules! revocation_order_lock_cte {
 use crate::store::{
     AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
     NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
-    INIT_MIGRATION_SQL,
+    MIGRATIONS_SQL,
 };
 
 /// Connect timeout applied to every new PostgreSQL connection.
@@ -159,14 +159,14 @@ impl PostgresStore {
         })
     }
 
-    /// Connects immediately and applies the bundled `001_init.sql` migration.
+    /// Connects immediately and applies all bundled schema migrations.
     pub async fn connect_and_migrate(cfg: PostgresConfig) -> Result<Self, BrokerError> {
         let store = Self::new(cfg)?;
         store.apply_migrations().await?;
         Ok(store)
     }
 
-    /// Runs the idempotent schema migration (`migrations/001_init.sql`).
+    /// Runs all bundled idempotent schema migrations in order.
     pub async fn apply_migrations(&self) -> Result<(), BrokerError> {
         let client = self.get_client().await?;
         // Migrations queue on the advisory lock and may run long: lift the server timeouts for
@@ -176,15 +176,18 @@ impl PostgresStore {
             .await
             .map_err(|e| self.classify_pg_error(e))?;
         // Session-level advisory lock: concurrent `--migrate` runs (one per pod)
-        // queue here and never race on `CREATE TABLE IF NOT EXISTS`.
+        // queue here and never race on DDL statements.
         client
             .batch_execute(MIGRATION_LOCK_SQL)
             .await
             .map_err(|e| self.classify_pg_error(e))?;
-        let result = client
-            .batch_execute(INIT_MIGRATION_SQL)
-            .await
-            .map_err(|e| self.classify_pg_error(e));
+        let mut result = Ok(());
+        for sql in MIGRATIONS_SQL {
+            if let Err(e) = client.batch_execute(sql).await {
+                result = Err(self.classify_pg_error(e));
+                break;
+            }
+        }
         let unlock = client
             .batch_execute(MIGRATION_UNLOCK_SQL)
             .await

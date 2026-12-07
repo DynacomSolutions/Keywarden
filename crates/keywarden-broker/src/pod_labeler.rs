@@ -414,6 +414,7 @@ impl KubePodLabeler {
         labels_map.insert(label_key.to_owned(), patch_value);
         let body = serde_json::to_vec(&json!({
             "metadata": {
+                "uid": pod_uid,
                 "labels": Value::Object(labels_map)
             }
         }))
@@ -468,6 +469,19 @@ impl KubePodLabeler {
                     BrokerError::Io("Kubernetes API pod label patch timed out".to_owned())
                 })??;
 
+        // Removing a label from a pod that no longer exists is a no-op.
+        if label_value.is_none() && status == 404 {
+            return Ok(());
+        }
+
+        // Kubernetes rejects a merge patch whose immutable metadata.uid disagrees with the
+        // stored pod with HTTP 422 before writing, protecting a replacement pod with the same name.
+        if status == 422 && is_uid_mismatch_status(&resp_body) {
+            return Err(BrokerError::ClaimMismatch(format!(
+                "Kubernetes pod UID mismatch for '{namespace}/{pod_name}': expected '{pod_uid}'"
+            )));
+        }
+
         if !(200..300).contains(&status) {
             return Err(BrokerError::Io(format!(
                 "Kubernetes API pod label patch returned HTTP {status}"
@@ -521,6 +535,32 @@ impl PodLabeler for KubePodLabeler {
         self.patch_pod_label(namespace, pod_uid, pod_name, label_key, None)
             .await
     }
+}
+
+/// Returns `true` when a Kubernetes HTTP 422 Status body rejects an immutable `metadata.uid`
+/// change. Other validation errors stay I/O errors so callers do not ignore them.
+fn is_uid_mismatch_status(resp_body: &[u8]) -> bool {
+    let Ok(parsed) = serde_json::from_slice::<Value>(resp_body) else {
+        return false;
+    };
+    if let Some(causes) = parsed
+        .get("details")
+        .and_then(|d| d.get("causes"))
+        .and_then(Value::as_array)
+    {
+        if causes.iter().any(|cause| {
+            cause
+                .get("field")
+                .and_then(Value::as_str)
+                .is_some_and(|field| field == "metadata.uid")
+        }) {
+            return true;
+        }
+    }
+    parsed
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|msg| msg.contains("metadata.uid"))
 }
 
 fn build_tls_connector(ca_cert_path: &Path) -> Result<TlsConnector, BrokerError> {
@@ -1156,7 +1196,12 @@ mod tests {
         let apply_json: Value = serde_json::from_slice(&reqs[0].body).expect("apply json");
         assert_eq!(
             apply_json,
-            json!({"metadata": {"labels": {"keywarden.io/access-metrics-app": "granted"}}})
+            json!({
+                "metadata": {
+                    "uid": "12345678-90ab-cdef-1234-567890abcdef",
+                    "labels": {"keywarden.io/access-metrics-app": "granted"}
+                }
+            })
         );
 
         // Remove request checks (per-label coexistence via null value).
@@ -1173,7 +1218,12 @@ mod tests {
         let remove_json: Value = serde_json::from_slice(&reqs[1].body).expect("remove json");
         assert_eq!(
             remove_json,
-            json!({"metadata": {"labels": {"keywarden.io/access-metrics-app": null}}})
+            json!({
+                "metadata": {
+                    "uid": "12345678-90ab-cdef-1234-567890abcdef",
+                    "labels": {"keywarden.io/access-metrics-app": null}
+                }
+            })
         );
     }
 
@@ -1359,5 +1409,269 @@ mod tests {
         })
         .expect_err("http with CA must fail");
         assert_eq!(err.code(), "config_error");
+    }
+
+    #[tokio::test]
+    async fn kube_labeler_rejects_mismatched_uid_before_mutating_pod() {
+        let dir = TempDir::new().expect("tempdir");
+        let token_path = write_token(&dir, "secret-token");
+        let pod_uid = "22222222-2222-2222-2222-222222222222".to_owned();
+        let labels = Arc::new(Mutex::new(BTreeMap::from([(
+            "keywarden.io/access-metrics-app".to_owned(),
+            "granted".to_owned(),
+        )])));
+        let labels_bg = Arc::clone(&labels);
+        let stored_uid = pod_uid.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stateful mock kube api");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                let patch: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let req_uid = patch
+                    .get("metadata")
+                    .and_then(|m| m.get("uid"))
+                    .and_then(Value::as_str);
+
+                let (status_line, resp_body) = if req_uid != Some(stored_uid.as_str()) {
+                    // Reject immutable metadata.uid change before mutating labels.
+                    (
+                        "422 Unprocessable Entity",
+                        json!({
+                            "kind": "Status",
+                            "status": "Failure",
+                            "reason": "Invalid",
+                            "code": 422,
+                            "message": format!(
+                                "Pod \"worker-0\" is invalid: metadata.uid: Invalid value: \"{}\": field is immutable",
+                                req_uid.unwrap_or("")
+                            ),
+                            "details": {
+                                "causes": [{
+                                    "reason": "FieldValueInvalid",
+                                    "message": "field is immutable",
+                                    "field": "metadata.uid"
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    let mut map = labels_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(patch_labels) = patch
+                        .get("metadata")
+                        .and_then(|m| m.get("labels"))
+                        .and_then(Value::as_object)
+                    {
+                        for (k, v) in patch_labels {
+                            match v {
+                                Value::Null => {
+                                    map.remove(k);
+                                }
+                                Value::String(s) => {
+                                    map.insert(k.clone(), s.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    (
+                        "200 OK",
+                        json!({
+                            "metadata": {
+                                "name": "worker-0",
+                                "namespace": "agents",
+                                "uid": stored_uid,
+                                "labels": *map,
+                            }
+                        })
+                        .to_string(),
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let labeler = KubePodLabeler::new(KubePodLabelerConfig {
+            api_base_url: format!("http://{addr}"),
+            token_path,
+            ca_cert_path: None,
+            timeout: Duration::from_secs(5),
+        })
+        .expect("construct KubePodLabeler");
+
+        let stale_uid = "11111111-1111-1111-1111-111111111111";
+        let err = labeler
+            .remove_access_label(
+                "agents",
+                stale_uid,
+                Some("worker-0"),
+                "keywarden.io/access-metrics-app",
+            )
+            .await
+            .expect_err("stale UID remove must return ClaimMismatch");
+        assert_eq!(err.code(), "claim_mismatch");
+        // Replacement pod keeps its active label untouched.
+        assert_eq!(
+            labels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("keywarden.io/access-metrics-app")
+                .map(String::as_str),
+            Some("granted")
+        );
+
+        let err = labeler
+            .apply_access_label(
+                "agents",
+                stale_uid,
+                Some("worker-0"),
+                "keywarden.io/access-metrics-db",
+                "granted",
+            )
+            .await
+            .expect_err("stale UID apply must return ClaimMismatch");
+        assert_eq!(err.code(), "claim_mismatch");
+        assert!(!labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key("keywarden.io/access-metrics-db"));
+
+        // A call with the replacement pod's real UID succeeds.
+        labeler
+            .remove_access_label(
+                "agents",
+                &pod_uid,
+                Some("worker-0"),
+                "keywarden.io/access-metrics-app",
+            )
+            .await
+            .expect("matching UID remove succeeds");
+        assert!(labels.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn kube_labeler_maps_non_uid_422_to_io_error() {
+        let dir = TempDir::new().expect("tempdir");
+        let token_path = write_token(&dir, "secret-token");
+        let (base_url, _captured, _hits, handle) = spawn_mock_kube_api(
+            "422 Unprocessable Entity",
+            json!({
+                "kind": "Status",
+                "status": "Failure",
+                "reason": "Invalid",
+                "code": 422,
+                "message": "Pod \"worker-0\" is invalid: metadata.labels: Invalid value",
+                "details": {
+                    "causes": [{
+                        "field": "metadata.labels",
+                        "message": "Invalid value"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let labeler = KubePodLabeler::new(KubePodLabelerConfig {
+            api_base_url: base_url,
+            token_path,
+            ca_cert_path: None,
+            timeout: Duration::from_secs(5),
+        })
+        .expect("construct KubePodLabeler");
+
+        let err = labeler
+            .remove_access_label(
+                "agents",
+                "uid-1",
+                Some("worker-0"),
+                "keywarden.io/access-metrics-app",
+            )
+            .await
+            .expect_err("non-UID 422 must fail as io_error");
+        handle.abort();
+        assert_eq!(err.code(), "io_error");
+        assert!(err.to_string().contains("422"));
+    }
+
+    #[tokio::test]
+    async fn kube_labeler_treats_404_as_noop_on_remove_but_fails_on_apply() {
+        let dir = TempDir::new().expect("tempdir");
+        let token_path = write_token(&dir, "secret-token");
+        let (base_url, _captured, _hits, handle) = spawn_mock_kube_api(
+            "404 Not Found",
+            r#"{"kind":"Status","status":"Failure","code":404}"#.to_owned(),
+        )
+        .await;
+
+        let labeler = KubePodLabeler::new(KubePodLabelerConfig {
+            api_base_url: base_url,
+            token_path,
+            ca_cert_path: None,
+            timeout: Duration::from_secs(5),
+        })
+        .expect("construct KubePodLabeler");
+
+        // Removing a label from a deleted pod succeeds as a no-op.
+        labeler
+            .remove_access_label(
+                "agents",
+                "uid-1",
+                Some("worker-0"),
+                "keywarden.io/access-metrics-app",
+            )
+            .await
+            .expect("404 on remove must be a no-op");
+
+        // Applying a label to a missing pod must still fail.
+        let err = labeler
+            .apply_access_label(
+                "agents",
+                "uid-1",
+                Some("worker-0"),
+                "keywarden.io/access-metrics-app",
+                "granted",
+            )
+            .await
+            .expect_err("404 on apply must fail");
+        handle.abort();
+        assert_eq!(err.code(), "io_error");
+        assert!(err.to_string().contains("404"));
     }
 }

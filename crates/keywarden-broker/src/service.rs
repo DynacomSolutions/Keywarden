@@ -57,6 +57,9 @@ struct LabelSweepState {
     done: BTreeSet<String>,
     /// Failed removal attempts per grant.
     attempts: BTreeMap<String, u32>,
+    /// Label targets `(pod_uid, namespace, pod_name, label_key)` whose post-removal race check
+    /// or label restore failed, so the next run restores the label if an active grant needs it.
+    pending_restore: BTreeSet<(String, String, String, String)>,
 }
 
 /// Default duration in minutes for an auto-approved `metrics-scrape` grant.
@@ -2672,133 +2675,332 @@ impl BrokerService {
     /// [`LABEL_SWEEP_LOOKBACK`], continuing after the last grant of the previous run. For each
     /// pod it reads the active grants and removes only label keys that none of them needs.
     /// After a removal it reads again and puts the label back if a new grant needs it. A store
-    /// error or labeler error removes nothing for that pod, is counted, and the next run retries.
-    /// The sweep takes no lock beyond the short reads of the store. Returns the number of
-    /// removal calls made (a call for an absent label is a no-op on the pod).
+    /// error or labeler error leaves the grant retryable, is counted, and does not advance the
+    /// cursor past that grant. The sweep takes no lock beyond the short reads of the store.
+    /// Returns the number of removal calls made (a call for an absent label is a no-op on the pod).
     pub async fn sweep_stale_labels(&self) -> Result<usize, BrokerError> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.sweep_stale_labels_with_shutdown(rx).await
+    }
+
+    /// Runs [`Self::sweep_stale_labels`] and stops cleanly between grants when `shutdown`
+    /// transitions to `true`.
+    ///
+    /// Read-only store calls (`list_ended_label_grants` and the pre-removal active grant check)
+    /// cancel immediately on shutdown. Once a label removal starts, its post-removal race check
+    /// and label re-apply always finish before the sweep stops.
+    pub async fn sweep_stale_labels_with_shutdown(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<usize, BrokerError> {
+        if *shutdown.borrow() {
+            return Ok(0);
+        }
+
         let now = self.now();
         let since = now - LABEL_SWEEP_LOOKBACK;
-        let cursor = self
-            .label_sweep
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cursor
-            .clone();
-        let batch = match self
-            .store
-            .list_ended_label_grants(now, since, &cursor, LABEL_SWEEP_BATCH)
-            .await
-        {
-            Ok(batch) => batch,
-            Err(err) => {
-                self.metrics.record_label_sweep_error("store");
-                eprintln!("warning: label sweep could not list ended grants: {err}");
-                return Err(err);
-            }
-        };
-        {
+        let cursor = {
             let mut state = self.label_sweep.lock().unwrap_or_else(|e| e.into_inner());
-            if batch.len() < LABEL_SWEEP_BATCH {
-                state.cursor.clear();
-            } else if let Some(last) = batch.last() {
-                state.cursor.clone_from(&last.id);
-            }
             if state.done.len() > LABEL_SWEEP_MEMORY_LIMIT
                 || state.attempts.len() > LABEL_SWEEP_MEMORY_LIMIT
+                || state.pending_restore.len() > LABEL_SWEEP_MEMORY_LIMIT
             {
                 state.done.clear();
                 state.attempts.clear();
+                state.pending_restore.clear();
             }
-        }
+            state.cursor.clone()
+        };
 
-        let mut by_pod: BTreeMap<String, Vec<GrantRecord>> = BTreeMap::new();
-        for grant in batch {
-            let done = self
-                .label_sweep
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .done
-                .contains(&grant.id);
-            if !done {
-                by_pod.entry(grant.pod.clone()).or_default().push(grant);
+        let batch = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => return Ok(0),
+            res = self.store.list_ended_label_grants(now, since, &cursor, LABEL_SWEEP_BATCH) => {
+                match res {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        self.metrics.record_label_sweep_error("store");
+                        eprintln!("warning: label sweep could not list ended grants: {err}");
+                        return Err(err);
+                    }
+                }
+            }
+        };
+
+        let batch_ids: Vec<String> = batch.iter().map(|g| g.id.clone()).collect();
+        let batch_full = batch.len() >= LABEL_SWEEP_BATCH;
+        let mut completed: BTreeSet<String> = BTreeSet::new();
+        let mut pod_index: BTreeMap<String, usize> = BTreeMap::new();
+        let mut pods: Vec<(String, Vec<GrantRecord>)> = Vec::new();
+        {
+            let mut state = self.label_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            for grant in batch {
+                if state.done.contains(&grant.id) {
+                    completed.insert(grant.id);
+                    continue;
+                }
+                let has_ref = grant
+                    .metadata
+                    .get("namespace")
+                    .and_then(|v| v.as_str())
+                    .is_some()
+                    && grant
+                        .metadata
+                        .get("pod_name")
+                        .and_then(|v| v.as_str())
+                        .is_some();
+                if !has_ref {
+                    // An older grant has no pod reference. The sweep cannot act on it.
+                    state.done.insert(grant.id.clone());
+                    state.attempts.remove(&grant.id);
+                    completed.insert(grant.id);
+                    continue;
+                }
+                if let Some(&idx) = pod_index.get(&grant.pod) {
+                    pods[idx].1.push(grant);
+                } else {
+                    let idx = pods.len();
+                    pod_index.insert(grant.pod.clone(), idx);
+                    pods.push((grant.pod.clone(), vec![grant]));
+                }
             }
         }
 
         let mut removed = 0usize;
         let mut first_error: Option<String> = None;
-        for (pod, grants) in by_pod {
-            let needed = match self.active_label_keys(&pod, now).await {
-                Ok(keys) => keys,
-                Err(err) => {
-                    // Never remove on doubt.
-                    self.metrics.record_label_sweep_error("store");
-                    first_error.get_or_insert_with(|| format!("store read failed: {err}"));
-                    continue;
+
+        'pods: for (pod, grants) in pods {
+            if *shutdown.borrow() {
+                break;
+            }
+            let mut needed = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => break,
+                res = self.active_label_keys(&pod, now) => {
+                    match res {
+                        Ok(keys) => keys,
+                        Err(err) => {
+                            // Never remove on doubt.
+                            self.metrics.record_label_sweep_error("store");
+                            first_error.get_or_insert_with(|| format!("store read failed: {err}"));
+                            continue;
+                        }
+                    }
                 }
             };
+
+            // Deduplicate `(namespace, pod_name, key)` per pod in this batch so each label key
+            // is acted on at most once per run.
+            let mut key_outcomes: BTreeMap<(String, String, String), bool> = BTreeMap::new();
+
             for grant in grants {
-                let namespace = grant.metadata.get("namespace").and_then(|v| v.as_str());
-                let pod_name = grant.metadata.get("pod_name").and_then(|v| v.as_str());
-                let (Some(namespace), Some(pod_name)) = (namespace, pod_name) else {
-                    // An older grant has no pod reference. The sweep cannot act on it.
+                if *shutdown.borrow() {
+                    break 'pods;
+                }
+                let Some(namespace) = grant.metadata.get("namespace").and_then(|v| v.as_str())
+                else {
                     self.mark_sweep_done(&grant.id);
+                    completed.insert(grant.id);
                     continue;
                 };
+                let Some(pod_name) = grant.metadata.get("pod_name").and_then(|v| v.as_str()) else {
+                    self.mark_sweep_done(&grant.id);
+                    completed.insert(grant.id);
+                    continue;
+                };
+
                 let mut grant_ok = true;
+                let mut grant_interrupted = false;
                 for key in self.label_keys_for_grant(&grant) {
-                    if needed.contains(&key) {
+                    let target = (namespace.to_owned(), pod_name.to_owned(), key.clone());
+                    if let Some(&prev_ok) = key_outcomes.get(&target) {
+                        if !prev_ok {
+                            grant_ok = false;
+                        }
                         continue;
                     }
-                    let result = self
-                        .cfg
-                        .pod_labeler
-                        .remove_access_label(namespace, &pod, Some(pod_name), &key)
-                        .await;
-                    match result {
-                        Ok(()) => {
-                            removed += 1;
-                            self.metrics.record_label_sweep_removed(1);
-                            // A grant can start between the read and the removal. Put the
-                            // label back when a grant needs it now.
-                            if let Ok(now_needed) = self.active_label_keys(&pod, self.now()).await {
-                                if now_needed.contains(&key) {
-                                    let _ = self
-                                        .cfg
-                                        .pod_labeler
-                                        .apply_access_label(
-                                            namespace,
-                                            &pod,
-                                            Some(pod_name),
-                                            &key,
-                                            "granted",
-                                        )
-                                        .await;
+                    if *shutdown.borrow() {
+                        grant_interrupted = true;
+                        break;
+                    }
+
+                    let restore_key = (
+                        pod.clone(),
+                        namespace.to_owned(),
+                        pod_name.to_owned(),
+                        key.clone(),
+                    );
+                    let was_pending_restore = self
+                        .label_sweep
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_restore
+                        .contains(&restore_key);
+
+                    let key_ok = if needed.contains(&key) {
+                        if was_pending_restore {
+                            match self
+                                .cfg
+                                .pod_labeler
+                                .apply_access_label(
+                                    namespace,
+                                    &pod,
+                                    Some(pod_name),
+                                    &key,
+                                    "granted",
+                                )
+                                .await
+                            {
+                                Ok(()) | Err(BrokerError::ClaimMismatch(_)) => {
+                                    self.label_sweep
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .pending_restore
+                                        .remove(&restore_key);
+                                    true
+                                }
+                                Err(err) => {
+                                    self.metrics.record_label_sweep_error("labeler");
+                                    first_error.get_or_insert_with(|| {
+                                        format!("label restore failed (label {key}): {err}")
+                                    });
+                                    false
                                 }
                             }
+                        } else {
+                            true
                         }
-                        // The pod was replaced: the new pod never had this label.
-                        Err(BrokerError::ClaimMismatch(_)) => {}
-                        Err(err) => {
-                            grant_ok = false;
-                            self.metrics.record_label_sweep_error("labeler");
-                            first_error.get_or_insert_with(|| {
-                                format!("label removal failed (label {key}): {err}")
-                            });
+                    } else {
+                        if was_pending_restore {
+                            self.label_sweep
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pending_restore
+                                .remove(&restore_key);
                         }
+                        // Once remove_access_label starts, complete both the removal and any
+                        // post-removal race recovery without cancelling on shutdown.
+                        let result = self
+                            .cfg
+                            .pod_labeler
+                            .remove_access_label(namespace, &pod, Some(pod_name), &key)
+                            .await;
+                        match result {
+                            Ok(()) => {
+                                removed += 1;
+                                self.metrics.record_label_sweep_removed(1);
+                                // A grant can start between the read and the removal. Read again,
+                                // refresh `needed`, and put the label back when a grant needs it.
+                                match self.active_label_keys(&pod, self.now()).await {
+                                    Ok(now_needed) => {
+                                        needed = now_needed;
+                                        if needed.contains(&key) {
+                                            match self
+                                                .cfg
+                                                .pod_labeler
+                                                .apply_access_label(
+                                                    namespace,
+                                                    &pod,
+                                                    Some(pod_name),
+                                                    &key,
+                                                    "granted",
+                                                )
+                                                .await
+                                            {
+                                                Ok(()) | Err(BrokerError::ClaimMismatch(_)) => true,
+                                                Err(err) => {
+                                                    self.label_sweep
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .pending_restore
+                                                        .insert(restore_key);
+                                                    self.metrics
+                                                        .record_label_sweep_error("labeler");
+                                                    first_error.get_or_insert_with(|| {
+                                                        format!(
+                                                            "label restore failed after concurrent grant (label {key}): {err}"
+                                                        )
+                                                    });
+                                                    false
+                                                }
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    Err(err) => {
+                                        self.label_sweep
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .pending_restore
+                                            .insert(restore_key);
+                                        self.metrics.record_label_sweep_error("store");
+                                        first_error.get_or_insert_with(|| {
+                                            format!(
+                                                "post-removal active grant check failed (label {key}): {err}"
+                                            )
+                                        });
+                                        false
+                                    }
+                                }
+                            }
+                            // The pod was replaced: the new pod never had this label.
+                            Err(BrokerError::ClaimMismatch(_)) => true,
+                            Err(err) => {
+                                self.metrics.record_label_sweep_error("labeler");
+                                first_error.get_or_insert_with(|| {
+                                    format!("label removal failed (label {key}): {err}")
+                                });
+                                false
+                            }
+                        }
+                    };
+                    key_outcomes.insert(target, key_ok);
+                    if !key_ok {
+                        grant_ok = false;
                     }
+                }
+
+                if grant_interrupted {
+                    break 'pods;
                 }
                 if grant_ok {
                     self.mark_sweep_done(&grant.id);
+                    completed.insert(grant.id);
                 } else {
                     let mut state = self.label_sweep.lock().unwrap_or_else(|e| e.into_inner());
                     let tries = state.attempts.entry(grant.id.clone()).or_insert(0);
                     *tries += 1;
                     if *tries >= LABEL_SWEEP_MAX_ATTEMPTS {
                         state.done.insert(grant.id.clone());
+                        completed.insert(grant.id);
                     }
                 }
             }
         }
+
+        // Advance cursor only past grants that completed so failed or shutdown-interrupted
+        // grants retry on the next run instead of waiting for a full wrap.
+        {
+            let mut state = self.label_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            let first_incomplete = batch_ids.iter().position(|id| !completed.contains(id));
+            match first_incomplete {
+                Some(0) => {}
+                Some(idx) => {
+                    state.cursor.clone_from(&batch_ids[idx - 1]);
+                }
+                None => {
+                    if batch_full {
+                        if let Some(last) = batch_ids.last() {
+                            state.cursor.clone_from(last);
+                        }
+                    } else {
+                        state.cursor.clear();
+                    }
+                }
+            }
+        }
+
         if let Some(msg) = first_error {
             eprintln!("warning: label sweep: {msg} (retry on the next run)");
         }
@@ -3391,6 +3593,18 @@ fn verify_cloudwarden_secret_claim(
     }
 
     Ok(())
+}
+
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 fn generate_grant_id() -> String {
