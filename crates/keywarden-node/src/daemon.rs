@@ -30,7 +30,7 @@ use crate::krl::{rebuild_and_install_krl, KrlRunner, SystemKrlRunner};
 use crate::reap::{SessionRuntime, SystemSessionRuntime};
 use crate::state::{
     bump_counter, list_user_records, read_revocation_state, with_lock, write_attestation_state,
-    write_revocation_state, AttestationState, CounterKind,
+    write_revocation_state, AttestationState, CounterKind, UserRecord,
 };
 
 /// Default daemon tick interval (60 seconds).
@@ -54,17 +54,39 @@ pub struct RevocationEntry {
     pub tombstone_id: Option<String>,
 }
 
-/// Logs a spooled tombstone with no usable target once for each tombstone id.
-fn log_spooled_unusable_once(tombstone_id: Option<&str>) {
+/// Logs one line once for each distinct key. The set is bounded: at the cap it restarts, so
+/// memory stays small and a very large flood of distinct keys may log again.
+fn log_once(key: String, line: impl FnOnce() -> String) {
     static SEEN: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-    let key = tombstone_id.unwrap_or_default().to_owned();
     let Ok(mut seen) = SEEN.lock() else { return };
     if seen.len() >= 4096 {
         seen.clear();
     }
     if seen.insert(key) {
-        eprintln!("keywarden-node: spooled revocation has no serial, skipping");
+        eprintln!("{}", line());
     }
+}
+
+/// Logs a spooled tombstone with no usable target once for each tombstone id.
+fn log_spooled_unusable_once(tombstone_id: Option<&str>) {
+    log_once(
+        format!("nouser:{}", tombstone_id.unwrap_or_default()),
+        || "keywarden-node: spooled revocation has no serial, skipping".to_owned(),
+    );
+}
+
+/// Escapes and truncates an untrusted value for a log line. A newline cannot forge a line.
+fn log_safe(value: &str) -> String {
+    let short: String = value.chars().take(64).collect();
+    format!("{short:?}")
+}
+
+/// Logs an invalid user name in a spooled tombstone once for each distinct (truncated) value.
+fn log_spooled_bad_user_once(user: &str) {
+    let shown = log_safe(user);
+    log_once(format!("baduser:{shown}"), || {
+        format!("keywarden-node: ignoring non-agent username {shown} in spooled revocation")
+    });
 }
 
 /// Summary of one revocation sync pass.
@@ -397,9 +419,8 @@ pub fn sync_revocations_once(
     session_runtime: &dyn SessionRuntime,
 ) -> Result<RevocationSyncResult, NodeError> {
     let lock_path = cfg.state_dir.join("revocations.lock");
-    let (applied_count, last_revocation_id, total_serials, affected_users) = with_lock(
-        &lock_path,
-        || {
+    let (applied_count, last_revocation_id, total_serials, affected_users) =
+        with_lock(&lock_path, || {
             let mut state = read_revocation_state(&cfg.state_dir)?;
             let mut entries = broker.list_revocations(state.last_revocation_id)?;
             entries.sort_by_key(|e| e.id);
@@ -407,6 +428,8 @@ pub fn sync_revocations_once(
             let mut applied_count = 0usize;
             let mut newly_revoked_serials = BTreeSet::new();
             let mut affected_users = BTreeSet::new();
+            // Read the user records at most once for each poll.
+            let mut user_records: Option<Vec<UserRecord>> = None;
 
             for entry in entries {
                 if entry.id == 0 {
@@ -416,13 +439,12 @@ pub fn sync_revocations_once(
                     let user = match entry.user.as_deref() {
                         Some(u) if is_valid_user(u) => Some(u.to_owned()),
                         Some(u) if !u.is_empty() => {
-                            eprintln!(
-                                "keywarden-node: ignoring non-agent username '{u}' in spooled revocation"
-                            );
+                            log_spooled_bad_user_once(u);
                             None
                         }
                         _ => None,
                     };
+                    let applied_before = applied_count;
                     match entry.serial {
                         Some(serial) => {
                             if state.revoked_serials.insert(serial) {
@@ -431,16 +453,19 @@ pub fn sync_revocations_once(
                             }
                         }
                         None => match user.as_deref() {
-                            // A pod tombstone with no serial: revoke every serial known
-                            // for the user.
+                            // A pod-wide tombstone with no serial. The node keeps one record
+                            // for each user: the last login only. So this revokes the serial
+                            // of the last login. An older certificate of the pod stays out
+                            // of the KRL until its holder logs in again.
                             Some(u) => {
-                                if let Ok(records) = list_user_records(cfg) {
-                                    for rec in records.iter().filter(|r| r.user == u) {
-                                        if let Ok(serial) = rec.serial.parse::<u64>() {
-                                            if state.revoked_serials.insert(serial) {
-                                                newly_revoked_serials.insert(serial);
-                                                applied_count += 1;
-                                            }
+                                if user_records.is_none() {
+                                    user_records = Some(list_user_records(cfg).unwrap_or_default());
+                                }
+                                for rec in user_records.iter().flatten().filter(|r| r.user == u) {
+                                    if let Ok(serial) = rec.serial.parse::<u64>() {
+                                        if state.revoked_serials.insert(serial) {
+                                            newly_revoked_serials.insert(serial);
+                                            applied_count += 1;
                                         }
                                     }
                                 }
@@ -448,8 +473,12 @@ pub fn sync_revocations_once(
                             None => log_spooled_unusable_once(entry.tombstone_id.as_deref()),
                         },
                     }
-                    if let Some(user) = user {
-                        affected_users.insert(user);
+                    // End sessions only when this poll revoked a new serial. A repeat poll
+                    // of the same spooled entry does nothing more (PR 30 rule).
+                    if applied_count > applied_before {
+                        if let Some(user) = user {
+                            affected_users.insert(user);
+                        }
                     }
                     continue;
                 }
@@ -506,8 +535,7 @@ pub fn sync_revocations_once(
                 state.revoked_serials.len(),
                 affected_users,
             ))
-        },
-    )?;
+        })?;
 
     let mut terminated_users = Vec::new();
     let mut total_ended = 0u64;
@@ -620,5 +648,19 @@ pub fn run_daemon_loop(
             std::thread::sleep(sleep_for);
             remaining = remaining.saturating_sub(sleep_for);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_safe;
+
+    #[test]
+    fn log_safe_escapes_newlines_and_truncates() {
+        let shown = log_safe("a\nkeywarden-node: forged line");
+        assert!(!shown.contains('\n'));
+        assert!(shown.contains("\\n"));
+        let long = "x".repeat(200_000);
+        assert!(log_safe(&long).len() <= 64 + 2);
     }
 }

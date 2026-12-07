@@ -2722,10 +2722,10 @@ async fn spooled_pod_tombstone_carries_the_principal_of_the_calling_pod() {
     let pod_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
     // The store refuses revoke writes, so the revoke waits in the spool.
     fx.store.block_revoke_writes.store(true, Ordering::Release);
-    // Pod B owns nothing: the tombstone has no serial. The request names pod A grants.
+    // Pod B owns nothing: the tombstone has no serial and no session scope (pod-wide).
     let resp = fx
         .service
-        .revoke(peer_for(pod_b), revoke_req(Some("sess-a"), None, None))
+        .revoke(peer_for(pod_b), revoke_req(None, None, None))
         .await
         .expect("spooled pod revoke");
     assert_eq!(resp.spool_depth, 1);
@@ -2738,4 +2738,141 @@ async fn spooled_pod_tombstone_carries_the_principal_of_the_calling_pod() {
     assert_eq!(rec.serial, None);
     assert_eq!(rec.user, Some(keywarden_token::derive_principal(pod_b)));
     assert_ne!(rec.user, Some(keywarden_token::derive_principal(pod_a)));
+}
+
+#[tokio::test]
+async fn spooled_session_revoke_keeps_a_healthy_session_of_the_same_pod_out_of_the_node_effect() {
+    let fx = Fixture::new().await;
+    let pod = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+    let s1 = fx.issue(pod, "sess-1", "jti-s1-0123456789abcdefgh").await;
+    let s2 = fx.issue(pod, "sess-2", "jti-s2-0123456789abcdefgh").await;
+    fx.store.block_revoke_writes.store(true, Ordering::Release);
+    fx.service
+        .revoke(peer_for(pod), revoke_req(Some("sess-1"), None, None))
+        .await
+        .expect("spooled session revoke");
+    // A session that matches no grant leaves a serial-less tombstone with a session scope.
+    fx.service
+        .revoke(
+            peer_for(pod),
+            revoke_req(Some("no-such-session"), None, None),
+        )
+        .await
+        .expect("spooled unknown session revoke");
+
+    let spooled: Vec<_> = fx
+        .service
+        .list_revocations(0, None)
+        .await
+        .expect("list")
+        .into_iter()
+        .filter(|r| r.id == 0)
+        .collect();
+    assert!(spooled.iter().any(|r| r.serial == Some(s1.sign.serial)));
+    assert!(spooled.iter().any(|r| r.serial.is_none()));
+    assert!(
+        spooled.iter().all(|r| r.serial != Some(s2.sign.serial)),
+        "the healthy session keeps its serial"
+    );
+    assert!(
+        spooled.iter().all(|r| r.user.is_none()),
+        "a session-scoped tombstone must name no user: {spooled:?}"
+    );
+}
+
+#[tokio::test]
+async fn flushed_revoke_that_matches_no_grant_names_no_user() {
+    let fx = Fixture::new().await;
+    let pod = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    let granted = fx.issue(pod, "sess-x", "jti-x-0123456789abcdefghi").await;
+    // The store is up: each tombstone flushes at once and leaves the spool.
+    // Pod B names the grant id of pod A. Pod B owns nothing.
+    let by_grant = fx
+        .service
+        .revoke(
+            peer_for("99999999-9999-9999-9999-999999999999"),
+            revoke_req(None, Some(&granted.grant_id), None),
+        )
+        .await
+        .expect("revoke naming a grant of another pod");
+    assert!(by_grant.flushed);
+    let other = "12121212-1212-1212-1212-121212121212";
+    let resp = fx
+        .service
+        .revoke(
+            peer_for(other),
+            revoke_req(Some("no-such-session"), None, None),
+        )
+        .await
+        .expect("revoke");
+    assert!(resp.flushed);
+    let all = fx.service.list_revocations(0, None).await.expect("list");
+    let rec = all
+        .iter()
+        .find(|r| r.tombstone_id.as_deref() == Some(resp.tombstone_id.as_str()))
+        .expect("flushed tombstone");
+    assert!(rec.id > 0);
+    assert_eq!(rec.serial, None);
+    assert_eq!(rec.user, None);
+    assert!(all.iter().all(|r| r.user.is_none()), "{all:?}");
+    assert!(all
+        .iter()
+        .any(|r| r.tombstone_id.as_deref() == Some(by_grant.tombstone_id.as_str())));
+}
+
+#[tokio::test]
+async fn postgres_unknown_session_revoke_has_no_node_effect() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    // A revoke takes the global revocation lock: do not run beside the lock tests.
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
+    let deployment_id = "pr34-pg-deploy";
+    let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+    let work = TempDir::new().expect("work tempdir");
+    let store = Arc::new(
+        PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn))
+            .await
+            .expect("connect and migrate postgres"),
+    );
+    let spool = RevokeSpool::open(work.path().join("sp")).expect("open spool");
+    let cfg = BrokerConfig::new(
+        deployment_id,
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let service = BrokerService::new(
+        cfg,
+        Arc::clone(&store) as Arc<dyn Store>,
+        SignerClient::new(&signer.socket_path, current_uid()),
+        spool,
+    )
+    .expect("broker service");
+    let pod = format!("pr34-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let resp = service
+        .revoke(
+            peer_for(&pod),
+            revoke_req(Some("no-such-session"), None, None),
+        )
+        .await
+        .expect("revoke with the store up");
+    assert!(resp.flushed, "{resp:?}");
+    let listed = service.list_revocations(0, None).await.expect("list");
+    let rec = listed
+        .iter()
+        .find(|r| r.tombstone_id.as_deref() == Some(resp.tombstone_id.as_str()))
+        .expect("tombstone is listed");
+    assert!(rec.id > 0);
+    assert_eq!(rec.serial, None);
+    assert_eq!(rec.pod, pod);
+    assert_eq!(
+        rec.user, None,
+        "a revoke that matches no grant has no node effect"
+    );
+    let raw = store.list_revocations_after(0).await.expect("raw read");
+    assert!(raw.iter().all(|r| r.user.is_none()));
 }
