@@ -466,12 +466,33 @@ impl Store for InMemoryStore {
     ) -> Result<RevocationRecord, BrokerError> {
         self.check_available()?;
         let mut g = self.lock();
+        let mut revoked = Vec::new();
         for rec in g.grants.values_mut() {
             let session_match = session.is_none_or(|s| rec.session == s);
             if rec.pod == pod && session_match && rec.state == GrantState::Active {
                 rec.state = GrantState::Revoked;
                 rec.updated_at = revocation.created_at;
+                revoked.push(rec.clone());
             }
+        }
+        // Tombstone every serial stored on the revoked rows, not only the requested one.
+        for extra in super::extra_serial_tombstones(&revoked, revocation) {
+            let tid = extra.tombstone_id.clone();
+            if g.revocations.iter().any(|r| r.tombstone_id == tid) {
+                continue;
+            }
+            g.next_revocation_id += 1;
+            let id = g.next_revocation_id;
+            g.revocations.push(RevocationRecord {
+                id,
+                tombstone_id: tid,
+                serial: extra.serial,
+                grant_id: extra.grant_id,
+                pod: extra.pod,
+                nodes: extra.nodes,
+                reason: extra.reason,
+                created_at: extra.created_at,
+            });
         }
         if let Some(ref tid) = revocation.tombstone_id {
             if let Some(existing) = g

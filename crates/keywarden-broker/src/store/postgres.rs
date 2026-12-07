@@ -1005,7 +1005,9 @@ impl Store for PostgresStore {
         session: Option<&str>,
         revocation: &NewRevocation,
     ) -> Result<RevocationRecord, BrokerError> {
-        // One statement: revoke the grants and insert the tombstone, or return the existing
+        // One statement: revoke the grants, tombstone every serial stored on the revoked rows
+        // (read under the row lock, so a racing re-sign serial is included) and insert the
+        // requested tombstone, or return the existing
         // tombstone for a repeated `tombstone_id` (idempotent spool flush). `DO UPDATE` with
         // the same value makes `RETURNING` yield the row even when a concurrent session
         // committed it during this statement, which a snapshot `SELECT` could not see.
@@ -1016,7 +1018,14 @@ impl Store for PostgresStore {
                     "WITH upd AS ( \
                        UPDATE \"grant\" SET state = 'revoked', updated_at = $1 \
                        WHERE pod = $2 AND ($3::text IS NULL OR session = $3::text) \
-                         AND state = 'active' RETURNING 1), \
+                         AND state = 'active' RETURNING id, pod, serials), \
+                     extra AS ( \
+                       INSERT INTO revocation \
+                       (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                       SELECT 'grant:' || u.id || ':' || s, s, u.id, u.pod, $8::text[], $9::text, $1::timestamptz \
+                       FROM upd u CROSS JOIN LATERAL unnest(u.serials) AS s \
+                       WHERE s IS DISTINCT FROM $5::bigint \
+                       ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1), \
                      ins AS ( \
                        INSERT INTO revocation \
                        (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \

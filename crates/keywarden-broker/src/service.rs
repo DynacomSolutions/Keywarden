@@ -1048,6 +1048,14 @@ impl BrokerService {
                 "nodes must not be empty".to_owned(),
             ));
         }
+        // A revoke that waits in the spool has not reached the store yet, so the store still
+        // shows the grant as active. Refuse to sign until the spool flushes, or the new serial
+        // would sit outside the tombstone for as long as the store stays slow.
+        if self.has_pending_revoke(&peer.pod_uid, &req.session)? {
+            return Err(BrokerError::GrantError(
+                "a revoke for this pod or session is waiting to flush".to_owned(),
+            ));
+        }
         let (_, key_fp) = parse_ed25519_public_key(&req.public_key)?;
         let req_set: BTreeSet<String> = req.nodes.iter().cloned().collect();
         self.cfg
@@ -1299,11 +1307,14 @@ impl BrokerService {
             self.store
                 .write_grant_change(&change)
                 .await
-                .inspect_err(|_| {
-                    self.metrics.record_store_error(match write {
-                        GrantWrite::Insert => "insert_grant",
-                        GrantWrite::Update => "update_grant",
-                    });
+                .inspect_err(|e| {
+                    self.record_grant_write_error(
+                        e,
+                        match write {
+                            GrantWrite::Insert => "insert_grant",
+                            GrantWrite::Update => "update_grant",
+                        },
+                    );
                 })?;
 
             self.metrics.record_grant(GrantKind::Ssh.as_str(), action);
@@ -1375,9 +1386,7 @@ impl BrokerService {
                     audit: None,
                 })
                 .await
-                .inspect_err(|_| {
-                    self.metrics.record_store_error("update_grant");
-                })?;
+                .inspect_err(|e| self.record_grant_write_error(e, "update_grant"))?;
             self.metrics.record_grant(GrantKind::Ssh.as_str(), "resign");
             Ok(SshAccessResponse {
                 grant_id: record.id,
@@ -2586,6 +2595,24 @@ impl BrokerService {
                 .collect();
         }
         Vec::new()
+    }
+
+    /// Counts a failed SSH grant write. A lost race with a revoke is a conflict outcome, not a
+    /// store error.
+    fn record_grant_write_error(&self, err: &BrokerError, op: &str) {
+        if matches!(err, BrokerError::GrantConflict(_)) {
+            self.metrics
+                .record_grant(GrantKind::Ssh.as_str(), "conflict");
+        } else {
+            self.metrics.record_store_error(op);
+        }
+    }
+
+    /// Returns `true` when a spooled revoke covers `pod` and `session`.
+    fn has_pending_revoke(&self, pod: &str, session: &str) -> Result<bool, BrokerError> {
+        Ok(self.spool.list()?.iter().any(|(_, item)| {
+            item.pod == pod && item.session.as_deref().is_none_or(|s| s == session)
+        }))
     }
 
     /// Handles `revoke` without requiring PostgreSQL or an approval token.
