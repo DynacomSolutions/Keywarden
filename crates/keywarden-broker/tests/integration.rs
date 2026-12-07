@@ -2632,6 +2632,9 @@ async fn postgres_revoke_grant_does_not_let_a_later_writer_overtake_it() {
 /// A `revoke_grant` that waits for a grant row lock holds the global revocation lock. The
 /// server must stop it with `lock_timeout`. The call must return a retryable error and never
 /// report success, in both forms: the combined statement and the fail-closed retry.
+///
+/// Note: this test also passes without the advisory order lock. Only
+/// `postgres_revoke_grant_does_not_let_a_later_writer_overtake_it` guards the lock order.
 #[tokio::test]
 async fn postgres_revoke_grant_row_lock_timeout_is_retryable_and_never_succeeds() {
     let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
@@ -2875,4 +2878,111 @@ async fn postgres_unknown_session_revoke_has_no_node_effect() {
     );
     let raw = store.list_revocations_after(0).await.expect("raw read");
     assert!(raw.iter().all(|r| r.user.is_none()));
+}
+
+/// The full form of `revoke_grant` (event and audit) is the main production path. A silent
+/// fallback to the plain revoke would drop the audit row. This test checks that the full form
+/// writes the event, the audit row and every tombstone, and returns the stored metadata that
+/// the label cleanup reads.
+#[tokio::test]
+async fn postgres_revoke_grant_full_form_writes_event_audit_and_tombstones() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
+    let prefix = format!("rgf-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let store = PostgresStore::connect_and_migrate(PostgresConfig::without_tls(
+        dsn_with_application_name(&dsn, &prefix),
+    ))
+    .await
+    .expect("connect and migrate postgres");
+    let now = OffsetDateTime::now_utc();
+    let mut grant = pg_test_grant(&prefix, vec![7400, 7401]);
+    grant.metadata = serde_json::json!({"label_key": format!("{prefix}-label")});
+    store.insert_grant(&grant).await.expect("insert grant");
+
+    let event = NewGrantEvent {
+        grant_id: grant.id.clone(),
+        event_type: "revoke".to_owned(),
+        actor: grant.pod.clone(),
+        details: serde_json::json!({}),
+        created_at: now,
+    };
+    let audit = NewAuditRecord {
+        kind: "ssh".to_owned(),
+        action: "revoke".to_owned(),
+        pod: Some(grant.pod.clone()),
+        session: Some(grant.session.clone()),
+        issuer: Some("broker".to_owned()),
+        approver: Some(grant.pod.clone()),
+        result: "ok".to_owned(),
+        details: serde_json::json!({"grant_id": grant.id}),
+        created_at: now,
+    };
+    let revoked = store
+        .revoke_grant(
+            &grant.id,
+            &grant.pod,
+            now,
+            "full",
+            Some(&event),
+            Some(&audit),
+        )
+        .await
+        .expect("full form revoke")
+        .expect("the grant was active");
+    assert_eq!(revoked.metadata, grant.metadata, "label path metadata");
+
+    let events = store.list_grant_events(&grant.id).await.expect("events");
+    assert!(
+        events.iter().any(|e| e.event_type == "revoke"),
+        "the revoke event row must exist"
+    );
+    let audit_rows_for_grant = |audits: &[keywarden_broker::store::AuditRecord]| {
+        audits
+            .iter()
+            .filter(|a| {
+                a.action == "revoke"
+                    && a.details.get("grant_id").and_then(|v| v.as_str()) == Some(grant.id.as_str())
+            })
+            .count()
+    };
+    let audits = store.list_audits().await.expect("audits");
+    let audit_count = audit_rows_for_grant(&audits);
+    assert_eq!(audit_count, 1, "exactly one audit row must exist");
+    let tombstones = store.list_revocations_after(0).await.expect("revocations");
+    for serial in [7400, 7401] {
+        assert!(
+            tombstones
+                .iter()
+                .any(|r| r.grant_id == grant.id && r.serial == Some(serial)),
+            "serial {serial} has no tombstone"
+        );
+    }
+
+    // A repeat finds no active grant and writes no second event.
+    let again = store
+        .revoke_grant(
+            &grant.id,
+            &grant.pod,
+            now,
+            "full",
+            Some(&event),
+            Some(&audit),
+        )
+        .await
+        .expect("repeat");
+    assert!(again.is_none());
+    let events_after = store.list_grant_events(&grant.id).await.expect("events");
+    assert_eq!(events_after.len(), events.len());
+    let audits_after = store.list_audits().await.expect("audits");
+    assert_eq!(
+        audit_rows_for_grant(&audits_after),
+        audit_count,
+        "a repeat must write no second audit row"
+    );
 }

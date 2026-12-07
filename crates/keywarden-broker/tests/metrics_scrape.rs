@@ -104,6 +104,9 @@ impl TestBroker {
 struct RacingStore {
     inner: Arc<InMemoryStore>,
     race_revoke: AtomicBool,
+    /// Fails the Nth `revoke_grant` call (1 based) with a retryable error. Zero means never.
+    fail_call: std::sync::atomic::AtomicUsize,
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 macro_rules! racing_store_impl {
@@ -119,6 +122,10 @@ macro_rules! racing_store_impl {
                 event: Option<&keywarden_broker::store::NewGrantEvent>,
                 audit: Option<&keywarden_broker::store::NewAuditRecord>,
             ) -> Result<Option<keywarden_broker::store::GrantRecord>, BrokerError> {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                if call == self.fail_call.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(BrokerError::StoreUnavailable("injected timeout".to_owned()));
+                }
                 if self.race_revoke.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     self.inner
                         .mark_grants_revoked(pod, None, at)
@@ -1061,6 +1068,8 @@ async fn revoke_access_removes_the_label_when_another_revoke_committed_first() {
     let racing = Arc::new(RacingStore {
         inner: Arc::clone(&inner),
         race_revoke: AtomicBool::new(false),
+        fail_call: Default::default(),
+        calls: Default::default(),
     });
     let env = TestBroker::build_over(
         Arc::clone(&inner),
@@ -1114,5 +1123,138 @@ async fn revoke_access_removes_the_label_when_another_revoke_committed_first() {
             .iter()
             .all(|a| a.action != "revoke"),
         "the losing call writes no audit"
+    );
+}
+
+#[tokio::test]
+async fn revoke_access_removes_labels_of_revoked_grants_when_a_later_revoke_fails() {
+    let inner = Arc::new(InMemoryStore::new());
+    let racing = Arc::new(RacingStore {
+        inner: Arc::clone(&inner),
+        race_revoke: AtomicBool::new(false),
+        fail_call: std::sync::atomic::AtomicUsize::new(2),
+        calls: Default::default(),
+    });
+    let env = TestBroker::build_over(
+        Arc::clone(&inner),
+        Arc::clone(&racing) as Arc<dyn Store>,
+        |_| {},
+    );
+    let peer = test_peer("pod-partial", "agents");
+    for target in ["app", "db"] {
+        env.service
+            .request_metrics_scrape(
+                peer.clone(),
+                MetricsScrapeRequest {
+                    target: target.to_owned(),
+                    minutes: Some(15),
+                    reason: "check".to_owned(),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("grant");
+    }
+    assert_eq!(env.labeler.labels_for_pod("agents", "pod-partial").len(), 2);
+    let req = || RevokeAccessRequest {
+        kind: "metrics-scrape".to_owned(),
+        target: None,
+        sa_token: None,
+    };
+
+    let err = env
+        .service
+        .revoke_access(peer.clone(), req())
+        .await
+        .expect_err("the second revoke fails");
+    assert!(err.is_retryable(), "the error stays retryable: {err:?}");
+    let still_active = inner
+        .list_active_grants_for_pod("pod-partial", env.now())
+        .await
+        .expect("list");
+    assert_eq!(still_active.len(), 1, "only the first grant was revoked");
+    let labels = env.labeler.labels_for_pod("agents", "pod-partial");
+    let kept_key = format!("keywarden.io/access-metrics-{}", still_active[0].nodes[0]);
+    assert_eq!(
+        labels.keys().collect::<Vec<_>>(),
+        vec![&kept_key],
+        "only the label of the grant that is still active may stay"
+    );
+
+    let res = env
+        .service
+        .revoke_access(peer, req())
+        .await
+        .expect("retry revokes the rest");
+    assert_eq!(res.revoked_count, 1);
+    assert!(env
+        .labeler
+        .labels_for_pod("agents", "pod-partial")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn revoke_access_keeps_shared_label_while_a_later_grant_with_the_same_key_is_active() {
+    let inner = Arc::new(InMemoryStore::new());
+    let racing = Arc::new(RacingStore {
+        inner: Arc::clone(&inner),
+        race_revoke: AtomicBool::new(false),
+        fail_call: std::sync::atomic::AtomicUsize::new(2),
+        calls: Default::default(),
+    });
+    let env = TestBroker::build_over(
+        Arc::clone(&inner),
+        Arc::clone(&racing) as Arc<dyn Store>,
+        |_| {},
+    );
+    let peer = test_peer("pod-shared", "agents");
+    // Two grants on the same target share one label key.
+    for _ in 0..2 {
+        env.service
+            .request_metrics_scrape(
+                peer.clone(),
+                MetricsScrapeRequest {
+                    target: "app".to_owned(),
+                    minutes: Some(15),
+                    reason: "check".to_owned(),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("grant");
+    }
+    let shared_key = "keywarden.io/access-metrics-app".to_owned();
+    assert_eq!(
+        env.labeler
+            .labels_for_pod("agents", "pod-shared")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![&shared_key]
+    );
+    let err = env
+        .service
+        .revoke_access(
+            peer.clone(),
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("the second revoke fails");
+    assert!(err.is_retryable(), "the error stays retryable: {err:?}");
+    let still_active = inner
+        .list_active_grants_for_pod("pod-shared", env.now())
+        .await
+        .expect("list");
+    assert_eq!(still_active.len(), 1, "the second grant is still active");
+    assert_eq!(
+        env.labeler
+            .labels_for_pod("agents", "pod-shared")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![&shared_key],
+        "the label must stay while a grant with the same key is active"
     );
 }
