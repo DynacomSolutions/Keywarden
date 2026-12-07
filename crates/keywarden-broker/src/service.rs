@@ -2492,87 +2492,127 @@ impl BrokerService {
         let namespace = peer.namespace.as_deref().unwrap_or("default");
         let mut labels_to_remove = BTreeSet::new();
         let mut revoked_count = 0usize;
+        let mut started = 0usize;
 
-        for listed in to_revoke {
-            // Revoke by ID so the store reads the serials under the row lock and tombstones
-            // every one. Never write back the listed copy: its serial list can be stale.
-            let event = NewGrantEvent {
-                grant_id: listed.id.clone(),
-                event_type: "revoke".to_owned(),
-                actor: peer.pod_uid.clone(),
-                details: json!({
-                    "targets": listed.nodes,
-                }),
-                created_at: now,
-            };
-            let audit = NewAuditRecord {
-                kind: kind.as_str().to_owned(),
-                action: "revoke".to_owned(),
-                pod: Some(peer.pod_uid.clone()),
-                session: Some(listed.session.clone()),
-                issuer: Some("broker".to_owned()),
-                approver: Some(peer.pod_uid.clone()),
-                result: "ok".to_owned(),
-                details: json!({
-                    "grant_id": listed.id,
-                    "targets": listed.nodes,
-                }),
-                created_at: now,
-            };
-            const REASON: &str = "caller requested revoke";
-            let combined = self
-                .store
-                .revoke_grant(
-                    &listed.id,
-                    &peer.pod_uid,
-                    now,
-                    REASON,
-                    Some(&event),
-                    Some(&audit),
-                )
-                .await;
-            let revoked = match combined {
-                Ok(revoked) => revoked,
-                Err(err) => {
-                    self.record_grant_write_error_for(kind, &err, "revoke_grant");
-                    if err.is_retryable() {
-                        return Err(err);
-                    }
-                    // Fail closed toward less access: the revoke must land even when the
-                    // event or audit part fails. Revoke alone, then try the audit trail on
-                    // a best-effort basis.
-                    let revoked = self
-                        .store
-                        .revoke_grant(&listed.id, &peer.pod_uid, now, REASON, None, None)
-                        .await
-                        .inspect_err(|e| {
-                            self.record_grant_write_error_for(kind, e, "revoke_grant");
-                        })?;
-                    if revoked.is_some() {
-                        if self.store.append_grant_event(&event).await.is_err() {
-                            self.metrics.record_audit_write_failure("grant_event");
+        let loop_result: Result<(), BrokerError> = async {
+            for listed in &to_revoke {
+                started += 1;
+                // Revoke by ID so the store reads the serials under the row lock and tombstones
+                // every one. Never write back the listed copy: its serial list can be stale.
+                let event = NewGrantEvent {
+                    grant_id: listed.id.clone(),
+                    event_type: "revoke".to_owned(),
+                    actor: peer.pod_uid.clone(),
+                    details: json!({
+                        "targets": listed.nodes,
+                    }),
+                    created_at: now,
+                };
+                let audit = NewAuditRecord {
+                    kind: kind.as_str().to_owned(),
+                    action: "revoke".to_owned(),
+                    pod: Some(peer.pod_uid.clone()),
+                    session: Some(listed.session.clone()),
+                    issuer: Some("broker".to_owned()),
+                    approver: Some(peer.pod_uid.clone()),
+                    result: "ok".to_owned(),
+                    details: json!({
+                        "grant_id": listed.id,
+                        "targets": listed.nodes,
+                    }),
+                    created_at: now,
+                };
+                const REASON: &str = "caller requested revoke";
+                let combined = self
+                    .store
+                    .revoke_grant(
+                        &listed.id,
+                        &peer.pod_uid,
+                        now,
+                        REASON,
+                        Some(&event),
+                        Some(&audit),
+                    )
+                    .await;
+                let revoked = match combined {
+                    Ok(revoked) => revoked,
+                    Err(err) => {
+                        self.record_grant_write_error_for(kind, &err, "revoke_grant");
+                        if err.is_retryable() {
+                            return Err(err);
                         }
-                        if self.store.append_audit(&audit).await.is_err() {
-                            self.metrics.record_audit_write_failure("audit");
+                        // Fail closed toward less access: the revoke must land even when the
+                        // event or audit part fails. Revoke alone, then try the audit trail on
+                        // a best-effort basis.
+                        let revoked = self
+                            .store
+                            .revoke_grant(&listed.id, &peer.pod_uid, now, REASON, None, None)
+                            .await
+                            .inspect_err(|e| {
+                                self.record_grant_write_error_for(kind, e, "revoke_grant");
+                            })?;
+                        if revoked.is_some() {
+                            if self.store.append_grant_event(&event).await.is_err() {
+                                self.metrics.record_audit_write_failure("grant_event");
+                            }
+                            if self.store.append_audit(&audit).await.is_err() {
+                                self.metrics.record_audit_write_failure("audit");
+                            }
                         }
+                        revoked
                     }
-                    revoked
-                }
-            };
-            let Some(grant) = revoked else {
-                // Another path revoked this grant first and wrote its tombstones, or a retry
-                // repeated a committed statement. That path never removes labels, so remove
-                // them here. Do not count the grant and write no event or audit.
-                for key in self.label_keys_for_grant(&listed) {
+                };
+                let Some(grant) = revoked else {
+                    // Another path revoked this grant first and wrote its tombstones, or a retry
+                    // repeated a committed statement. That path never removes labels, so remove
+                    // them here. Do not count the grant and write no event or audit.
+                    for key in self.label_keys_for_grant(listed) {
+                        labels_to_remove.insert(key);
+                    }
+                    continue;
+                };
+                for key in self.label_keys_for_grant(&grant) {
                     labels_to_remove.insert(key);
                 }
-                continue;
-            };
-            for key in self.label_keys_for_grant(&grant) {
-                labels_to_remove.insert(key);
+                self.metrics.record_grant(kind.as_str(), "revoke");
+                revoked_count += 1;
             }
-            self.metrics.record_grant(kind.as_str(), "revoke");
-            revoked_count += 1;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = loop_result {
+            // The failed grant and every grant after it can still be active. Keep their labels,
+            // even when an earlier grant shares the same label key.
+            let mut keep = still_needed_labels.clone();
+            for pending in to_revoke.iter().skip(started.saturating_sub(1)) {
+                keep.extend(self.label_keys_for_grant(pending));
+            }
+            // A later grant failed. The earlier grants stay revoked and a retry will not list
+            // them again, so remove their labels now, best effort. Return the error so the
+            // caller retries the rest.
+            for label_key in labels_to_remove {
+                if !keep.contains(&label_key) {
+                    if let Err(label_err) = self
+                        .cfg
+                        .pod_labeler
+                        .remove_access_label(
+                            namespace,
+                            &peer.pod_uid,
+                            peer.pod_name.as_deref(),
+                            &label_key,
+                        )
+                        .await
+                    {
+                        // The crate has no logging framework: use stderr, as spool.rs does.
+                        eprintln!(
+                            "warning: label removal failed after a failed revoke_access \
+                             (label {label_key}): {label_err}"
+                        );
+                    }
+                }
+            }
+            return Err(err);
         }
 
         for label_key in labels_to_remove {
