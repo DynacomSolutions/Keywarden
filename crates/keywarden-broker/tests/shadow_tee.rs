@@ -93,6 +93,7 @@ slow_store_impl! {
         list_active_grants_for_pod(pod: &str, now: OffsetDateTime) -> Result<Vec<keywarden_broker::store::GrantRecord>, keywarden_broker::BrokerError>;
         count_active_grants_by_kind(now: OffsetDateTime) -> Result<Vec<(keywarden_broker::store::GrantKind, u64)>, keywarden_broker::BrokerError>;
         mark_grants_revoked(pod: &str, session: Option<&str>, at: OffsetDateTime) -> Result<Vec<keywarden_broker::store::GrantRecord>, keywarden_broker::BrokerError>;
+        revoke_grant(grant_id: &str, pod: &str, at: OffsetDateTime, reason: &str, event: Option<&keywarden_broker::store::NewGrantEvent>, audit: Option<&keywarden_broker::store::NewAuditRecord>) -> Result<Option<keywarden_broker::store::GrantRecord>, keywarden_broker::BrokerError>;
         append_grant_event(event: &keywarden_broker::store::NewGrantEvent) -> Result<keywarden_broker::store::GrantEvent, keywarden_broker::BrokerError>;
         list_grant_events(grant_id: &str) -> Result<Vec<keywarden_broker::store::GrantEvent>, keywarden_broker::BrokerError>;
         record_revocation(revocation: &keywarden_broker::store::NewRevocation) -> Result<keywarden_broker::store::RevocationRecord, keywarden_broker::BrokerError>;

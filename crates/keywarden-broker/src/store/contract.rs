@@ -809,3 +809,111 @@ pub async fn run_concurrent_resign_revoke_check<S: Store + 'static>(
         }
     }
 }
+
+/// `revoke_grant` tombstones every serial stored on the row and never rewrites the serial
+/// list. A re-sign on handle `b` races the revoke on handle `a` (separate connections on
+/// PostgreSQL). Either the re-sign fails with `grant_conflict`, or its serial has a tombstone.
+pub async fn run_revoke_grant_check<S: Store + 'static>(a: Arc<S>, b: Arc<S>, prefix: &str) {
+    let now = OffsetDateTime::now_utc();
+    for i in 0..8u64 {
+        let base = 2000 + i * 10;
+        let grant = GrantRecord {
+            id: format!("{prefix}-rg-grant-{i}"),
+            kind: GrantKind::Ssh,
+            pod: format!("{prefix}-rg-pod-{i}"),
+            session: format!("{prefix}-rg-sess-{i}"),
+            principal: Some("agent-0123456789".to_owned()),
+            key_fingerprint: Some("SHA256:testfp".to_owned()),
+            nodes: vec!["node-a".to_owned()],
+            first_grant_at: now,
+            expires_at: now + Duration::hours(1),
+            state: GrantState::Active,
+            approver: "owner-1".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: vec![base, base + 1],
+            metadata: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        a.insert_grant(&grant).await.expect("insert grant");
+        let mut resigned = grant.clone();
+        resigned.serials.push(base + 2);
+        resigned.updated_at = now + Duration::seconds(1);
+        let writer = Arc::clone(&b);
+        let id = grant.id.clone();
+        let pod = grant.pod.clone();
+        let revoker = Arc::clone(&a);
+        let ev = NewGrantEvent {
+            grant_id: grant.id.clone(),
+            event_type: "revoke".to_owned(),
+            actor: "contract".to_owned(),
+            details: json!({}),
+            created_at: now + Duration::seconds(2),
+        };
+        let repeat_ev = ev.clone();
+        // A different pod must not revoke the grant.
+        assert!(a
+            .revoke_grant(&id, "other-pod", now, "wrong pod", Some(&ev), None)
+            .await
+            .expect("wrong pod revoke")
+            .is_none());
+        let (write, revoked) = tokio::join!(
+            tokio::spawn(async move { writer.update_grant(&resigned).await }),
+            tokio::spawn(async move {
+                revoker
+                    .revoke_grant(
+                        &id,
+                        &pod,
+                        now + Duration::seconds(2),
+                        "contract",
+                        Some(&ev),
+                        None,
+                    )
+                    .await
+            }),
+        );
+        let write = write.expect("join write");
+        let revoked = revoked.expect("join revoke").expect("revoke succeeds");
+        let revoked = revoked.expect("the grant was active");
+        assert_eq!(revoked.state, GrantState::Revoked);
+        let recs = a.list_revocations_after(0).await.expect("list revocations");
+        let has = |serial: u64| {
+            recs.iter()
+                .any(|r| r.grant_id == grant.id && r.serial == Some(serial))
+        };
+        assert!(has(base) && has(base + 1), "stored serials need tombstones");
+        assert!(
+            write.is_err() || has(base + 2),
+            "re-signed serial {} has no tombstone",
+            base + 2
+        );
+        // The revoke is idempotent and a second call finds no active grant.
+        assert!(a
+            .revoke_grant(
+                &grant.id,
+                &grant.pod,
+                now + Duration::seconds(3),
+                "again",
+                Some(&repeat_ev),
+                None,
+            )
+            .await
+            .expect("repeat revoke")
+            .is_none());
+        assert_eq!(
+            a.list_grant_events(&grant.id).await.expect("events").len(),
+            1,
+            "only the revoke that landed writes its event"
+        );
+        // A stale writer must not bring the grant back or replace the serial list.
+        let mut stale = grant.clone();
+        stale.serials = vec![base];
+        stale.updated_at = now + Duration::seconds(4);
+        assert!(b.update_grant(&stale).await.is_err(), "stale write refused");
+    }
+    assert!(a
+        .revoke_grant("missing-grant", "no-pod", now, "none", None, None)
+        .await
+        .expect("missing grant")
+        .is_none());
+}

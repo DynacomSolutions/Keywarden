@@ -450,6 +450,24 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         write_grant_change_stepwise(self, change).await
     }
 
+    /// Revokes one active grant by ID and pod and tombstones every serial stored on its row.
+    ///
+    /// The serial list is read under the row lock, so a racing re-sign serial is covered.
+    /// The write never replaces the stored serial list. Each tombstone has the stable ID
+    /// `grant:<grant id>:<serial>` and carries the nodes of the row. Returns the revoked row,
+    /// or `None` when the grant is missing or no longer active. A driver must apply the state
+    /// change, the tombstones and the optional event and audit rows in one transaction. The
+    /// event and audit rows are written only when this call revokes the grant.
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        pod: &str,
+        at: OffsetDateTime,
+        reason: &str,
+        event: Option<&NewGrantEvent>,
+        audit: Option<&NewAuditRecord>,
+    ) -> Result<Option<GrantRecord>, BrokerError>;
+
     /// Marks active grants revoked and records a revocation tombstone.
     ///
     /// Drivers should override this to apply both parts in one transaction. Idempotent per

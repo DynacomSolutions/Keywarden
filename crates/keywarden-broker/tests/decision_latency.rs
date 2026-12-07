@@ -215,6 +215,43 @@ macro_rules! counted_store_impl {
         self.inner.write_grant_change(change).await
     }
 
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        pod: &str,
+        at: OffsetDateTime,
+        reason: &str,
+        event: Option<&NewGrantEvent>,
+        audit: Option<&NewAuditRecord>,
+    ) -> Result<Option<GrantRecord>, BrokerError> {
+        if !self.native {
+            // A driver without a native path pays one call for each part.
+            self.hit("update_grant").await;
+            if event.is_some() {
+                self.hit("append_grant_event").await;
+            }
+            if audit.is_some() {
+                self.hit("append_audit").await;
+            }
+        } else {
+            self.hit("revoke_grant").await;
+        }
+        // The injected failures hit the combined write only, not the plain revoke.
+        if event.is_some() || audit.is_some() {
+            match self.fail_grant_change.load(Ordering::Acquire) {
+                1 => return Err(BrokerError::Store("injected grant change failure".into())),
+                2 => return Err(BrokerError::StoreUnavailable("injected outage".into())),
+                _ => {}
+            }
+            if self.fail_audit.load(Ordering::Acquire) {
+                return Err(BrokerError::Store("injected audit failure".into()));
+            }
+        }
+        self.inner
+            .revoke_grant(grant_id, pod, at, reason, event, audit)
+            .await
+    }
+
     async fn apply_revocation(
         &self,
         pod: &str,

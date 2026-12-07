@@ -1068,6 +1068,99 @@ impl Store for PostgresStore {
         .await
     }
 
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        pod: &str,
+        at: OffsetDateTime,
+        reason: &str,
+        event: Option<&NewGrantEvent>,
+        audit: Option<&NewAuditRecord>,
+    ) -> Result<Option<GrantRecord>, BrokerError> {
+        // One statement: revoke the row if it is still active, tombstone every serial on it
+        // and write the optional event and audit rows. `RETURNING` reads the row after any
+        // lock wait, so a racing re-sign serial is included. The serial list is never written.
+        // The advisory lock comes first and gates `upd`, so it is taken before the grant row
+        // lock. `apply_revocation` uses the same order, so the two never deadlock. Every form
+        // of this statement (with or without event and audit) shares this prefix.
+        let mut sql = String::from(
+            concat!("WITH ", revocation_order_lock_cte!(), ", \
+             upd AS ( \
+               UPDATE \"grant\" SET state = 'revoked', updated_at = $2 \
+               WHERE id = $1 AND pod = $4 AND state = 'active' \
+                 AND EXISTS (SELECT 1 FROM lk) RETURNING *), \
+             ins AS ( \
+               INSERT INTO revocation \
+               (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+               SELECT 'grant:' || u.id || ':' || s, s, u.id, u.pod, u.nodes, $3::text, $2::timestamptz \
+               FROM upd u CROSS JOIN LATERAL unnest(u.serials) AS s \
+               ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1)"),
+        );
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            vec![&grant_id, &at, &reason, &pod];
+        if let Some(event) = event {
+            let n = params.len();
+            sql.push_str(&format!(
+                ", e AS (INSERT INTO grant_event \
+                 (grant_id, event_type, actor, details, created_at) \
+                 SELECT ${}::text, ${}::text, ${}::text, ${}::jsonb, ${}::timestamptz \
+                 WHERE EXISTS (SELECT 1 FROM upd) RETURNING 1)",
+                n + 1,
+                n + 2,
+                n + 3,
+                n + 4,
+                n + 5
+            ));
+            params.extend_from_slice(&[
+                &event.grant_id,
+                &event.event_type,
+                &event.actor,
+                &event.details,
+                &event.created_at,
+            ]);
+        }
+        if let Some(audit) = audit {
+            let n = params.len();
+            sql.push_str(&format!(
+                ", a AS (INSERT INTO audit \
+                 (kind, action, pod, session, issuer, approver, result, details, created_at) \
+                 SELECT ${}::text, ${}::text, ${}::text, ${}::text, ${}::text, ${}::text, \
+                        ${}::text, ${}::jsonb, ${}::timestamptz \
+                 WHERE EXISTS (SELECT 1 FROM upd) RETURNING 1)",
+                n + 1,
+                n + 2,
+                n + 3,
+                n + 4,
+                n + 5,
+                n + 6,
+                n + 7,
+                n + 8,
+                n + 9
+            ));
+            params.extend_from_slice(&[
+                &audit.kind,
+                &audit.action,
+                &audit.pod,
+                &audit.session,
+                &audit.issuer,
+                &audit.approver,
+                &audit.result,
+                &audit.details,
+                &audit.created_at,
+            ]);
+        }
+        sql.push_str(" SELECT * FROM upd");
+        let (sql, params) = (&sql, &params);
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(sql.as_str(), params)
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.first().map(row_to_grant).transpose()
+        })
+        .await
+    }
+
     async fn apply_revocation(
         &self,
         pod: &str,
