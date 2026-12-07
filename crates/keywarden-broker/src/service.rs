@@ -969,6 +969,8 @@ impl BrokerService {
         })?;
         let spool_depth = self.spool.depth().unwrap_or(0);
         self.metrics.set_revoke_spool_depth(spool_depth);
+        self.metrics
+            .set_spool_quarantined(self.spool.quarantined_total());
 
         let active_grants = grants
             .into_iter()
@@ -3022,7 +3024,10 @@ impl BrokerService {
 
         // Include any locally spooled tombstones not yet flushed to PostgreSQL
         // so the local node applies revocations even while PostgreSQL is down.
-        if let Ok(pending) = self.spool.list() {
+        let spooled = self.spool.list();
+        self.metrics
+            .set_spool_quarantined(self.spool.quarantined_total());
+        if let Ok(pending) = spooled {
             for (_, item) in pending {
                 let already_present = records
                     .iter()

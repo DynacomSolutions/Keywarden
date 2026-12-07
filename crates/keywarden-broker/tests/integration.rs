@@ -297,18 +297,31 @@ async fn postgres_store_contract_suite_when_env_configured() {
     let second = Arc::new(
         PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("second pg handle"),
     );
-    run_concurrent_resign_revoke_check(
-        Arc::new(PostgresStore::new(PostgresConfig::without_tls(dsn)).expect("first pg handle")),
-        second,
-        &format!("{prefix}-rs"),
-    )
-    .await;
+    let first =
+        Arc::new(PostgresStore::new(PostgresConfig::without_tls(dsn)).expect("first pg handle"));
+    for via_change in [false, true] {
+        run_concurrent_resign_revoke_check(
+            Arc::clone(&first),
+            Arc::clone(&second),
+            &format!("{prefix}-rs"),
+            via_change,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
 async fn in_memory_store_keeps_every_resigned_serial_for_revoke() {
     let store = Arc::new(InMemoryStore::new());
-    run_concurrent_resign_revoke_check(Arc::clone(&store), store, "mem-rs").await;
+    for via_change in [false, true] {
+        run_concurrent_resign_revoke_check(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            "mem-rs",
+            via_change,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

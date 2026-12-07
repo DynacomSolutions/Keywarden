@@ -6,6 +6,7 @@ use keywarden_token::SpendOutcome;
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
+use crate::error::BrokerError;
 use crate::store::{
     GrantChange, GrantKind, GrantRecord, GrantState, GrantWrite, NewAuditRecord, NewGrantEvent,
     NewRevocation, NodeAttestationRecord, Store,
@@ -720,14 +721,36 @@ where
     }
 }
 
+async fn resign<S: Store + ?Sized>(
+    store: &S,
+    grant: &GrantRecord,
+    via_change: bool,
+) -> Result<(), BrokerError> {
+    if via_change {
+        store
+            .write_grant_change(&GrantChange {
+                write: GrantWrite::Update,
+                grant: grant.clone(),
+                event: None,
+                audit: None,
+            })
+            .await
+    } else {
+        store.update_grant(grant).await
+    }
+}
+
 /// Two handles to one store re-sign the same grant at the same time, then a revoke runs.
 /// Every serial a re-sign returned to a client must end up tombstoned. `a` and `b` must be
 /// separate handles (separate connections on PostgreSQL) so the row lock really waits.
+/// With `via_change` the two re-signs use `write_grant_change` instead of `update_grant`.
 pub async fn run_concurrent_resign_revoke_check<S: Store + 'static>(
     a: Arc<S>,
     b: Arc<S>,
     prefix: &str,
+    via_change: bool,
 ) {
+    let prefix = &format!("{prefix}{}", if via_change { "-chg" } else { "" });
     let now = OffsetDateTime::now_utc();
     for i in 0..8u64 {
         let base = 1000 + i * 10;
@@ -759,8 +782,8 @@ pub async fn run_concurrent_resign_revoke_check<S: Store + 'static>(
         two.updated_at = now + Duration::seconds(1);
         let (wa, wb) = (Arc::clone(&a), Arc::clone(&b));
         let (r1, r2) = tokio::join!(
-            tokio::spawn(async move { wa.update_grant(&one).await }),
-            tokio::spawn(async move { wb.update_grant(&two).await }),
+            tokio::spawn(async move { resign(&*wa, &one, via_change).await }),
+            tokio::spawn(async move { resign(&*wb, &two, via_change).await }),
         );
         r1.expect("join one").expect("re-sign one lands");
         r2.expect("join two").expect("re-sign two lands");
