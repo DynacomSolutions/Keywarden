@@ -966,17 +966,32 @@ async fn broker_with_kube_pod_labeler_patches_and_removes_individual_labels() {
     assert_eq!(recorded[0].0, "/api/v1/namespaces/agents/pods/worker-0");
     assert_eq!(
         recorded[0].1,
-        json!({"metadata": {"labels": {"keywarden.io/access-metrics-app": "granted"}}})
+        json!({
+            "metadata": {
+                "uid": "12345678-90ab-cdef-1234-567890abcdef",
+                "labels": {"keywarden.io/access-metrics-app": "granted"}
+            }
+        })
     );
     assert_eq!(recorded[1].0, "/api/v1/namespaces/agents/pods/worker-0");
     assert_eq!(
         recorded[1].1,
-        json!({"metadata": {"labels": {"keywarden.io/access-metrics-db": "granted"}}})
+        json!({
+            "metadata": {
+                "uid": "12345678-90ab-cdef-1234-567890abcdef",
+                "labels": {"keywarden.io/access-metrics-db": "granted"}
+            }
+        })
     );
     assert_eq!(recorded[2].0, "/api/v1/namespaces/agents/pods/worker-0");
     assert_eq!(
         recorded[2].1,
-        json!({"metadata": {"labels": {"keywarden.io/access-metrics-app": null}}})
+        json!({
+            "metadata": {
+                "uid": "12345678-90ab-cdef-1234-567890abcdef",
+                "labels": {"keywarden.io/access-metrics-app": null}
+            }
+        })
     );
 }
 

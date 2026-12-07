@@ -905,6 +905,40 @@ where
             }
         });
 
+        // Background stale pod label sweep. Delay the first tick so startup is never slowed down,
+        // and pass shutdown so the sweep stops cleanly between grants.
+        const LABEL_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+        const LABEL_SWEEP_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+        let sweep_svc = Arc::clone(&service);
+        let mut sweep_rx = shutdown_rx.clone();
+        let mut sweep_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + LABEL_SWEEP_INTERVAL,
+                LABEL_SWEEP_INTERVAL,
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = sweep_rx.changed() => {
+                        if *sweep_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *sweep_rx.borrow() {
+                            break;
+                        }
+                        let _ = sweep_svc
+                            .sweep_stale_labels_with_shutdown(sweep_rx.clone())
+                            .await;
+                        if *sweep_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         // Graceful SIGTERM / SIGINT handler.
         let sig_ready = Arc::clone(&ready);
         let sig_tx = shutdown_tx.clone();
@@ -929,6 +963,13 @@ where
         );
         let _ = shutdown_tx.send(true);
         let _ = flush_handle.await;
+        if tokio::time::timeout(LABEL_SWEEP_SHUTDOWN_GRACE, &mut sweep_handle)
+            .await
+            .is_err()
+        {
+            eprintln!("warning: label sweep did not stop within shutdown grace; aborting");
+            sweep_handle.abort();
+        }
 
         agent_res.map_err(|e| e.to_string())?;
         node_res.map_err(|e| e.to_string())?;

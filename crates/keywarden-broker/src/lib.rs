@@ -57,7 +57,7 @@ pub use store::{
     apply_revocation_stepwise, get_node_attestations_stepwise, retry_on_unavailable,
     write_grant_change_stepwise, AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord,
     GrantState, GrantWrite, NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord,
-    RevocationRecord, Store, INIT_MIGRATION_SQL,
+    RevocationRecord, Store, INIT_MIGRATION_SQL, LABEL_SWEEP_INDEX_MIGRATION_SQL, MIGRATIONS_SQL,
 };
 
 pub(crate) mod rfc3339_utc {

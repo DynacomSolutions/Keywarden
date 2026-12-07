@@ -719,6 +719,101 @@ where
             assert_eq!(err.code(), "grant_conflict", "{err}");
         }
     }
+
+    // 10. `list_ended_label_grants` respects `[since ..= now]`, `after_id` pagination,
+    // `limit`, and filters to label-bearing grants only.
+    let sweep_now = now + Duration::hours(12);
+    let sweep_since = sweep_now - Duration::hours(6);
+    let mk_sweep_grant = |suffix: &str,
+                          kind: GrantKind,
+                          state: GrantState,
+                          expires_at: OffsetDateTime,
+                          updated_at: OffsetDateTime,
+                          metadata: serde_json::Value| GrantRecord {
+        id: format!("{prefix}-sweep-{suffix}"),
+        kind,
+        pod: format!("{prefix}-sweep-pod-{suffix}"),
+        session: "app".to_owned(),
+        principal: None,
+        key_fingerprint: None,
+        nodes: vec!["app".to_owned()],
+        first_grant_at: sweep_since - Duration::days(1),
+        expires_at,
+        state,
+        approver: "auto".to_owned(),
+        issuer: "broker".to_owned(),
+        serials: Vec::new(),
+        metadata,
+        created_at: sweep_since - Duration::days(1),
+        updated_at,
+    };
+    let g_at_since = mk_sweep_grant(
+        "01-at-since",
+        GrantKind::MetricsScrape,
+        GrantState::Active,
+        sweep_since,
+        sweep_since,
+        json!({"label_key": "keywarden.io/access-metrics-app", "namespace": "agents", "pod_name": "w"}),
+    );
+    let g_at_now = mk_sweep_grant(
+        "02-at-now",
+        GrantKind::MetricsScrape,
+        GrantState::Active,
+        sweep_now,
+        sweep_now,
+        json!({"label_key": "keywarden.io/access-metrics-app", "namespace": "agents", "pod_name": "w"}),
+    );
+    let g_old = mk_sweep_grant(
+        "03-too-old",
+        GrantKind::MetricsScrape,
+        GrantState::Revoked,
+        sweep_since - Duration::seconds(1),
+        sweep_since - Duration::seconds(1),
+        json!({"label_key": "keywarden.io/access-metrics-app", "namespace": "agents", "pod_name": "w"}),
+    );
+    let g_no_label = mk_sweep_grant(
+        "04-ssh-no-label",
+        GrantKind::Ssh,
+        GrantState::Revoked,
+        sweep_now,
+        sweep_now,
+        json!({}),
+    );
+    let g_still_active = mk_sweep_grant(
+        "05-still-active",
+        GrantKind::MetricsScrape,
+        GrantState::Active,
+        sweep_now + Duration::minutes(5),
+        sweep_now,
+        json!({"label_key": "keywarden.io/access-metrics-app", "namespace": "agents", "pod_name": "w"}),
+    );
+    for rec in [&g_at_since, &g_at_now, &g_old, &g_no_label, &g_still_active] {
+        store
+            .insert_grant(rec)
+            .await
+            .expect("insert sweep contract grant");
+    }
+    let after_before = format!("{prefix}-sweep-00");
+    let listed = store
+        .list_ended_label_grants(sweep_now, sweep_since, &after_before, 10)
+        .await
+        .expect("list_ended_label_grants");
+    let own: Vec<&str> = listed
+        .iter()
+        .filter(|g| g.id.starts_with(&format!("{prefix}-sweep-")))
+        .map(|g| g.id.as_str())
+        .collect();
+    assert_eq!(
+        own,
+        vec![g_at_since.id.as_str(), g_at_now.id.as_str()],
+        "must include [since ..= now] boundaries and exclude old, active, and non-label grants"
+    );
+    let page2 = store
+        .list_ended_label_grants(sweep_now, sweep_since, &g_at_since.id, 1)
+        .await
+        .expect("list_ended_label_grants page 2");
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].id, g_at_now.id);
 }
 
 async fn resign<S: Store + ?Sized>(
