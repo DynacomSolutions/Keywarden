@@ -6,7 +6,7 @@ use std::time::Duration as StdDuration;
 
 use ed25519_dalek::SigningKey;
 use keywarden_broker::store::contract::{
-    run_concurrent_resign_revoke_check, run_store_contract_suite,
+    run_concurrent_resign_revoke_check, run_revoke_grant_check, run_store_contract_suite,
 };
 use keywarden_broker::{
     retry_on_unavailable, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
@@ -308,6 +308,13 @@ async fn postgres_store_contract_suite_when_env_configured() {
         )
         .await;
     }
+    run_revoke_grant_check(first, second, &format!("{prefix}-rg")).await;
+}
+
+#[tokio::test]
+async fn in_memory_store_revoke_grant_tombstones_every_serial() {
+    let store = Arc::new(InMemoryStore::new());
+    run_revoke_grant_check(Arc::clone(&store), store, "mem-rg").await;
 }
 
 #[tokio::test]
@@ -1112,6 +1119,19 @@ impl Store for HangingStore {
         self.gate().await;
         self.check_revoke_writes()?;
         self.inner.mark_grants_revoked(pod, session, at).await
+    }
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        at: OffsetDateTime,
+        reason: &str,
+        event: Option<&NewGrantEvent>,
+        audit: Option<&NewAuditRecord>,
+    ) -> Result<Option<GrantRecord>, BrokerError> {
+        self.gate().await;
+        self.inner
+            .revoke_grant(grant_id, at, reason, event, audit)
+            .await
     }
     async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError> {
         self.gate().await;

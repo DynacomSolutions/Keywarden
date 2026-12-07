@@ -904,3 +904,85 @@ async fn broker_with_kube_pod_labeler_patches_and_removes_individual_labels() {
         json!({"metadata": {"labels": {"keywarden.io/access-metrics-app": null}}})
     );
 }
+
+#[tokio::test]
+async fn revoke_access_ssh_tombstones_every_serial_stored_on_the_grant() {
+    let env = TestBroker::build(|_| {});
+    let now = env.now();
+    let grant = keywarden_broker::store::GrantRecord {
+        id: "ssh-grant-1".to_owned(),
+        kind: GrantKind::Ssh,
+        pod: "pod-1".to_owned(),
+        session: "sess-1".to_owned(),
+        principal: Some("agent-0123456789".to_owned()),
+        key_fingerprint: Some("SHA256:testfp".to_owned()),
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::hours(1),
+        state: GrantState::Active,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![11, 12, 13],
+        metadata: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    env.store.insert_grant(&grant).await.expect("insert grant");
+
+    let res = env
+        .service
+        .revoke_access(
+            test_peer("pod-1", "agents"),
+            RevokeAccessRequest {
+                kind: "ssh".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke ssh access");
+    assert_eq!(res.revoked_count, 1);
+
+    let stored = env
+        .store
+        .list_active_grants_for_pod("pod-1", now)
+        .await
+        .expect("list");
+    assert!(stored.is_empty(), "the grant is no longer active");
+    let recs = env
+        .store
+        .list_revocations_after(0)
+        .await
+        .expect("revocations");
+    for serial in [11, 12, 13] {
+        assert!(
+            recs.iter()
+                .any(|r| r.grant_id == "ssh-grant-1" && r.serial == Some(serial)),
+            "serial {serial} has no tombstone"
+        );
+    }
+    assert!(recs.iter().all(|r| r.nodes == vec!["node-a".to_owned()]));
+
+    // A second revoke finds no active grant and adds no tombstone.
+    let again = env
+        .service
+        .revoke_access(
+            test_peer("pod-1", "agents"),
+            RevokeAccessRequest {
+                kind: "ssh".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("repeat revoke");
+    assert_eq!(again.revoked_count, 0);
+    assert_eq!(
+        env.store
+            .list_revocations_after(0)
+            .await
+            .expect("again")
+            .len(),
+        recs.len()
+    );
+}

@@ -479,6 +479,73 @@ impl Store for InMemoryStore {
         res
     }
 
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        at: OffsetDateTime,
+        reason: &str,
+        event: Option<&NewGrantEvent>,
+        audit: Option<&NewAuditRecord>,
+    ) -> Result<Option<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let mut g = self.lock();
+        let revoked = match g.grants.get_mut(grant_id) {
+            Some(rec) if rec.state == GrantState::Active => {
+                rec.state = GrantState::Revoked;
+                rec.updated_at = at;
+                rec.clone()
+            }
+            _ => return Ok(None),
+        };
+        for serial in &revoked.serials {
+            let tid = Some(format!("grant:{}:{serial}", revoked.id));
+            if g.revocations.iter().any(|r| r.tombstone_id == tid) {
+                continue;
+            }
+            g.next_revocation_id += 1;
+            let id = g.next_revocation_id;
+            g.revocations.push(RevocationRecord {
+                id,
+                tombstone_id: tid,
+                serial: Some(*serial),
+                grant_id: revoked.id.clone(),
+                pod: revoked.pod.clone(),
+                nodes: revoked.nodes.clone(),
+                reason: reason.to_owned(),
+                created_at: at,
+            });
+        }
+        if let Some(event) = event {
+            g.next_event_id += 1;
+            let id = g.next_event_id;
+            g.grant_events.push(GrantEvent {
+                id,
+                grant_id: event.grant_id.clone(),
+                event_type: event.event_type.clone(),
+                actor: event.actor.clone(),
+                details: event.details.clone(),
+                created_at: event.created_at,
+            });
+        }
+        if let Some(audit) = audit {
+            g.next_audit_id += 1;
+            let id = g.next_audit_id;
+            g.audits.push(AuditRecord {
+                id,
+                kind: audit.kind.clone(),
+                action: audit.action.clone(),
+                pod: audit.pod.clone(),
+                session: audit.session.clone(),
+                issuer: audit.issuer.clone(),
+                approver: audit.approver.clone(),
+                result: audit.result.clone(),
+                details: audit.details.clone(),
+                created_at: audit.created_at,
+            });
+        }
+        Ok(Some(revoked))
+    }
+
     async fn apply_revocation(
         &self,
         pod: &str,
