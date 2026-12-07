@@ -38,6 +38,8 @@ const MAX_CONNS: usize = 128;
 /// Maximum concurrent agent connections per pod UID, inside the global limit.
 pub const MAX_CONNS_PER_POD: usize = 8;
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Time without a new connection before a shut down agent server drops its listener.
+const SHUTDOWN_QUIET_PERIOD: Duration = Duration::from_millis(100);
 static LINK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Counts active agent connections per pod UID.
@@ -330,18 +332,31 @@ impl AgentServer {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
         let pod_limiter = PodConnLimiter::new(MAX_CONNS_PER_POD);
 
+        // After shutdown fires the server keeps accepting until no connection arrives for
+        // `SHUTDOWN_QUIET_PERIOD`. A client can resolve the stable symlink to this socket
+        // just before the rollout renames it. Its `connect(2)` then waits in the kernel
+        // accept queue. Dropping the listener with that connection queued resets it.
+        let mut quiet_deadline: Option<tokio::time::Instant> = None;
+
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
+                _ = shutdown.changed(), if quiet_deadline.is_none() => {
                     if *shutdown.borrow() {
                         self.ready.store(false, Ordering::Release);
-                        break;
+                        quiet_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD);
                     }
+                }
+                _ = tokio::time::sleep_until(quiet_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if quiet_deadline.is_some() => {
+                    break;
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
+                            if quiet_deadline.is_some() {
+                                quiet_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD);
+                            }
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                                 // Bounded write in its own task so a slow peer cannot stall accept.
                                 tasks.spawn(async move {

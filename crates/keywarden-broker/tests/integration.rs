@@ -802,6 +802,65 @@ async fn atomic_symlink_rollout_has_zero_connect_errors() {
     new_task.await.expect("new join").expect("new clean");
 }
 
+/// A client that connected through the old socket just before the rollout swap waits in
+/// the kernel accept queue. Shutdown of the old server must still answer it.
+#[tokio::test]
+async fn shutdown_answers_connections_already_queued_in_accept_backlog() {
+    let deployment_id = "backlog-deploy";
+    let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+    let work = TempDir::new().expect("backlog tempdir");
+    let sock_dir = work.path().join("s");
+    let store = Arc::new(InMemoryStore::new());
+    let cfg = BrokerConfig::new(
+        deployment_id,
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let svc = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::clone(&store) as Arc<dyn Store>,
+            SignerClient::new(&signer.socket_path, current_uid()),
+            RevokeSpool::open(work.path().join("sp")).expect("spool"),
+        )
+        .expect("svc"),
+    );
+
+    for round in 0..20 {
+        let server = AgentServer::bind(
+            &AgentServerConfig::new(&sock_dir, format!("pod-{round}")),
+            Arc::clone(&svc),
+            StaticPeerIdentityResolver::new("caller-pod").into_arc(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("bind");
+        let sock = server.pod_socket_path().to_path_buf();
+        // The server does not accept yet: these connections wait in the backlog.
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(UnixStream::connect(&sock).await.expect("connect queued"));
+        }
+        let (tx, rx) = watch::channel(false);
+        let _ = tx.send(true);
+        let task = tokio::spawn(server.serve(rx));
+        for (i, mut stream) in clients.into_iter().enumerate() {
+            let mut bytes = serde_json::to_vec(&AgentRequest::Healthz).expect("encode");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.expect("write queued");
+            let mut line = String::new();
+            BufReader::new(stream)
+                .read_line(&mut line)
+                .await
+                .unwrap_or_else(|e| panic!("round {round} client {i} reset: {e}"));
+            match serde_json::from_str(line.trim()).expect("decode") {
+                AgentResponse::Healthz { ok: true, .. } => {}
+                other => panic!("round {round} client {i}: {other:?}"),
+            }
+        }
+        task.await.expect("join").expect("clean");
+    }
+}
+
 #[tokio::test]
 async fn shadow_compare_detects_mismatches_without_signing_or_spending_real_nonce() {
     let deployment_id = "shadow-deploy";
