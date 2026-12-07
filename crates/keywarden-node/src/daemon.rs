@@ -392,6 +392,27 @@ pub fn sync_revocations_once(
             let mut affected_users = BTreeSet::new();
 
             for entry in entries {
+                if entry.id == 0 {
+                    // The broker sends a spooled revoke that has no store id yet with id 0.
+                    // Apply it by serial. Do not move the cursor. Skip a serial that is
+                    // already revoked, so each poll does not repeat the work.
+                    match entry.serial {
+                        Some(serial) if state.revoked_serials.insert(serial) => {
+                            newly_revoked_serials.insert(serial);
+                            applied_count += 1;
+                            if let Some(user) = entry.user {
+                                if is_valid_user(&user) {
+                                    affected_users.insert(user);
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            eprintln!("keywarden-node: spooled revocation has no serial, skipping")
+                        }
+                    }
+                    continue;
+                }
                 if entry.id <= state.last_revocation_id {
                     continue;
                 }
