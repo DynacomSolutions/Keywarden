@@ -29,6 +29,8 @@ struct Inner {
     revokes_total: BTreeMap<String, u64>,
     /// Current local revoke spool depth.
     revoke_spool_depth: u64,
+    /// Spool files moved aside as unreadable.
+    spool_quarantined: u64,
     /// Latest attestation age in seconds per node.
     node_attestation_age_seconds: BTreeMap<String, f64>,
     /// Latest tombstone lag in seconds per node.
@@ -114,6 +116,11 @@ impl BrokerMetrics {
             .revokes_total
             .entry(result.to_owned())
             .or_insert(0) += 1;
+    }
+
+    /// Sets `keywarden_revoke_spool_quarantined_total` to the spool's running count.
+    pub fn set_spool_quarantined(&self, total: u64) {
+        self.lock().spool_quarantined = total;
     }
 
     /// Sets `keywarden_revoke_spool_depth`.
@@ -309,6 +316,13 @@ impl BrokerMetrics {
             o,
             "# HELP {m} Pending revocations waiting in the local spool.\n# TYPE {m} gauge\n{m} {}",
             g.revoke_spool_depth
+        );
+
+        let m = "keywarden_revoke_spool_quarantined_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Unreadable spool files moved aside to a .corrupt name.\n# TYPE {m} counter\n{m} {}",
+            g.spool_quarantined
         );
 
         let m = "keywarden_node_attestation_age_seconds";
