@@ -131,6 +131,22 @@ fn check_update_allowed(g: &Inner, grant: &GrantRecord) -> Result<(), BrokerErro
     }
 }
 
+/// Returns `grant` with the serials already stored on the row added first, so an update never
+/// drops a serial that a concurrent re-sign wrote (the Postgres store does the same in SQL).
+fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
+    let mut merged = grant.clone();
+    if let Some(stored) = g.grants.get(&grant.id) {
+        let mut serials = stored.serials.clone();
+        for s in &grant.serials {
+            if !serials.contains(s) {
+                serials.push(*s);
+            }
+        }
+        merged.serials = serials;
+    }
+    merged
+}
+
 /// Applies a [`GrantChange`] to `g`. The caller restores `g` when this returns an error.
 fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerError> {
     let grant = &change.grant;
@@ -145,7 +161,11 @@ fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerE
         }
         GrantWrite::Update => check_update_allowed(g, grant)?,
     }
-    g.grants.insert(grant.id.clone(), grant.clone());
+    let merged = match change.write {
+        GrantWrite::Insert => grant.clone(),
+        GrantWrite::Update => with_stored_serials(g, grant),
+    };
+    g.grants.insert(grant.id.clone(), merged);
     if let Some(ref event) = change.event {
         if !g.grants.contains_key(&event.grant_id) {
             return Err(BrokerError::Store(format!(
@@ -258,7 +278,8 @@ impl Store for InMemoryStore {
         self.check_available()?;
         let mut g = self.lock();
         check_update_allowed(&g, grant)?;
-        g.grants.insert(grant.id.clone(), grant.clone());
+        let merged = with_stored_serials(&g, grant);
+        g.grants.insert(grant.id.clone(), merged);
         Ok(())
     }
 

@@ -529,8 +529,10 @@ impl Store for PostgresStore {
                     .execute(
                         "UPDATE \"grant\" \
                          SET principal = $2, key_fingerprint = $3, nodes = $4, \
-                             expires_at = $5, state = $6, serials = $7, metadata = $8, \
-                             updated_at = $9 \
+                             expires_at = $5, state = $6, \
+                             serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
+                                 WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
+                             metadata = $8, updated_at = $9 \
                          WHERE id = $1 AND (state = 'active' OR $6 = 'revoked')",
                         &[
                             &grant.id,
@@ -911,8 +913,10 @@ impl Store for PostgresStore {
                 sql.push_str(
                     "UPDATE \"grant\" \
                      SET principal = $2, key_fingerprint = $3, nodes = $4, \
-                         expires_at = $5, state = $6, serials = $7, metadata = $8, \
-                         updated_at = $9 \
+                         expires_at = $5, state = $6, \
+                         serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
+                             WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
+                         metadata = $8, updated_at = $9 \
                      WHERE id = $1 AND (state = 'active' OR $6 = 'revoked') \
                      RETURNING 1",
                 );

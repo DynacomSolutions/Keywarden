@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use ed25519_dalek::SigningKey;
-use keywarden_broker::store::contract::run_store_contract_suite;
+use keywarden_broker::store::contract::{
+    run_concurrent_resign_revoke_check, run_store_contract_suite,
+};
 use keywarden_broker::{
     retry_on_unavailable, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
     BrokerConfig, BrokerError, BrokerService, InMemoryStore, MetricsHttpServer, NodeRequest,
@@ -290,6 +292,23 @@ async fn postgres_store_contract_suite_when_env_configured() {
         &prefix,
     )
     .await;
+
+    // Two separate handles (two connections): the row lock really makes one re-sign wait.
+    let second = Arc::new(
+        PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("second pg handle"),
+    );
+    run_concurrent_resign_revoke_check(
+        Arc::new(PostgresStore::new(PostgresConfig::without_tls(dsn)).expect("first pg handle")),
+        second,
+        &format!("{prefix}-rs"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn in_memory_store_keeps_every_resigned_serial_for_revoke() {
+    let store = Arc::new(InMemoryStore::new());
+    run_concurrent_resign_revoke_check(Arc::clone(&store), store, "mem-rs").await;
 }
 
 #[tokio::test]
