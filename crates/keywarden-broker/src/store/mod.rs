@@ -159,6 +159,10 @@ pub struct RevocationRecord {
     pub reason: String,
     #[serde(with = "crate::rfc3339_utc")]
     pub created_at: OffsetDateTime,
+    /// SSH principal of `pod` for a tombstone with no serial. The broker fills it from its own
+    /// record of the pod, never from a request. It is not stored. Nodes use it to end sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 /// New revocation tombstone before database ID assignment.

@@ -2714,3 +2714,28 @@ async fn postgres_revoke_grant_row_lock_timeout_is_retryable_and_never_succeeds(
         .expect("grant still active");
     assert_eq!(after.id, grant.id);
 }
+
+#[tokio::test]
+async fn spooled_pod_tombstone_carries_the_principal_of_the_calling_pod() {
+    let fx = Fixture::new().await;
+    let pod_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let pod_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    // The store refuses revoke writes, so the revoke waits in the spool.
+    fx.store.block_revoke_writes.store(true, Ordering::Release);
+    // Pod B owns nothing: the tombstone has no serial. The request names pod A grants.
+    let resp = fx
+        .service
+        .revoke(peer_for(pod_b), revoke_req(Some("sess-a"), None, None))
+        .await
+        .expect("spooled pod revoke");
+    assert_eq!(resp.spool_depth, 1);
+
+    let revocations = fx.service.list_revocations(0, None).await.expect("list");
+    let rec = revocations
+        .iter()
+        .find(|r| r.id == 0 && r.pod == pod_b)
+        .expect("spooled tombstone");
+    assert_eq!(rec.serial, None);
+    assert_eq!(rec.user, Some(keywarden_token::derive_principal(pod_b)));
+    assert_ne!(rec.user, Some(keywarden_token::derive_principal(pod_a)));
+}

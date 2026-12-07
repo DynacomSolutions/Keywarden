@@ -49,6 +49,22 @@ pub struct RevocationEntry {
     pub serial: Option<u64>,
     #[serde(default)]
     pub user: Option<String>,
+    /// Tombstone id. Only used to log once for each spooled tombstone.
+    #[serde(default)]
+    pub tombstone_id: Option<String>,
+}
+
+/// Logs a spooled tombstone with no usable target once for each tombstone id.
+fn log_spooled_unusable_once(tombstone_id: Option<&str>) {
+    static SEEN: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    let key = tombstone_id.unwrap_or_default().to_owned();
+    let Ok(mut seen) = SEEN.lock() else { return };
+    if seen.len() >= 4096 {
+        seen.clear();
+    }
+    if seen.insert(key) {
+        eprintln!("keywarden-node: spooled revocation has no serial, skipping");
+    }
 }
 
 /// Summary of one revocation sync pass.
@@ -381,8 +397,9 @@ pub fn sync_revocations_once(
     session_runtime: &dyn SessionRuntime,
 ) -> Result<RevocationSyncResult, NodeError> {
     let lock_path = cfg.state_dir.join("revocations.lock");
-    let (applied_count, last_revocation_id, total_serials, affected_users) =
-        with_lock(&lock_path, || {
+    let (applied_count, last_revocation_id, total_serials, affected_users) = with_lock(
+        &lock_path,
+        || {
             let mut state = read_revocation_state(&cfg.state_dir)?;
             let mut entries = broker.list_revocations(state.last_revocation_id)?;
             entries.sort_by_key(|e| e.id);
@@ -396,20 +413,43 @@ pub fn sync_revocations_once(
                     // The broker sends a spooled revoke that has no store id yet with id 0.
                     // Apply it by serial. Do not move the cursor. Skip a serial that is
                     // already revoked, so each poll does not repeat the work.
+                    let user = match entry.user.as_deref() {
+                        Some(u) if is_valid_user(u) => Some(u.to_owned()),
+                        Some(u) if !u.is_empty() => {
+                            eprintln!(
+                                "keywarden-node: ignoring non-agent username '{u}' in spooled revocation"
+                            );
+                            None
+                        }
+                        _ => None,
+                    };
                     match entry.serial {
-                        Some(serial) if state.revoked_serials.insert(serial) => {
-                            newly_revoked_serials.insert(serial);
-                            applied_count += 1;
-                            if let Some(user) = entry.user {
-                                if is_valid_user(&user) {
-                                    affected_users.insert(user);
-                                }
+                        Some(serial) => {
+                            if state.revoked_serials.insert(serial) {
+                                newly_revoked_serials.insert(serial);
+                                applied_count += 1;
                             }
                         }
-                        Some(_) => {}
-                        None => {
-                            eprintln!("keywarden-node: spooled revocation has no serial, skipping")
-                        }
+                        None => match user.as_deref() {
+                            // A pod tombstone with no serial: revoke every serial known
+                            // for the user.
+                            Some(u) => {
+                                if let Ok(records) = list_user_records(cfg) {
+                                    for rec in records.iter().filter(|r| r.user == u) {
+                                        if let Ok(serial) = rec.serial.parse::<u64>() {
+                                            if state.revoked_serials.insert(serial) {
+                                                newly_revoked_serials.insert(serial);
+                                                applied_count += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            None => log_spooled_unusable_once(entry.tombstone_id.as_deref()),
+                        },
+                    }
+                    if let Some(user) = user {
+                        affected_users.insert(user);
                     }
                     continue;
                 }
@@ -466,7 +506,8 @@ pub fn sync_revocations_once(
                 state.revoked_serials.len(),
                 affected_users,
             ))
-        })?;
+        },
+    )?;
 
     let mut terminated_users = Vec::new();
     let mut total_ended = 0u64;

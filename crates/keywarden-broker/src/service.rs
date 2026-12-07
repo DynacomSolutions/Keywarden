@@ -3064,8 +3064,17 @@ impl BrokerService {
                         nodes: item.nodes,
                         reason: item.reason,
                         created_at: item.created_at,
+                        user: None,
                     });
                 }
+            }
+        }
+
+        // A tombstone with no serial cannot reach the KRL. Name the pod principal, so a node can
+        // end the sessions of that user. The pod comes from the broker's own record.
+        for rec in &mut records {
+            if rec.serial.is_none() && !rec.pod.is_empty() {
+                rec.user = Some(derive_principal(&rec.pod));
             }
         }
 

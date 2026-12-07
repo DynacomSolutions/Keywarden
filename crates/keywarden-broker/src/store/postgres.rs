@@ -453,6 +453,7 @@ fn row_to_grant(row: &Row) -> Result<GrantRecord, BrokerError> {
 fn row_to_revocation(row: &Row) -> RevocationRecord {
     let serial: Option<i64> = row.get("serial");
     RevocationRecord {
+        user: None,
         id: row.get("id"),
         tombstone_id: row.get("tombstone_id"),
         serial: serial.map(|s| s as u64),
