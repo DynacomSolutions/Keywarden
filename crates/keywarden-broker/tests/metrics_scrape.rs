@@ -41,9 +41,19 @@ struct TestBroker {
 
 impl TestBroker {
     fn build(configure: impl FnOnce(&mut BrokerConfig)) -> Self {
+        let store = Arc::new(InMemoryStore::new());
+        let served = Arc::clone(&store) as Arc<dyn Store>;
+        Self::build_over(store, served, configure)
+    }
+
+    /// Builds a broker that serves `served`, a wrapper over `store`.
+    fn build_over(
+        store: Arc<InMemoryStore>,
+        served: Arc<dyn Store>,
+        configure: impl FnOnce(&mut BrokerConfig),
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let spool = RevokeSpool::open(dir.path().join("spool")).expect("open spool");
-        let store = Arc::new(InMemoryStore::new());
         let labeler = Arc::new(RecordingPodLabeler::new());
         let mut cfg = BrokerConfig::new("test-deploy", TrustedKeyRing::new(), NodeKeyRing::new());
         cfg.metrics_targets = BTreeMap::from([
@@ -61,7 +71,7 @@ impl TestBroker {
         let service = Arc::new(
             BrokerService::with_clock(
                 cfg,
-                Arc::clone(&store) as Arc<dyn Store>,
+                served,
                 signer,
                 spool,
                 Arc::new(move || *clock_ref.lock().unwrap_or_else(|e| e.into_inner())),
@@ -86,6 +96,64 @@ impl TestBroker {
     fn now(&self) -> OffsetDateTime {
         *self.clock.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Store wrapper that revokes the pod's grants through the session path just before the next
+/// `revoke_grant`, to model a revoke that commits between the list and the by-ID revoke.
+#[derive(Debug)]
+struct RacingStore {
+    inner: Arc<InMemoryStore>,
+    race_revoke: AtomicBool,
+}
+
+macro_rules! racing_store_impl {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait::async_trait]
+        impl Store for RacingStore {
+            async fn revoke_grant(
+                &self,
+                grant_id: &str,
+                pod: &str,
+                at: OffsetDateTime,
+                reason: &str,
+                event: Option<&keywarden_broker::store::NewGrantEvent>,
+                audit: Option<&keywarden_broker::store::NewAuditRecord>,
+            ) -> Result<Option<keywarden_broker::store::GrantRecord>, BrokerError> {
+                if self.race_revoke.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    self.inner
+                        .mark_grants_revoked(pod, None, at)
+                        .await
+                        .expect("racing revoke");
+                }
+                self.inner
+                    .revoke_grant(grant_id, pod, at, reason, event, audit)
+                    .await
+            }
+            $(async fn $name(&self, $($arg: $ty),*) -> $ret { self.inner.$name($($arg),*).await })*
+        }
+    };
+}
+
+racing_store_impl! {
+    get_node_attestation(node: &str) -> Result<Option<keywarden_broker::NodeAttestationRecord>, BrokerError>;
+    ping() -> Result<(), BrokerError>;
+    spend_nonce(jti: &str, grant_id: &str, at: OffsetDateTime) -> Result<keywarden_token::SpendOutcome, BrokerError>;
+    spend_shadow_nonce(jti: &str, grant_id: &str, at: OffsetDateTime) -> Result<keywarden_token::SpendOutcome, BrokerError>;
+    cancel_nonce(jti: &str, reason: &str, at: OffsetDateTime) -> Result<(), BrokerError>;
+    insert_grant(grant: &keywarden_broker::store::GrantRecord) -> Result<(), BrokerError>;
+    update_grant(grant: &keywarden_broker::store::GrantRecord) -> Result<(), BrokerError>;
+    get_active_grant(pod: &str, session: &str, kind: GrantKind, now: OffsetDateTime) -> Result<Option<keywarden_broker::store::GrantRecord>, BrokerError>;
+    list_active_grants_for_pod(pod: &str, now: OffsetDateTime) -> Result<Vec<keywarden_broker::store::GrantRecord>, BrokerError>;
+    count_active_grants_by_kind(now: OffsetDateTime) -> Result<Vec<(GrantKind, u64)>, BrokerError>;
+    mark_grants_revoked(pod: &str, session: Option<&str>, at: OffsetDateTime) -> Result<Vec<keywarden_broker::store::GrantRecord>, BrokerError>;
+    append_grant_event(event: &keywarden_broker::store::NewGrantEvent) -> Result<keywarden_broker::store::GrantEvent, BrokerError>;
+    list_grant_events(grant_id: &str) -> Result<Vec<keywarden_broker::store::GrantEvent>, BrokerError>;
+    record_revocation(revocation: &keywarden_broker::store::NewRevocation) -> Result<keywarden_broker::store::RevocationRecord, BrokerError>;
+    list_revocations_after(last_id: i64) -> Result<Vec<keywarden_broker::store::RevocationRecord>, BrokerError>;
+    upsert_node_attestation(attestation: &keywarden_broker::NodeAttestationRecord) -> Result<(), BrokerError>;
+    list_node_attestations() -> Result<Vec<keywarden_broker::NodeAttestationRecord>, BrokerError>;
+    append_audit(audit: &keywarden_broker::store::NewAuditRecord) -> Result<keywarden_broker::store::AuditRecord, BrokerError>;
+    list_audits() -> Result<Vec<keywarden_broker::store::AuditRecord>, BrokerError>;
 }
 
 #[derive(Debug)]
@@ -984,5 +1052,67 @@ async fn revoke_access_ssh_tombstones_every_serial_stored_on_the_grant() {
             .expect("again")
             .len(),
         recs.len()
+    );
+}
+
+#[tokio::test]
+async fn revoke_access_removes_the_label_when_another_revoke_committed_first() {
+    let inner = Arc::new(InMemoryStore::new());
+    let racing = Arc::new(RacingStore {
+        inner: Arc::clone(&inner),
+        race_revoke: AtomicBool::new(false),
+    });
+    let env = TestBroker::build_over(
+        Arc::clone(&inner),
+        Arc::clone(&racing) as Arc<dyn Store>,
+        |_| {},
+    );
+    let peer = test_peer("pod-race", "agents");
+    env.service
+        .request_metrics_scrape(
+            peer.clone(),
+            MetricsScrapeRequest {
+                target: "app".to_owned(),
+                minutes: Some(15),
+                reason: "check app".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("grant app");
+    assert!(env
+        .labeler
+        .labels_for_pod("agents", "pod-race")
+        .contains_key("keywarden.io/access-metrics-app"));
+
+    racing
+        .race_revoke
+        .store(true, std::sync::atomic::Ordering::Release);
+    let res = env
+        .service
+        .revoke_access(
+            peer,
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: Some("app".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke app");
+    // The racing revoke won, so this call does not count the grant.
+    assert_eq!(res.revoked_count, 0);
+    assert!(
+        env.labeler.labels_for_pod("agents", "pod-race").is_empty(),
+        "the label must go even when another revoke committed first"
+    );
+    assert!(
+        inner
+            .list_audits()
+            .await
+            .expect("audits")
+            .iter()
+            .all(|a| a.action != "revoke"),
+        "the losing call writes no audit"
     );
 }

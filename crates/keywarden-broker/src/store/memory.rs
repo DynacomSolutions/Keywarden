@@ -482,6 +482,7 @@ impl Store for InMemoryStore {
     async fn revoke_grant(
         &self,
         grant_id: &str,
+        pod: &str,
         at: OffsetDateTime,
         reason: &str,
         event: Option<&NewGrantEvent>,
@@ -490,7 +491,7 @@ impl Store for InMemoryStore {
         self.check_available()?;
         let mut g = self.lock();
         let revoked = match g.grants.get_mut(grant_id) {
-            Some(rec) if rec.state == GrantState::Active => {
+            Some(rec) if rec.state == GrantState::Active && rec.pod == pod => {
                 rec.state = GrantState::Revoked;
                 rec.updated_at = at;
                 rec.clone()

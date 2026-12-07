@@ -1006,6 +1006,7 @@ impl Store for PostgresStore {
     async fn revoke_grant(
         &self,
         grant_id: &str,
+        pod: &str,
         at: OffsetDateTime,
         reason: &str,
         event: Option<&NewGrantEvent>,
@@ -1017,7 +1018,7 @@ impl Store for PostgresStore {
         let mut sql = String::from(
             "WITH upd AS ( \
                UPDATE \"grant\" SET state = 'revoked', updated_at = $2 \
-               WHERE id = $1 AND state = 'active' RETURNING *), \
+               WHERE id = $1 AND pod = $4 AND state = 'active' RETURNING *), \
              ins AS ( \
                INSERT INTO revocation \
                (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
@@ -1026,7 +1027,7 @@ impl Store for PostgresStore {
                ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1)",
         );
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            vec![&grant_id, &at, &reason];
+            vec![&grant_id, &at, &reason, &pod];
         if let Some(event) = event {
             let n = params.len();
             sql.push_str(&format!(

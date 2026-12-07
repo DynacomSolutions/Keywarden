@@ -2522,7 +2522,14 @@ impl BrokerService {
             const REASON: &str = "caller requested revoke";
             let combined = self
                 .store
-                .revoke_grant(&listed.id, now, REASON, Some(&event), Some(&audit))
+                .revoke_grant(
+                    &listed.id,
+                    &peer.pod_uid,
+                    now,
+                    REASON,
+                    Some(&event),
+                    Some(&audit),
+                )
                 .await;
             let revoked = match combined {
                 Ok(revoked) => revoked,
@@ -2536,7 +2543,7 @@ impl BrokerService {
                     // a best-effort basis.
                     let revoked = self
                         .store
-                        .revoke_grant(&listed.id, now, REASON, None, None)
+                        .revoke_grant(&listed.id, &peer.pod_uid, now, REASON, None, None)
                         .await
                         .inspect_err(|e| {
                             self.record_grant_write_error_for(kind, e, "revoke_grant");
@@ -2553,7 +2560,12 @@ impl BrokerService {
                 }
             };
             let Some(grant) = revoked else {
-                // Another request revoked this grant first and wrote its tombstones.
+                // Another path revoked this grant first and wrote its tombstones, or a retry
+                // repeated a committed statement. That path never removes labels, so remove
+                // them here. Do not count the grant and write no event or audit.
+                for key in self.label_keys_for_grant(&listed) {
+                    labels_to_remove.insert(key);
+                }
                 continue;
             };
             for key in self.label_keys_for_grant(&grant) {

@@ -450,7 +450,7 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         write_grant_change_stepwise(self, change).await
     }
 
-    /// Revokes one active grant by ID and tombstones every serial stored on its row.
+    /// Revokes one active grant by ID and pod and tombstones every serial stored on its row.
     ///
     /// The serial list is read under the row lock, so a racing re-sign serial is covered.
     /// The write never replaces the stored serial list. Each tombstone has the stable ID
@@ -461,6 +461,7 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn revoke_grant(
         &self,
         grant_id: &str,
+        pod: &str,
         at: OffsetDateTime,
         reason: &str,
         event: Option<&NewGrantEvent>,

@@ -218,6 +218,7 @@ macro_rules! counted_store_impl {
     async fn revoke_grant(
         &self,
         grant_id: &str,
+        pod: &str,
         at: OffsetDateTime,
         reason: &str,
         event: Option<&NewGrantEvent>,
@@ -247,7 +248,7 @@ macro_rules! counted_store_impl {
             }
         }
         self.inner
-            .revoke_grant(grant_id, at, reason, event, audit)
+            .revoke_grant(grant_id, pod, at, reason, event, audit)
             .await
     }
 

@@ -841,6 +841,7 @@ pub async fn run_revoke_grant_check<S: Store + 'static>(a: Arc<S>, b: Arc<S>, pr
         resigned.updated_at = now + Duration::seconds(1);
         let writer = Arc::clone(&b);
         let id = grant.id.clone();
+        let pod = grant.pod.clone();
         let revoker = Arc::clone(&a);
         let ev = NewGrantEvent {
             grant_id: grant.id.clone(),
@@ -850,11 +851,24 @@ pub async fn run_revoke_grant_check<S: Store + 'static>(a: Arc<S>, b: Arc<S>, pr
             created_at: now + Duration::seconds(2),
         };
         let repeat_ev = ev.clone();
+        // A different pod must not revoke the grant.
+        assert!(a
+            .revoke_grant(&id, "other-pod", now, "wrong pod", Some(&ev), None)
+            .await
+            .expect("wrong pod revoke")
+            .is_none());
         let (write, revoked) = tokio::join!(
             tokio::spawn(async move { writer.update_grant(&resigned).await }),
             tokio::spawn(async move {
                 revoker
-                    .revoke_grant(&id, now + Duration::seconds(2), "contract", Some(&ev), None)
+                    .revoke_grant(
+                        &id,
+                        &pod,
+                        now + Duration::seconds(2),
+                        "contract",
+                        Some(&ev),
+                        None,
+                    )
                     .await
             }),
         );
@@ -877,6 +891,7 @@ pub async fn run_revoke_grant_check<S: Store + 'static>(a: Arc<S>, b: Arc<S>, pr
         assert!(a
             .revoke_grant(
                 &grant.id,
+                &grant.pod,
                 now + Duration::seconds(3),
                 "again",
                 Some(&repeat_ev),
@@ -897,7 +912,7 @@ pub async fn run_revoke_grant_check<S: Store + 'static>(a: Arc<S>, b: Arc<S>, pr
         assert!(b.update_grant(&stale).await.is_err(), "stale write refused");
     }
     assert!(a
-        .revoke_grant("missing-grant", now, "none", None, None)
+        .revoke_grant("missing-grant", "no-pod", now, "none", None, None)
         .await
         .expect("missing grant")
         .is_none());

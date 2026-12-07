@@ -1123,14 +1123,16 @@ impl Store for HangingStore {
     async fn revoke_grant(
         &self,
         grant_id: &str,
+        pod: &str,
         at: OffsetDateTime,
         reason: &str,
         event: Option<&NewGrantEvent>,
         audit: Option<&NewAuditRecord>,
     ) -> Result<Option<GrantRecord>, BrokerError> {
         self.gate().await;
+        self.check_revoke_writes()?;
         self.inner
-            .revoke_grant(grant_id, at, reason, event, audit)
+            .revoke_grant(grant_id, pod, at, reason, event, audit)
             .await
     }
     async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError> {
