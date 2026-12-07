@@ -2197,3 +2197,134 @@ async fn healthz_fails_when_listener_never_accepts() {
     let _ = tx.send(true);
     task.await.expect("join").expect("clean");
 }
+
+// ---------------------------------------------------------------------------
+// Tombstone id order must equal commit order (PostgreSQL only)
+// ---------------------------------------------------------------------------
+
+/// A revoke waits for a row lock that a held-open transaction owns. A second revoke on
+/// another pod starts later. A node cursor moves to the highest id it sees, so the later
+/// revoke must not become visible before the waiting one, or the node loses the first one.
+#[tokio::test]
+async fn postgres_tombstone_ids_become_visible_in_id_order() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    let store_a = Arc::new(
+        PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn.clone()))
+            .await
+            .expect("connect and migrate postgres"),
+    );
+    let store_b =
+        Arc::new(PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("second pg"));
+    let prefix = format!("ord-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let now = OffsetDateTime::now_utc();
+    let grant = GrantRecord {
+        id: format!("{prefix}-grant"),
+        kind: GrantKind::Ssh,
+        pod: format!("{prefix}-pod"),
+        session: format!("{prefix}-sess"),
+        principal: Some("agent-0123456789".to_owned()),
+        key_fingerprint: Some("SHA256:testfp".to_owned()),
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::hours(1),
+        state: GrantState::Active,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![7000],
+        metadata: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    store_a.insert_grant(&grant).await.expect("insert grant");
+    let revocation = |name: &str, pod: &str, serial: u64| NewRevocation {
+        tombstone_id: Some(format!("{prefix}-{name}")),
+        serial: Some(serial),
+        grant_id: format!("{prefix}-{name}-grant"),
+        pod: pod.to_owned(),
+        nodes: vec!["node-a".to_owned()],
+        reason: "order".to_owned(),
+        created_at: now + Duration::seconds(1),
+    };
+    let baseline = store_a
+        .list_revocations_after(0)
+        .await
+        .expect("baseline")
+        .iter()
+        .map(|r| r.id)
+        .max()
+        .unwrap_or(0);
+
+    // Hold the row lock on the grant with a separate connection.
+    let (holder, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("holder connection");
+    let conn_task = tokio::spawn(conn);
+    holder.batch_execute("BEGIN").await.expect("begin");
+    holder
+        .execute(
+            "UPDATE \"grant\" SET updated_at = updated_at WHERE id = $1",
+            &[&grant.id],
+        )
+        .await
+        .expect("lock grant row");
+
+    let first = {
+        let (s, g) = (Arc::clone(&store_a), grant.clone());
+        let rev = revocation("first", &g.pod, 7000);
+        tokio::spawn(async move { s.apply_revocation(&g.pod, Some(&g.session), &rev).await })
+    };
+    // Wait until the first revoke waits for the row lock.
+    let mut waiting = false;
+    for _ in 0..100 {
+        let n = holder
+            .query_one(
+                "SELECT count(*)::bigint FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND query LIKE '%UPDATE \"grant\" SET state%'",
+                &[],
+            )
+            .await
+            .expect("activity")
+            .get::<_, i64>(0);
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    assert!(waiting, "first revoke never waited for the row lock");
+
+    // The second revoke starts later and may finish first or wait. Both are allowed.
+    let second = {
+        let s = Arc::clone(&store_b);
+        let rev = revocation("second", &format!("{prefix}-other-pod"), 7001);
+        tokio::spawn(async move { s.record_revocation(&rev).await })
+    };
+    tokio::time::sleep(StdDuration::from_millis(500)).await;
+    let visible_while_blocked: Vec<i64> = store_a
+        .list_revocations_after(baseline)
+        .await
+        .expect("list while blocked")
+        .iter()
+        .map(|r| r.id)
+        .collect();
+
+    holder.batch_execute("COMMIT").await.expect("commit");
+    let first = first.await.expect("join").expect("first revoke");
+    let second = second.await.expect("join").expect("second revoke");
+    drop(holder);
+    conn_task.abort();
+    let (first_id, second_id) = (first.id, second.id);
+    assert!(
+        !(visible_while_blocked.iter().any(|id| *id > first_id)
+            && !visible_while_blocked.contains(&first_id)),
+        "a node reading now would move its cursor past tombstone {first_id} and lose it \
+         (visible ids {visible_while_blocked:?}, second id {second_id})"
+    );
+    assert!(first_id < second_id, "ids must follow commit order");
+}

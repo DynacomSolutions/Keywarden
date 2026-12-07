@@ -21,6 +21,15 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::error::BrokerError;
 
 const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_lock(hashtext('keywarden_migrations'))";
+/// Transaction-level advisory lock that every writer of the `revocation` table takes before
+/// the row id comes from the sequence. The lock lives until commit, so ids become visible in
+/// id order. A node cursor that moves to the highest id seen then never skips a tombstone.
+/// It is a CTE so a single statement takes the lock before `nextval` and before any row lock.
+macro_rules! revocation_order_lock_cte {
+    () => {
+        "lk AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtext('keywarden_revocation_order')))"
+    };
+}
 const MIGRATION_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtext('keywarden_migrations'))";
 use crate::store::{
     AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
@@ -729,11 +738,17 @@ impl Store for PostgresStore {
             if let Some(ref tid) = revocation.tombstone_id {
                 let inserted = client
                     .query_opt(
-                        "INSERT INTO revocation \
-                         (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7) \
-                         ON CONFLICT (tombstone_id) DO NOTHING \
-                         RETURNING *",
+                        concat!(
+                            "WITH ",
+                            revocation_order_lock_cte!(),
+                            " \
+                             INSERT INTO revocation \
+                             (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                             SELECT $1::text, $2::bigint, $3::text, $4::text, $5::text[], \
+                                    $6::text, $7::timestamptz FROM lk \
+                             ON CONFLICT (tombstone_id) DO NOTHING \
+                             RETURNING *"
+                        ),
                         &[
                             tid,
                             &serial,
@@ -757,10 +772,16 @@ impl Store for PostgresStore {
             }
             let row = client
                 .query_one(
-                    "INSERT INTO revocation \
-                     (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
-                     VALUES (NULL, $1, $2, $3, $4, $5, $6) \
-                     RETURNING *",
+                    concat!(
+                        "WITH ",
+                        revocation_order_lock_cte!(),
+                        " \
+                         INSERT INTO revocation \
+                         (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                         SELECT NULL, $1::bigint, $2::text, $3::text, $4::text[], \
+                                $5::text, $6::timestamptz FROM lk \
+                         RETURNING *"
+                    ),
                     &[
                         &serial,
                         &revocation.grant_id,
@@ -1019,10 +1040,12 @@ impl Store for PostgresStore {
         self.run_with_retry(|client| async move {
             let row = client
                 .query_one(
-                    "WITH upd AS ( \
+                    concat!("WITH ", revocation_order_lock_cte!(), ", \
+                     upd AS ( \
                        UPDATE \"grant\" SET state = 'revoked', updated_at = $1 \
                        WHERE pod = $2 AND ($3::text IS NULL OR session = $3::text) \
-                         AND state = 'active' RETURNING id, pod, serials), \
+                         AND state = 'active' AND EXISTS (SELECT 1 FROM lk) \
+                       RETURNING id, pod, serials), \
                      extra AS ( \
                        INSERT INTO revocation \
                        (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
@@ -1033,10 +1056,11 @@ impl Store for PostgresStore {
                      ins AS ( \
                        INSERT INTO revocation \
                        (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
-                       VALUES ($4, $5, $6, $7, $8, $9, $1) \
+                       SELECT $4::text, $5::bigint, $6::text, $7::text, $8::text[], $9::text, \
+                              $1::timestamptz FROM lk \
                        ON CONFLICT (tombstone_id) DO UPDATE \
                          SET tombstone_id = excluded.tombstone_id RETURNING *) \
-                     SELECT * FROM ins",
+                     SELECT * FROM ins"),
                     &[
                         &revocation.created_at,
                         &pod,
