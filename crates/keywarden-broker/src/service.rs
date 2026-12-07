@@ -2492,9 +2492,11 @@ impl BrokerService {
         let namespace = peer.namespace.as_deref().unwrap_or("default");
         let mut labels_to_remove = BTreeSet::new();
         let mut revoked_count = 0usize;
+        let mut started = 0usize;
 
         let loop_result: Result<(), BrokerError> = async {
-            for listed in to_revoke {
+            for listed in &to_revoke {
+                started += 1;
                 // Revoke by ID so the store reads the serials under the row lock and tombstones
                 // every one. Never write back the listed copy: its serial list can be stale.
                 let event = NewGrantEvent {
@@ -2564,7 +2566,7 @@ impl BrokerService {
                     // Another path revoked this grant first and wrote its tombstones, or a retry
                     // repeated a committed statement. That path never removes labels, so remove
                     // them here. Do not count the grant and write no event or audit.
-                    for key in self.label_keys_for_grant(&listed) {
+                    for key in self.label_keys_for_grant(listed) {
                         labels_to_remove.insert(key);
                     }
                     continue;
@@ -2580,12 +2582,18 @@ impl BrokerService {
         .await;
 
         if let Err(err) = loop_result {
+            // The failed grant and every grant after it can still be active. Keep their labels,
+            // even when an earlier grant shares the same label key.
+            let mut keep = still_needed_labels.clone();
+            for pending in to_revoke.iter().skip(started.saturating_sub(1)) {
+                keep.extend(self.label_keys_for_grant(pending));
+            }
             // A later grant failed. The earlier grants stay revoked and a retry will not list
             // them again, so remove their labels now, best effort. Return the error so the
             // caller retries the rest.
             for label_key in labels_to_remove {
-                if !still_needed_labels.contains(&label_key) {
-                    let _ = self
+                if !keep.contains(&label_key) {
+                    if let Err(label_err) = self
                         .cfg
                         .pod_labeler
                         .remove_access_label(
@@ -2594,7 +2602,14 @@ impl BrokerService {
                             peer.pod_name.as_deref(),
                             &label_key,
                         )
-                        .await;
+                        .await
+                    {
+                        // The crate has no logging framework: use stderr, as spool.rs does.
+                        eprintln!(
+                            "warning: label removal failed after a failed revoke_access \
+                             (label {label_key}): {label_err}"
+                        );
+                    }
                 }
             }
             return Err(err);

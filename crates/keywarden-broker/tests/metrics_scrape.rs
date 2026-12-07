@@ -1173,10 +1173,12 @@ async fn revoke_access_removes_labels_of_revoked_grants_when_a_later_revoke_fail
         .await
         .expect("list");
     assert_eq!(still_active.len(), 1, "only the first grant was revoked");
+    let labels = env.labeler.labels_for_pod("agents", "pod-partial");
+    let kept_key = format!("keywarden.io/access-metrics-{}", still_active[0].nodes[0]);
     assert_eq!(
-        env.labeler.labels_for_pod("agents", "pod-partial").len(),
-        1,
-        "the label of the revoked grant must go before the error returns"
+        labels.keys().collect::<Vec<_>>(),
+        vec![&kept_key],
+        "only the label of the grant that is still active may stay"
     );
 
     let res = env
@@ -1189,4 +1191,70 @@ async fn revoke_access_removes_labels_of_revoked_grants_when_a_later_revoke_fail
         .labeler
         .labels_for_pod("agents", "pod-partial")
         .is_empty());
+}
+
+#[tokio::test]
+async fn revoke_access_keeps_shared_label_while_a_later_grant_with_the_same_key_is_active() {
+    let inner = Arc::new(InMemoryStore::new());
+    let racing = Arc::new(RacingStore {
+        inner: Arc::clone(&inner),
+        race_revoke: AtomicBool::new(false),
+        fail_call: std::sync::atomic::AtomicUsize::new(2),
+        calls: Default::default(),
+    });
+    let env = TestBroker::build_over(
+        Arc::clone(&inner),
+        Arc::clone(&racing) as Arc<dyn Store>,
+        |_| {},
+    );
+    let peer = test_peer("pod-shared", "agents");
+    // Two grants on the same target share one label key.
+    for _ in 0..2 {
+        env.service
+            .request_metrics_scrape(
+                peer.clone(),
+                MetricsScrapeRequest {
+                    target: "app".to_owned(),
+                    minutes: Some(15),
+                    reason: "check".to_owned(),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("grant");
+    }
+    let shared_key = "keywarden.io/access-metrics-app".to_owned();
+    assert_eq!(
+        env.labeler
+            .labels_for_pod("agents", "pod-shared")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![&shared_key]
+    );
+    let err = env
+        .service
+        .revoke_access(
+            peer.clone(),
+            RevokeAccessRequest {
+                kind: "metrics-scrape".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("the second revoke fails");
+    assert!(err.is_retryable(), "the error stays retryable: {err:?}");
+    let still_active = inner
+        .list_active_grants_for_pod("pod-shared", env.now())
+        .await
+        .expect("list");
+    assert_eq!(still_active.len(), 1, "the second grant is still active");
+    assert_eq!(
+        env.labeler
+            .labels_for_pod("agents", "pod-shared")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![&shared_key],
+        "the label must stay while a grant with the same key is active"
+    );
 }

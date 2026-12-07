@@ -2780,12 +2780,18 @@ async fn postgres_revoke_grant_full_form_writes_event_audit_and_tombstones() {
         events.iter().any(|e| e.event_type == "revoke"),
         "the revoke event row must exist"
     );
+    let audit_rows_for_grant = |audits: &[keywarden_broker::store::AuditRecord]| {
+        audits
+            .iter()
+            .filter(|a| {
+                a.action == "revoke"
+                    && a.details.get("grant_id").and_then(|v| v.as_str()) == Some(grant.id.as_str())
+            })
+            .count()
+    };
     let audits = store.list_audits().await.expect("audits");
-    assert!(
-        audits.iter().any(|a| a.action == "revoke"
-            && a.details.get("grant_id").and_then(|v| v.as_str()) == Some(grant.id.as_str())),
-        "the audit row must exist"
-    );
+    let audit_count = audit_rows_for_grant(&audits);
+    assert_eq!(audit_count, 1, "exactly one audit row must exist");
     let tombstones = store.list_revocations_after(0).await.expect("revocations");
     for serial in [7400, 7401] {
         assert!(
@@ -2811,4 +2817,10 @@ async fn postgres_revoke_grant_full_form_writes_event_audit_and_tombstones() {
     assert!(again.is_none());
     let events_after = store.list_grant_events(&grant.id).await.expect("events");
     assert_eq!(events_after.len(), events.len());
+    let audits_after = store.list_audits().await.expect("audits");
+    assert_eq!(
+        audit_rows_for_grant(&audits_after),
+        audit_count,
+        "a repeat must write no second audit row"
+    );
 }
