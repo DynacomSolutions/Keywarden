@@ -20,8 +20,21 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::BrokerError;
 
+// Advisory lock keys. Both keys use `hashtext` of a fixed name, so keep them together here.
+// - `keywarden_migrations`: session-level lock. `--migrate` runs in many pods and queue on it.
+// - `keywarden_revocation_order`: transaction-level lock. Every writer of the `revocation`
+//   table takes it (see `revocation_order_lock_cte!`).
 const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_lock(hashtext('keywarden_migrations'))";
 const MIGRATION_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtext('keywarden_migrations'))";
+/// Transaction-level advisory lock that every writer of the `revocation` table takes before
+/// the row id comes from the sequence. The lock lives until commit, so ids become visible in
+/// id order. A node cursor that moves to the highest id seen then never skips a tombstone.
+/// It is a CTE so a single statement takes the lock before `nextval` and before any row lock.
+macro_rules! revocation_order_lock_cte {
+    () => {
+        "lk AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtext('keywarden_revocation_order')))"
+    };
+}
 use crate::store::{
     AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
     NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
@@ -32,6 +45,20 @@ use crate::store::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for one query attempt, so a hung store never blocks callers.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sets both server timeouts on the current session. The broker sends this as a plain `SET`
+/// after each connect, never as a startup `options` parameter: PgBouncer rejects unknown startup
+/// parameters. A session-mode pooler keeps the `SET` on the pinned server connection.
+fn session_timeouts_sql(lock_ms: u64, statement_ms: u64) -> String {
+    format!("SET lock_timeout = {lock_ms}; SET statement_timeout = {statement_ms}")
+}
+
+/// Server-side `lock_timeout` in milliseconds for every broker session. A revoke that holds the
+/// global revocation lock and waits for a grant row lock gives up here, so the lock is freed.
+/// It is below `QUERY_TIMEOUT`: the client timeout cannot stop the statement on the server.
+const SERVER_LOCK_TIMEOUT_MS: u64 = 5_000;
+/// Server-side `statement_timeout` in milliseconds for every broker session. It bounds the whole
+/// statement and stays below `QUERY_TIMEOUT`, so the server always stops before the client does.
+const SERVER_STATEMENT_TIMEOUT_MS: u64 = 8_000;
 
 /// TLS configuration mode for [`PostgresConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +169,12 @@ impl PostgresStore {
     /// Runs the idempotent schema migration (`migrations/001_init.sql`).
     pub async fn apply_migrations(&self) -> Result<(), BrokerError> {
         let client = self.get_client().await?;
+        // Migrations queue on the advisory lock and may run long: lift the server timeouts for
+        // this step and restore the session defaults at the end.
+        client
+            .batch_execute(&session_timeouts_sql(0, 0))
+            .await
+            .map_err(|e| self.classify_pg_error(e))?;
         // Session-level advisory lock: concurrent `--migrate` runs (one per pod)
         // queue here and never race on `CREATE TABLE IF NOT EXISTS`.
         client
@@ -156,7 +189,14 @@ impl PostgresStore {
             .batch_execute(MIGRATION_UNLOCK_SQL)
             .await
             .map_err(|e| self.classify_pg_error(e));
-        result.and(unlock)
+        let restore = client
+            .batch_execute(&session_timeouts_sql(
+                SERVER_LOCK_TIMEOUT_MS,
+                SERVER_STATEMENT_TIMEOUT_MS,
+            ))
+            .await
+            .map_err(|e| self.classify_pg_error(e));
+        result.and(unlock).and(restore)
     }
 
     async fn get_client(&self) -> Result<Arc<Client>, BrokerError> {
@@ -203,6 +243,17 @@ impl PostgresStore {
             });
             client
         };
+        // Every new connection, including each reconnect, applies the server timeouts first.
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            client.batch_execute(&session_timeouts_sql(
+                SERVER_LOCK_TIMEOUT_MS,
+                SERVER_STATEMENT_TIMEOUT_MS,
+            )),
+        )
+        .await
+        .map_err(|_| timeout_err())?
+        .map_err(connect_err)?;
         Ok(Arc::new(client))
     }
 
@@ -221,6 +272,8 @@ impl PostgresStore {
                     | SqlState::CRASH_SHUTDOWN
                     | SqlState::CANNOT_CONNECT_NOW
                     | SqlState::READ_ONLY_SQL_TRANSACTION
+                    | SqlState::LOCK_NOT_AVAILABLE
+                    | SqlState::QUERY_CANCELED
                     | SqlState::T_R_SERIALIZATION_FAILURE
                     | SqlState::T_R_DEADLOCK_DETECTED
             );
@@ -729,11 +782,17 @@ impl Store for PostgresStore {
             if let Some(ref tid) = revocation.tombstone_id {
                 let inserted = client
                     .query_opt(
-                        "INSERT INTO revocation \
-                         (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7) \
-                         ON CONFLICT (tombstone_id) DO NOTHING \
-                         RETURNING *",
+                        concat!(
+                            "WITH ",
+                            revocation_order_lock_cte!(),
+                            " \
+                             INSERT INTO revocation \
+                             (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                             SELECT $1::text, $2::bigint, $3::text, $4::text, $5::text[], \
+                                    $6::text, $7::timestamptz FROM lk \
+                             ON CONFLICT (tombstone_id) DO NOTHING \
+                             RETURNING *"
+                        ),
                         &[
                             tid,
                             &serial,
@@ -757,10 +816,16 @@ impl Store for PostgresStore {
             }
             let row = client
                 .query_one(
-                    "INSERT INTO revocation \
-                     (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
-                     VALUES (NULL, $1, $2, $3, $4, $5, $6) \
-                     RETURNING *",
+                    concat!(
+                        "WITH ",
+                        revocation_order_lock_cte!(),
+                        " \
+                         INSERT INTO revocation \
+                         (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                         SELECT NULL, $1::bigint, $2::text, $3::text, $4::text[], \
+                                $5::text, $6::timestamptz FROM lk \
+                         RETURNING *"
+                    ),
                     &[
                         &serial,
                         &revocation.grant_id,
@@ -1107,10 +1172,12 @@ impl Store for PostgresStore {
         self.run_with_retry(|client| async move {
             let row = client
                 .query_one(
-                    "WITH upd AS ( \
+                    concat!("WITH ", revocation_order_lock_cte!(), ", \
+                     upd AS ( \
                        UPDATE \"grant\" SET state = 'revoked', updated_at = $1 \
                        WHERE pod = $2 AND ($3::text IS NULL OR session = $3::text) \
-                         AND state = 'active' RETURNING id, pod, serials), \
+                         AND state = 'active' AND EXISTS (SELECT 1 FROM lk) \
+                       RETURNING id, pod, serials), \
                      extra AS ( \
                        INSERT INTO revocation \
                        (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
@@ -1121,10 +1188,11 @@ impl Store for PostgresStore {
                      ins AS ( \
                        INSERT INTO revocation \
                        (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
-                       VALUES ($4, $5, $6, $7, $8, $9, $1) \
+                       SELECT $4::text, $5::bigint, $6::text, $7::text, $8::text[], $9::text, \
+                              $1::timestamptz FROM lk \
                        ON CONFLICT (tombstone_id) DO UPDATE \
                          SET tombstone_id = excluded.tombstone_id RETURNING *) \
-                     SELECT * FROM ins",
+                     SELECT * FROM ins"),
                     &[
                         &revocation.created_at,
                         &pod,
@@ -1216,5 +1284,70 @@ impl Store for PostgresStore {
                 .collect())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn show(client: &Client, name: &str) -> String {
+        let row = client
+            .query_one(&format!("SHOW {name}"), &[])
+            .await
+            .expect("show");
+        row.get::<_, String>(0)
+    }
+
+    #[test]
+    fn no_startup_options_are_sent() {
+        let store = PostgresStore::new(PostgresConfig::without_tls(
+            "postgres://u@127.0.0.1:1/db".to_owned(),
+        ))
+        .expect("store");
+        assert_eq!(
+            store.pg_config.get_options(),
+            None,
+            "PgBouncer rejects startup parameters such as lock_timeout"
+        );
+    }
+
+    #[test]
+    fn timeouts_sql_is_a_plain_set_batch() {
+        assert_eq!(
+            session_timeouts_sql(5_000, 8_000),
+            "SET lock_timeout = 5000; SET statement_timeout = 8000"
+        );
+    }
+
+    /// Needs a real PostgreSQL. A fresh and a reconnected client must both carry the timeouts,
+    /// and `apply_migrations` must restore them (not reset them to the server default of 0).
+    #[tokio::test]
+    async fn every_connection_applies_the_server_timeouts() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let store = PostgresStore::new(PostgresConfig::without_tls(dsn)).expect("store");
+        let want_lock = format!("{SERVER_LOCK_TIMEOUT_MS}ms").replace("000ms", "s");
+        let want_stmt = format!("{SERVER_STATEMENT_TIMEOUT_MS}ms").replace("000ms", "s");
+
+        let fresh = store.get_client().await.expect("fresh client");
+        assert_eq!(show(&fresh, "lock_timeout").await, want_lock);
+        assert_eq!(show(&fresh, "statement_timeout").await, want_stmt);
+
+        store.reset_client().await;
+        let again = store.get_client().await.expect("reconnected client");
+        assert!(!Arc::ptr_eq(&fresh, &again), "reset must dial a new client");
+        assert_eq!(show(&again, "lock_timeout").await, want_lock);
+        assert_eq!(show(&again, "statement_timeout").await, want_stmt);
+
+        store.apply_migrations().await.expect("migrate");
+        let after = store.get_client().await.expect("client after migrate");
+        assert_eq!(show(&after, "lock_timeout").await, want_lock);
+        assert_eq!(show(&after, "statement_timeout").await, want_stmt);
     }
 }
