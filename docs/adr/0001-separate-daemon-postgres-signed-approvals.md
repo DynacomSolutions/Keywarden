@@ -183,6 +183,7 @@ The `broker` and the `signer` run as one pod on each node, and a node has only o
 - The signer state is in a host folder on the node, shared by the old and the new pod, and locked (see the token specification, section 7). So a rollout does not lose it, and two signers on one node never share a write.
 - Each pod binds its own socket in the hostPath folder (the name holds the pod UID).
 - After readiness, the pod renames a stable link in the same folder to its own socket. A rename is atomic, and a client resolves the path at each connect.
-- On SIGTERM the old pod fails readiness, closes its listener, finishes its requests and exits.
+- On SIGTERM the old pod fails readiness at once. It keeps its listener open for a bounded accept window. The window ends after 100 ms with no new connection, or after 2 s in total, whichever is first. The old pod serves each connection that arrives in the window. It then closes its listener, finishes its requests and exits.
+- The new pod renames the link at warm readiness, before the DaemonSet counts it as ready. The old pod gets SIGTERM `minReadySeconds` (10 s) or more later. So a client that connected to the old socket at the swap is accepted long before shutdown. The accept window helps only a connection that arrives at the moment of shutdown.
 - A test runs a client loop during a rollout. It must see no connect failure.
 - A test makes a re-sign after a rollout of the daemon. It must succeed.

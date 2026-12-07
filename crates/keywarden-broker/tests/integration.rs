@@ -792,6 +792,12 @@ async fn atomic_symlink_rollout_has_zero_connect_errors() {
         .expect("publish new");
     let new_task = tokio::spawn(new_server.serve(new_rx));
 
+    // As in production, the old pod gets shutdown only after the new socket answers.
+    match agent_rpc(&stable_link, &AgentRequest::Healthz).await {
+        AgentResponse::Healthz { ok: true, .. } => {}
+        other => panic!("new socket not ready: {other:?}"),
+    }
+
     // Drain old pod while client loop keeps running.
     let _ = old_tx.send(true);
     old_task.await.expect("old join").expect("old clean");
@@ -800,6 +806,229 @@ async fn atomic_symlink_rollout_has_zero_connect_errors() {
 
     let _ = new_tx.send(true);
     new_task.await.expect("new join").expect("new clean");
+}
+
+/// A client that connected through the old socket just before the rollout swap waits in
+/// the kernel accept queue. Shutdown of the old server must still answer it.
+#[tokio::test]
+async fn shutdown_answers_connections_already_queued_in_accept_backlog() {
+    let deployment_id = "backlog-deploy";
+    let signer = TestSignerHarness::start(deployment_id, &["node-a"]);
+    let work = TempDir::new().expect("backlog tempdir");
+    let sock_dir = work.path().join("s");
+    let store = Arc::new(InMemoryStore::new());
+    let cfg = BrokerConfig::new(
+        deployment_id,
+        signer.issuer_keys.clone(),
+        signer.node_keys.clone(),
+    );
+    let svc = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::clone(&store) as Arc<dyn Store>,
+            SignerClient::new(&signer.socket_path, current_uid()),
+            RevokeSpool::open(work.path().join("sp")).expect("spool"),
+        )
+        .expect("svc"),
+    );
+
+    for round in 0..20 {
+        let server = AgentServer::bind(
+            &AgentServerConfig::new(&sock_dir, format!("pod-{round}")),
+            Arc::clone(&svc),
+            StaticPeerIdentityResolver::new("caller-pod").into_arc(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("bind");
+        let sock = server.pod_socket_path().to_path_buf();
+        // The server does not accept yet: these connections wait in the backlog.
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(UnixStream::connect(&sock).await.expect("connect queued"));
+        }
+        let (tx, rx) = watch::channel(false);
+        let _ = tx.send(true);
+        let task = tokio::spawn(server.serve(rx));
+        for (i, mut stream) in clients.into_iter().enumerate() {
+            let mut bytes = serde_json::to_vec(&AgentRequest::Healthz).expect("encode");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.expect("write queued");
+            let mut line = String::new();
+            BufReader::new(stream)
+                .read_line(&mut line)
+                .await
+                .unwrap_or_else(|e| panic!("round {round} client {i} reset: {e}"));
+            match serde_json::from_str(line.trim()).expect("decode") {
+                AgentResponse::Healthz { ok: true, .. } => {}
+                other => panic!("round {round} client {i}: {other:?}"),
+            }
+        }
+        task.await.expect("join").expect("clean");
+    }
+}
+
+/// Starts a service and a bound agent server (not yet serving) for the shutdown tests.
+fn shutdown_fixture(tag: &str, work: &TempDir, signer: &TestSignerHarness) -> AgentServer {
+    let store = Arc::new(InMemoryStore::new());
+    let cfg = BrokerConfig::new(tag, signer.issuer_keys.clone(), signer.node_keys.clone());
+    let svc = Arc::new(
+        BrokerService::new(
+            cfg,
+            Arc::clone(&store) as Arc<dyn Store>,
+            SignerClient::new(&signer.socket_path, current_uid()),
+            RevokeSpool::open(work.path().join("sp")).expect("spool"),
+        )
+        .expect("svc"),
+    );
+    AgentServer::bind(
+        &AgentServerConfig::new(work.path().join("s"), format!("pod-{tag}")),
+        svc,
+        StaticPeerIdentityResolver::new("caller-pod").into_arc(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("bind")
+}
+
+async fn healthz_ok(stream: UnixStream) -> std::io::Result<bool> {
+    let mut stream = stream;
+    let mut bytes = serde_json::to_vec(&AgentRequest::Healthz).expect("encode");
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await?;
+    Ok(matches!(
+        serde_json::from_str(line.trim()),
+        Ok(AgentResponse::Healthz { ok: true, .. })
+    ))
+}
+
+/// A client that connects every 50 ms must not keep the server in its accept window.
+#[tokio::test]
+async fn shutdown_accept_window_has_a_hard_cap() {
+    let signer = TestSignerHarness::start("cap-deploy", &["node-a"]);
+    let work = TempDir::new().expect("cap tempdir");
+    let server = shutdown_fixture("cap", &work, &signer);
+    let sock = server.pod_socket_path().to_path_buf();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let res = server.serve(rx).await;
+        (res, tokio::time::Instant::now())
+    });
+    // The client runs for 6 s. It would hold the server for 6 s without a cap.
+    let client = tokio::spawn(async move {
+        let end = tokio::time::Instant::now() + StdDuration::from_secs(6);
+        while tokio::time::Instant::now() < end {
+            match UnixStream::connect(&sock).await {
+                Ok(s) => drop(s),
+                Err(_) => break,
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    });
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    let start = tokio::time::Instant::now();
+    let _ = tx.send(true);
+    let (res, done) = task.await.expect("join");
+    res.expect("serve clean");
+    let waited = done - start;
+    assert!(
+        waited >= StdDuration::from_millis(1800) && waited <= StdDuration::from_millis(3000),
+        "server stopped accepting after {waited:?}, expected near the 2 s cap"
+    );
+    client.abort();
+}
+
+/// A task stall longer than the quiet period must not reset connections that are queued.
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_after_a_stall_still_answers_queued_connections() {
+    let signer = TestSignerHarness::start("stall-deploy", &["node-a"]);
+    for round in 0..10 {
+        let work = TempDir::new().expect("stall tempdir");
+        let server = shutdown_fixture("stall", &work, &signer);
+        let sock = server.pod_socket_path().to_path_buf();
+        let (tx, rx) = watch::channel(false);
+        let _ = tx.send(true);
+        let task = tokio::spawn(server.serve(rx));
+        // Let serve see shutdown and arm its quiet timer with an empty backlog.
+        tokio::task::yield_now().await;
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let s = std::os::unix::net::UnixStream::connect(&sock).expect("connect queued");
+            s.set_nonblocking(true).expect("nonblocking");
+            clients.push(UnixStream::from_std(s).expect("from_std"));
+        }
+        // Block the only runtime thread for longer than the quiet period.
+        std::thread::sleep(StdDuration::from_millis(200));
+        for (i, c) in clients.into_iter().enumerate() {
+            let ok = healthz_ok(c)
+                .await
+                .unwrap_or_else(|e| panic!("round {round} client {i} reset: {e}"));
+            assert!(ok, "round {round} client {i}: bad reply");
+        }
+        task.await.expect("join").expect("clean");
+    }
+}
+
+/// An accept error in the shutdown window must drain, not return `Err`. The test lowers
+/// `RLIMIT_NOFILE`, so it runs in a child process and leaves the other tests alone.
+#[tokio::test(flavor = "current_thread")]
+async fn accept_error_in_shutdown_window_drains_without_error() {
+    const CHILD_ENV: &str = "KEYWARDEN_TEST_EMFILE_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "accept_error_in_shutdown_window_drains_without_error",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run child");
+        assert!(
+            out.status.success(),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let signer = TestSignerHarness::start("emfile-deploy", &["node-a"]);
+    let work = TempDir::new().expect("emfile tempdir");
+    let server = shutdown_fixture("emfile", &work, &signer);
+    let sock = server.pod_socket_path().to_path_buf();
+    let (tx, rx) = watch::channel(false);
+    let _ = tx.send(true);
+    let task = tokio::spawn(server.serve(rx));
+    // Let serve see shutdown and arm its quiet timer with an empty backlog.
+    tokio::task::yield_now().await;
+    let client = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
+    let old = getrlimit(Resource::Nofile);
+    let max_fd = std::fs::read_dir("/proc/self/fd")
+        .expect("fd dir")
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u64>().ok())
+        .max()
+        .expect("max fd");
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(max_fd + 1),
+            maximum: old.maximum,
+        },
+    )
+    .expect("setrlimit");
+    let mut fillers = Vec::new();
+    while let Ok(f) = std::fs::File::open("/dev/null") {
+        fillers.push(f);
+    }
+    let res = tokio::time::timeout(StdDuration::from_secs(5), task).await;
+    drop(fillers);
+    drop(client);
+    setrlimit(Resource::Nofile, old).expect("restore rlimit");
+    res.expect("serve hung")
+        .expect("join")
+        .expect("accept error in the shutdown window must not fail serve");
 }
 
 #[tokio::test]
