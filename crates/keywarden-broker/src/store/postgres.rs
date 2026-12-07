@@ -45,6 +45,13 @@ use crate::store::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for one query attempt, so a hung store never blocks callers.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sets both server timeouts on the current session. The broker sends this as a plain `SET`
+/// after each connect, never as a startup `options` parameter: PgBouncer rejects unknown startup
+/// parameters. A session-mode pooler keeps the `SET` on the pinned server connection.
+fn session_timeouts_sql(lock_ms: u64, statement_ms: u64) -> String {
+    format!("SET lock_timeout = {lock_ms}; SET statement_timeout = {statement_ms}")
+}
+
 /// Server-side `lock_timeout` in milliseconds for every broker session. A revoke that holds the
 /// global revocation lock and waits for a grant row lock gives up here, so the lock is freed.
 /// It is below `QUERY_TIMEOUT`: the client timeout cannot stop the statement on the server.
@@ -129,14 +136,6 @@ impl PostgresStore {
             .parse()
             .map_err(|e| BrokerError::Config(format!("invalid PostgreSQL DSN: {e}")))?;
         pg_config.connect_timeout(CONNECT_TIMEOUT);
-        let timeouts = format!(
-            "-c lock_timeout={SERVER_LOCK_TIMEOUT_MS} -c statement_timeout={SERVER_STATEMENT_TIMEOUT_MS}"
-        );
-        let options = match pg_config.get_options() {
-            Some(existing) => format!("{existing} {timeouts}"),
-            None => timeouts,
-        };
-        pg_config.options(&options);
         if matches!(cfg.tls, PostgresTlsMode::VerifyFull { .. }) {
             if pg_config.get_ssl_mode() == SslMode::Disable {
                 return Err(BrokerError::Config(
@@ -173,7 +172,7 @@ impl PostgresStore {
         // Migrations queue on the advisory lock and may run long: lift the server timeouts for
         // this step and restore the session defaults at the end.
         client
-            .batch_execute("SET lock_timeout = 0; SET statement_timeout = 0")
+            .batch_execute(&session_timeouts_sql(0, 0))
             .await
             .map_err(|e| self.classify_pg_error(e))?;
         // Session-level advisory lock: concurrent `--migrate` runs (one per pod)
@@ -191,7 +190,10 @@ impl PostgresStore {
             .await
             .map_err(|e| self.classify_pg_error(e));
         let restore = client
-            .batch_execute("RESET lock_timeout; RESET statement_timeout")
+            .batch_execute(&session_timeouts_sql(
+                SERVER_LOCK_TIMEOUT_MS,
+                SERVER_STATEMENT_TIMEOUT_MS,
+            ))
             .await
             .map_err(|e| self.classify_pg_error(e));
         result.and(unlock).and(restore)
@@ -241,6 +243,17 @@ impl PostgresStore {
             });
             client
         };
+        // Every new connection, including each reconnect, applies the server timeouts first.
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            client.batch_execute(&session_timeouts_sql(
+                SERVER_LOCK_TIMEOUT_MS,
+                SERVER_STATEMENT_TIMEOUT_MS,
+            )),
+        )
+        .await
+        .map_err(|_| timeout_err())?
+        .map_err(connect_err)?;
         Ok(Arc::new(client))
     }
 
@@ -1183,5 +1196,70 @@ impl Store for PostgresStore {
                 .collect())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn show(client: &Client, name: &str) -> String {
+        let row = client
+            .query_one(&format!("SHOW {name}"), &[])
+            .await
+            .expect("show");
+        row.get::<_, String>(0)
+    }
+
+    #[test]
+    fn no_startup_options_are_sent() {
+        let store = PostgresStore::new(PostgresConfig::without_tls(
+            "postgres://u@127.0.0.1:1/db".to_owned(),
+        ))
+        .expect("store");
+        assert_eq!(
+            store.pg_config.get_options(),
+            None,
+            "PgBouncer rejects startup parameters such as lock_timeout"
+        );
+    }
+
+    #[test]
+    fn timeouts_sql_is_a_plain_set_batch() {
+        assert_eq!(
+            session_timeouts_sql(5_000, 8_000),
+            "SET lock_timeout = 5000; SET statement_timeout = 8000"
+        );
+    }
+
+    /// Needs a real PostgreSQL. A fresh and a reconnected client must both carry the timeouts,
+    /// and `apply_migrations` must restore them (not reset them to the server default of 0).
+    #[tokio::test]
+    async fn every_connection_applies_the_server_timeouts() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let store = PostgresStore::new(PostgresConfig::without_tls(dsn)).expect("store");
+        let want_lock = format!("{SERVER_LOCK_TIMEOUT_MS}ms").replace("000ms", "s");
+        let want_stmt = format!("{SERVER_STATEMENT_TIMEOUT_MS}ms").replace("000ms", "s");
+
+        let fresh = store.get_client().await.expect("fresh client");
+        assert_eq!(show(&fresh, "lock_timeout").await, want_lock);
+        assert_eq!(show(&fresh, "statement_timeout").await, want_stmt);
+
+        store.reset_client().await;
+        let again = store.get_client().await.expect("reconnected client");
+        assert!(!Arc::ptr_eq(&fresh, &again), "reset must dial a new client");
+        assert_eq!(show(&again, "lock_timeout").await, want_lock);
+        assert_eq!(show(&again, "statement_timeout").await, want_stmt);
+
+        store.apply_migrations().await.expect("migrate");
+        let after = store.get_client().await.expect("client after migrate");
+        assert_eq!(show(&after, "lock_timeout").await, want_lock);
+        assert_eq!(show(&after, "statement_timeout").await, want_stmt);
     }
 }

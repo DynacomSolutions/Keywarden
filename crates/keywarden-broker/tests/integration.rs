@@ -2202,6 +2202,10 @@ async fn healthz_fails_when_listener_never_accepts() {
 // Tombstone id order must equal commit order (PostgreSQL only)
 // ---------------------------------------------------------------------------
 
+/// Both tests below hold the global revocation lock while they wait. They share one database,
+/// so they must not run at the same time.
+static REVOCATION_LOCK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A revoke waits for a row lock that a held-open transaction owns. A second revoke on
 /// another pod starts later. A node cursor moves to the highest id it sees, so the later
 /// revoke must not become visible before the waiting one, or the node loses the first one.
@@ -2214,6 +2218,7 @@ async fn postgres_tombstone_ids_become_visible_in_id_order() {
         );
         return;
     };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
     let prefix = format!("ord-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
     let tagged_dsn = dsn_with_application_name(&dsn, &prefix);
     let store_a = Arc::new(
@@ -2350,6 +2355,7 @@ async fn postgres_revoke_row_lock_wait_times_out_and_frees_the_global_lock() {
         );
         return;
     };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
     let prefix = format!("tmo-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
     let tagged = dsn_with_application_name(&dsn, &prefix);
     let mut cfg_a = PostgresConfig::without_tls(tagged.clone());
