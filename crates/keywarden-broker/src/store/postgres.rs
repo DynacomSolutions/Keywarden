@@ -1080,16 +1080,21 @@ impl Store for PostgresStore {
         // One statement: revoke the row if it is still active, tombstone every serial on it
         // and write the optional event and audit rows. `RETURNING` reads the row after any
         // lock wait, so a racing re-sign serial is included. The serial list is never written.
+        // The advisory lock comes first and gates `upd`, so it is taken before the grant row
+        // lock. `apply_revocation` uses the same order, so the two never deadlock. Every form
+        // of this statement (with or without event and audit) shares this prefix.
         let mut sql = String::from(
-            "WITH upd AS ( \
+            concat!("WITH ", revocation_order_lock_cte!(), ", \
+             upd AS ( \
                UPDATE \"grant\" SET state = 'revoked', updated_at = $2 \
-               WHERE id = $1 AND pod = $4 AND state = 'active' RETURNING *), \
+               WHERE id = $1 AND pod = $4 AND state = 'active' \
+                 AND EXISTS (SELECT 1 FROM lk) RETURNING *), \
              ins AS ( \
                INSERT INTO revocation \
                (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
                SELECT 'grant:' || u.id || ':' || s, s, u.id, u.pod, u.nodes, $3::text, $2::timestamptz \
                FROM upd u CROSS JOIN LATERAL unnest(u.serials) AS s \
-               ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1)",
+               ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1)"),
         );
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             vec![&grant_id, &at, &reason, &pod];

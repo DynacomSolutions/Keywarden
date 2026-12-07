@@ -2478,3 +2478,239 @@ async fn postgres_revoke_row_lock_wait_times_out_and_frees_the_global_lock() {
     drop(holder);
     conn_task.abort();
 }
+
+fn pg_test_grant(prefix: &str, serials: Vec<u64>) -> GrantRecord {
+    let now = OffsetDateTime::now_utc();
+    GrantRecord {
+        id: format!("{prefix}-grant"),
+        kind: GrantKind::Ssh,
+        pod: format!("{prefix}-pod"),
+        session: format!("{prefix}-sess"),
+        principal: Some("agent-0123456789".to_owned()),
+        key_fingerprint: Some("SHA256:testfp".to_owned()),
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::hours(1),
+        state: GrantState::Active,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials,
+        metadata: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// `revoke_grant` writes tombstones, so it must take the same advisory lock as every other
+/// writer of `revocation`. While it waits for the grant row lock, a writer for another pod
+/// must wait too. Otherwise that writer commits a higher id first, a node cursor moves past
+/// it and the node loses the lower tombstone. The test fails when the lock CTE is missing.
+#[tokio::test]
+async fn postgres_revoke_grant_does_not_let_a_later_writer_overtake_it() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
+    let prefix = format!("rgo-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let tagged = dsn_with_application_name(&dsn, &prefix);
+    let store_a = Arc::new(
+        PostgresStore::connect_and_migrate(PostgresConfig::without_tls(tagged.clone()))
+            .await
+            .expect("connect and migrate postgres"),
+    );
+    let store_b = Arc::new(PostgresStore::new(PostgresConfig::without_tls(tagged)).expect("pg b"));
+    let reader = PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("reader pg");
+    let now = OffsetDateTime::now_utc();
+    let grant = pg_test_grant(&prefix, vec![7200, 7201]);
+    store_a.insert_grant(&grant).await.expect("insert grant");
+    let baseline = reader
+        .list_revocations_after(0)
+        .await
+        .expect("baseline")
+        .iter()
+        .map(|r| r.id)
+        .max()
+        .unwrap_or(0);
+
+    let (holder, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("holder connection");
+    let conn_task = tokio::spawn(conn);
+    holder.batch_execute("BEGIN").await.expect("begin");
+    holder
+        .execute(
+            "UPDATE \"grant\" SET updated_at = updated_at WHERE id = $1",
+            &[&grant.id],
+        )
+        .await
+        .expect("lock grant row");
+
+    let first = {
+        let (s, g) = (Arc::clone(&store_a), grant.clone());
+        tokio::spawn(async move {
+            s.revoke_grant(&g.id, &g.pod, now, "order", None, None)
+                .await
+        })
+    };
+    let mut waiting = false;
+    for _ in 0..100 {
+        let n = holder
+            .query_one(
+                "SELECT count(*)::bigint FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND application_name = $1 \
+                   AND query LIKE '%UPDATE \"grant\" SET state%'",
+                &[&prefix],
+            )
+            .await
+            .expect("activity")
+            .get::<_, i64>(0);
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    assert!(waiting, "revoke_grant never waited for the row lock");
+
+    let second = {
+        let s = Arc::clone(&store_b);
+        let rev = NewRevocation {
+            tombstone_id: Some(format!("{prefix}-second")),
+            serial: Some(7299),
+            grant_id: format!("{prefix}-second-grant"),
+            pod: format!("{prefix}-other-pod"),
+            nodes: vec!["node-a".to_owned()],
+            reason: "order".to_owned(),
+            created_at: now,
+        };
+        tokio::spawn(async move { s.record_revocation(&rev).await })
+    };
+    tokio::time::sleep(StdDuration::from_millis(500)).await;
+    let visible_while_blocked: Vec<i64> = reader
+        .list_revocations_after(baseline)
+        .await
+        .expect("list while blocked")
+        .iter()
+        .map(|r| r.id)
+        .collect();
+
+    holder.batch_execute("COMMIT").await.expect("commit");
+    let revoked = first
+        .await
+        .expect("join")
+        .expect("revoke_grant")
+        .expect("grant was active");
+    let second = second.await.expect("join").expect("second writer");
+    drop(holder);
+    conn_task.abort();
+    assert_eq!(revoked.id, grant.id);
+    assert!(
+        visible_while_blocked.is_empty(),
+        "a later writer committed while revoke_grant waited: a node cursor would move past \
+         the grant tombstones (visible ids {visible_while_blocked:?})"
+    );
+    let grant_ids: Vec<i64> = reader
+        .list_revocations_after(baseline)
+        .await
+        .expect("list after")
+        .iter()
+        .filter(|r| r.grant_id == grant.id)
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(grant_ids.len(), 2, "one tombstone for each serial");
+    assert!(
+        grant_ids.iter().all(|id| *id < second.id),
+        "ids must follow commit order: grant {grant_ids:?}, second {}",
+        second.id
+    );
+}
+
+/// A `revoke_grant` that waits for a grant row lock holds the global revocation lock. The
+/// server must stop it with `lock_timeout`. The call must return a retryable error and never
+/// report success, in both forms: the combined statement and the fail-closed retry.
+#[tokio::test]
+async fn postgres_revoke_grant_row_lock_timeout_is_retryable_and_never_succeeds() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
+    let prefix = format!("rgt-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let mut cfg = PostgresConfig::without_tls(dsn_with_application_name(&dsn, &prefix));
+    cfg.max_retries = 1;
+    let store = PostgresStore::connect_and_migrate(cfg)
+        .await
+        .expect("connect and migrate postgres");
+    let other = PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("other pg");
+    let now = OffsetDateTime::now_utc();
+    let grant = pg_test_grant(&prefix, vec![7300]);
+    store.insert_grant(&grant).await.expect("insert grant");
+
+    let (holder, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("holder connection");
+    let conn_task = tokio::spawn(conn);
+    holder.batch_execute("BEGIN").await.expect("begin");
+    holder
+        .execute(
+            "UPDATE \"grant\" SET updated_at = updated_at WHERE id = $1",
+            &[&grant.id],
+        )
+        .await
+        .expect("lock grant row");
+
+    let event = NewGrantEvent {
+        grant_id: grant.id.clone(),
+        event_type: "revoke".to_owned(),
+        actor: "test".to_owned(),
+        details: serde_json::json!({}),
+        created_at: now,
+    };
+    for ev in [Some(&event), None] {
+        let started = std::time::Instant::now();
+        let res = store
+            .revoke_grant(&grant.id, &grant.pod, now, "timeout", ev, None)
+            .await;
+        let err = res.expect_err("a revoke that waits for the row lock must not succeed");
+        assert!(err.is_retryable(), "timeout must be retryable, got {err:?}");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(10),
+            "the server must stop the statement before the client timeout ({:?})",
+            started.elapsed()
+        );
+    }
+
+    // The global lock is free again and the grant is still active.
+    let free = tokio::time::timeout(
+        StdDuration::from_secs(3),
+        other.record_revocation(&NewRevocation {
+            tombstone_id: Some(format!("{prefix}-free")),
+            serial: Some(7399),
+            grant_id: format!("{prefix}-free-grant"),
+            pod: format!("{prefix}-other-pod"),
+            nodes: vec!["node-a".to_owned()],
+            reason: "timeout".to_owned(),
+            created_at: now,
+        }),
+    )
+    .await
+    .expect("the global lock must be free after the timeout")
+    .expect("record revocation");
+    assert!(free.id > 0);
+    holder.batch_execute("ROLLBACK").await.expect("rollback");
+    drop(holder);
+    conn_task.abort();
+    let after = store
+        .revoke_grant(&grant.id, &grant.pod, now, "retry", None, None)
+        .await
+        .expect("revoke after the lock is free")
+        .expect("grant still active");
+    assert_eq!(after.id, grant.id);
+}
