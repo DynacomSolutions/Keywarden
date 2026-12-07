@@ -3095,6 +3095,14 @@ impl BrokerService {
                     .iter()
                     .any(|r| r.tombstone_id.as_deref() == Some(item.tombstone_id.as_str()));
                 if !already_present {
+                    // Name the pod principal only for a spooled pod-wide tombstone: no serial
+                    // and no session scope. A node then ends the sessions of that user. A
+                    // session-scoped revoke with no serial has no node effect, so a revoke
+                    // for one session never ends another healthy session of the pod. The
+                    // pod comes from the broker's own record, never from a request body.
+                    let user =
+                        (item.serial.is_none() && item.session.is_none() && !item.pod.is_empty())
+                            .then(|| derive_principal(&item.pod));
                     records.push(RevocationRecord {
                         id: 0,
                         tombstone_id: Some(item.tombstone_id),
@@ -3104,6 +3112,7 @@ impl BrokerService {
                         nodes: item.nodes,
                         reason: item.reason,
                         created_at: item.created_at,
+                        user,
                     });
                 }
             }

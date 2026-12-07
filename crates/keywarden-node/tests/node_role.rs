@@ -760,11 +760,13 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
                 id: 2,
                 serial: Some(2002),
                 user: Some("agent-0123456789".to_owned()),
+                tombstone_id: None,
             },
             RevocationEntry {
                 id: 1,
                 serial: Some(1001),
                 user: None,
+                tombstone_id: None,
             },
         ],
         seen_after_ids: Vec::new(),
@@ -806,6 +808,7 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
             id: 3,
             serial: Some(3003),
             user: Some("agent-abcdef0123".to_owned()),
+            tombstone_id: None,
         });
     let second = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("second sync");
     assert_eq!(second.applied_count, 1);
@@ -859,11 +862,13 @@ fn revocation_sync_skips_serialless_tombstone_and_still_advances() {
                 id: 1,
                 serial: None,
                 user: None,
+                tombstone_id: None,
             },
             RevocationEntry {
                 id: 2,
                 serial: Some(5002),
                 user: None,
+                tombstone_id: None,
             },
         ],
         seen_after_ids: Vec::new(),
@@ -918,16 +923,19 @@ fn revocation_and_termination_reject_non_agent_usernames() {
                 id: 1,
                 serial: Some(4001),
                 user: Some("root".to_owned()),
+                tombstone_id: None,
             },
             RevocationEntry {
                 id: 2,
                 serial: Some(4002),
                 user: Some("thomas".to_owned()),
+                tombstone_id: None,
             },
             RevocationEntry {
                 id: 3,
                 serial: Some(4003),
                 user: Some("agent-0123456789".to_owned()),
+                tombstone_id: None,
             },
         ],
         seen_after_ids: Vec::new(),
@@ -1222,11 +1230,13 @@ fn revocation_sync_applies_spooled_id_zero_entry_without_moving_cursor() {
                 id: 5,
                 serial: Some(5005),
                 user: None,
+                tombstone_id: None,
             },
             RevocationEntry {
                 id: 0,
                 serial: Some(7007),
                 user: None,
+                tombstone_id: None,
             },
         ],
         seen_after_ids: Vec::new(),
@@ -1263,6 +1273,7 @@ fn revocation_sync_applies_spooled_id_zero_entry_without_moving_cursor() {
             id: 6,
             serial: Some(7007),
             user: None,
+            tombstone_id: None,
         });
     }
     let third = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("third sync");
@@ -1296,6 +1307,7 @@ fn revocation_sync_applies_spooled_entry_on_fresh_node_with_zero_cursor() {
             id: 0,
             serial: Some(9009),
             user: None,
+            tombstone_id: None,
         }],
         seen_after_ids: Vec::new(),
         submitted_attestations: Vec::new(),
@@ -1314,6 +1326,292 @@ fn revocation_sync_applies_spooled_entry_on_fresh_node_with_zero_cursor() {
     assert_eq!(res.applied_count, 1);
     assert_eq!(res.last_revocation_id, 0);
     assert_eq!(res.total_serials, 1);
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn revocation_sync_applies_spooled_pod_tombstone_by_user_without_moving_cursor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+
+    let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca_pub_str = ca_priv.public_key().to_openssh().unwrap();
+    fs::write(&cfg.ca_public_key_file, format!("{ca_pub_str}\n")).unwrap();
+
+    let user = "agent-0123456789";
+    let other = "agent-abcdef0123";
+    for (name, serial) in [(user, "41"), (other, "43")] {
+        let rec = UserRecord {
+            user: name.to_owned(),
+            uid: uid_for(name, &cfg),
+            thread: "t1".to_owned(),
+            pod: "p1".to_owned(),
+            session: "s1".to_owned(),
+            approval: "a1".to_owned(),
+            serial: serial.to_owned(),
+            key_id: "v1".to_owned(),
+            node: cfg.node.clone(),
+            first_seen: 1_750_000_000,
+            last_login: 1_750_000_000,
+            expires: 1_750_000_100,
+        };
+        write_user_record(&cfg, &rec).expect("write record");
+    }
+
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![RevocationEntry {
+            id: 0,
+            serial: None,
+            user: Some(user.to_owned()),
+            tombstone_id: Some("tomb-1".to_owned()),
+        }],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = MockSessionRuntime {
+        active: Mutex::new(BTreeMap::new()),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 0,
+    };
+
+    let first = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("first sync");
+    assert_eq!(first.last_revocation_id, 0);
+    assert_eq!(first.terminated_users, vec![user.to_owned()]);
+    let persisted = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(persisted.revoked_serials.contains(&41));
+    assert!(!persisted.revoked_serials.contains(&43));
+    assert_eq!(persisted.last_revocation_id, 0);
+
+    // A repeat poll applies no serial twice.
+    let second = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("second sync");
+    assert_eq!(second.applied_count, 0);
+    assert_eq!(second.last_revocation_id, 0);
+    assert!(
+        second.terminated_users.is_empty(),
+        "a repeat poll must not end sessions again"
+    );
+
+    // The spool flushes: a real entry with an id applies once.
+    {
+        let mut st = broker_state.lock().unwrap();
+        st.revocations.clear();
+        st.revocations.push(RevocationEntry {
+            id: 9,
+            serial: None,
+            user: Some(user.to_owned()),
+            tombstone_id: Some("tomb-1".to_owned()),
+        });
+    }
+    let third = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("third sync");
+    assert_eq!(third.applied_count, 1);
+    assert_eq!(third.last_revocation_id, 9);
+    let fourth = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("fourth sync");
+    assert_eq!(fourth.applied_count, 0);
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+fn spooled_user_record(cfg: &NodeConfig, user: &str, session: &str, serial: &str) {
+    let rec = UserRecord {
+        user: user.to_owned(),
+        uid: uid_for(user, cfg),
+        thread: "t1".to_owned(),
+        pod: "p1".to_owned(),
+        session: session.to_owned(),
+        approval: "a1".to_owned(),
+        serial: serial.to_owned(),
+        key_id: "v1".to_owned(),
+        node: cfg.node.clone(),
+        first_seen: 1_750_000_000,
+        last_login: 1_750_000_000,
+        expires: 1_750_000_100,
+    };
+    write_user_record(cfg, &rec).expect("write record");
+}
+
+fn write_test_ca(cfg: &NodeConfig) {
+    let ca_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let ca_pub_str = ca_priv.public_key().to_openssh().unwrap();
+    fs::write(&cfg.ca_public_key_file, format!("{ca_pub_str}\n")).unwrap();
+}
+
+fn idle_session_runtime() -> MockSessionRuntime {
+    MockSessionRuntime {
+        active: Mutex::new(BTreeMap::new()),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 0,
+    }
+}
+
+#[test]
+fn revocation_sync_repeat_poll_of_serial_entry_with_user_ends_no_sessions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+    let user = "agent-0123456789";
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![RevocationEntry {
+            id: 0,
+            serial: Some(7007),
+            user: Some(user.to_owned()),
+            tombstone_id: Some("tomb-s".to_owned()),
+        }],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = idle_session_runtime();
+
+    let first = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("first sync");
+    assert_eq!(first.applied_count, 1);
+    assert_eq!(first.terminated_users, vec![user.to_owned()]);
+    for _ in 0..2 {
+        let again = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("repeat sync");
+        assert_eq!(again.applied_count, 0);
+        assert!(
+            again.terminated_users.is_empty(),
+            "repeat poll ended sessions"
+        );
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn revocation_sync_user_only_entry_catches_a_reconnect_with_a_new_certificate() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+    let user = "agent-0123456789";
+    spooled_user_record(&cfg, user, "s1", "41");
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![RevocationEntry {
+            id: 0,
+            serial: None,
+            user: Some(user.to_owned()),
+            tombstone_id: Some("tomb-u".to_owned()),
+        }],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = idle_session_runtime();
+
+    let first = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("first sync");
+    assert_eq!(first.terminated_users, vec![user.to_owned()]);
+    let second = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("second sync");
+    assert!(second.terminated_users.is_empty());
+
+    // The pod logs in again with another certificate: the next poll catches it once.
+    spooled_user_record(&cfg, user, "s1", "44");
+    let third = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("third sync");
+    assert_eq!(third.applied_count, 1);
+    assert_eq!(third.terminated_users, vec![user.to_owned()]);
+    let persisted = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(persisted.revoked_serials.contains(&41));
+    assert!(persisted.revoked_serials.contains(&44));
+    let fourth = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("fourth sync");
+    assert!(fourth.terminated_users.is_empty());
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn revocation_sync_spooled_entry_without_user_leaves_a_healthy_session_alone() {
+    // The broker sends no user for a session-scoped revoke with no serial. A healthy session
+    // s2 of the same pod keeps its serial and is not ended.
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+    let user = "agent-0123456789";
+    spooled_user_record(&cfg, user, "s2", "50");
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![RevocationEntry {
+            id: 0,
+            serial: None,
+            user: None,
+            tombstone_id: Some("tomb-s1".to_owned()),
+        }],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = idle_session_runtime();
+
+    for _ in 0..2 {
+        let res = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("sync");
+        assert_eq!(res.applied_count, 0);
+        assert!(res.terminated_users.is_empty());
+    }
+    let persisted = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(!persisted.revoked_serials.contains(&50));
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn revocation_sync_reads_user_records_once_for_many_spooled_entries() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+    let users: Vec<String> = (0..300).map(|i| format!("agent-{i:010x}")).collect();
+    for (i, u) in users.iter().enumerate() {
+        spooled_user_record(&cfg, u, "s1", &format!("{}", 1000 + i));
+    }
+    let entries: Vec<RevocationEntry> = (0..2000)
+        .map(|i| RevocationEntry {
+            id: 0,
+            serial: None,
+            user: Some(users[i % users.len()].clone()),
+            tombstone_id: Some(format!("tomb-{i}")),
+        })
+        .collect();
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: entries,
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = idle_session_runtime();
+
+    let t0 = std::time::Instant::now();
+    let first = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("first sync");
+    let first_time = t0.elapsed();
+    let t1 = std::time::Instant::now();
+    let second = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("second sync");
+    let second_time = t1.elapsed();
+    eprintln!("2000 entries, 300 records: first {first_time:?}, repeat {second_time:?}");
+    assert_eq!(first.applied_count, 300);
+    assert_eq!(first.terminated_users.len(), 300);
+    assert_eq!(second.applied_count, 0);
+    assert!(second.terminated_users.is_empty());
+    assert!(
+        first_time < Duration::from_secs(3),
+        "first poll {first_time:?}"
+    );
+    assert!(
+        second_time < Duration::from_secs(3),
+        "repeat poll {second_time:?}"
+    );
 
     shutdown.store(true, Ordering::Relaxed);
     handle.join().expect("broker thread joined");

@@ -408,6 +408,7 @@ impl Store for InMemoryStore {
         }
         g.next_revocation_id += 1;
         let rec = RevocationRecord {
+            user: None,
             id: g.next_revocation_id,
             tombstone_id: revocation.tombstone_id.clone(),
             serial: revocation.serial,
@@ -506,6 +507,7 @@ impl Store for InMemoryStore {
             g.next_revocation_id += 1;
             let id = g.next_revocation_id;
             g.revocations.push(RevocationRecord {
+                user: None,
                 id,
                 tombstone_id: tid,
                 serial: Some(*serial),
@@ -573,6 +575,7 @@ impl Store for InMemoryStore {
             g.next_revocation_id += 1;
             let id = g.next_revocation_id;
             g.revocations.push(RevocationRecord {
+                user: None,
                 id,
                 tombstone_id: tid,
                 serial: extra.serial,
@@ -594,6 +597,7 @@ impl Store for InMemoryStore {
         }
         g.next_revocation_id += 1;
         let rec = RevocationRecord {
+            user: None,
             id: g.next_revocation_id,
             tombstone_id: revocation.tombstone_id.clone(),
             serial: revocation.serial,
