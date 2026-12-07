@@ -905,6 +905,26 @@ where
             }
         });
 
+        // Background stale pod label sweep. A failed run is counted and logged by the sweep.
+        let sweep_svc = Arc::clone(&service);
+        let mut sweep_rx = shutdown_rx.clone();
+        let sweep_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = sweep_rx.changed() => {
+                        if *sweep_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let _ = sweep_svc.sweep_stale_labels().await;
+                    }
+                }
+            }
+        });
+
         // Graceful SIGTERM / SIGINT handler.
         let sig_ready = Arc::clone(&ready);
         let sig_tx = shutdown_tx.clone();
@@ -929,6 +949,7 @@ where
         );
         let _ = shutdown_tx.send(true);
         let _ = flush_handle.await;
+        let _ = sweep_handle.await;
 
         agent_res.map_err(|e| e.to_string())?;
         node_res.map_err(|e| e.to_string())?;

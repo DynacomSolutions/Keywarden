@@ -37,6 +37,10 @@ struct Inner {
     tombstone_lag_seconds: BTreeMap<String, f64>,
     /// Store errors keyed by `op`.
     store_errors: BTreeMap<String, u64>,
+    /// Pod labels removed by the stale label sweep.
+    label_sweep_removed: u64,
+    /// Stale label sweep failures keyed by `stage` (`store` or `labeler`).
+    label_sweep_errors: BTreeMap<String, u64>,
     /// Audit or event writes that failed after the grant change landed, keyed by `op`.
     audit_write_failures: BTreeMap<String, u64>,
     /// Signer calls keyed by `(op, result)`.
@@ -145,6 +149,20 @@ impl BrokerMetrics {
     /// Increments `keywarden_store_errors_total{op}`.
     pub fn record_store_error(&self, op: &str) {
         *self.lock().store_errors.entry(op.to_owned()).or_insert(0) += 1;
+    }
+
+    /// Adds `count` to `keywarden_label_sweep_removed_total`.
+    pub fn record_label_sweep_removed(&self, count: u64) {
+        self.lock().label_sweep_removed += count;
+    }
+
+    /// Increments `keywarden_label_sweep_errors_total{stage}`.
+    pub fn record_label_sweep_error(&self, stage: &str) {
+        *self
+            .lock()
+            .label_sweep_errors
+            .entry(stage.to_owned())
+            .or_insert(0) += 1;
     }
 
     /// Increments `keywarden_audit_write_failures_total{op}`.
@@ -350,6 +368,22 @@ impl BrokerMetrics {
         );
         for (op, c) in &g.store_errors {
             let _ = writeln!(o, "{m}{{op=\"{}\"}} {c}", esc(op));
+        }
+
+        let m = "keywarden_label_sweep_removed_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Label removal calls made by the stale label sweep (a call for an absent label is a no-op).\n# TYPE {m} counter\n{m} {}",
+            g.label_sweep_removed
+        );
+
+        let m = "keywarden_label_sweep_errors_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Label sweep failures by stage.\n# TYPE {m} counter"
+        );
+        for (stage, c) in &g.label_sweep_errors {
+            let _ = writeln!(o, "{m}{{stage=\"{}\"}} {c}", esc(stage));
         }
 
         let m = "keywarden_audit_write_failures_total";

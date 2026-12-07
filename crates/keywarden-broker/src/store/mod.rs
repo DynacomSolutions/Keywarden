@@ -388,6 +388,24 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError>;
 
+    /// Lists grants that carry a pod access label and are no longer active, for the label sweep.
+    ///
+    /// A grant is listed when it ended at or after `since` and its `id` sorts after `after_id`:
+    /// either its state is not active and `updated_at >= since`, or it is still marked active
+    /// but `expires_at` is in `(since .. now]`. Only grants of kind `metrics-scrape` or with a
+    /// `label_key` in their metadata are listed. The result is ordered by `id` and holds at most
+    /// `limit` rows. The read takes no row lock. The default returns no rows, so a driver that
+    /// does not override it never triggers a removal.
+    async fn list_ended_label_grants(
+        &self,
+        _now: OffsetDateTime,
+        _since: OffsetDateTime,
+        _after_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        Ok(Vec::new())
+    }
+
     /// Counts active grants grouped by `GrantKind` at `now`.
     async fn count_active_grants_by_kind(
         &self,

@@ -657,6 +657,32 @@ impl Store for PostgresStore {
         .await
     }
 
+    async fn list_ended_label_grants(
+        &self,
+        now: OffsetDateTime,
+        since: OffsetDateTime,
+        after_id: &str,
+        limit: usize,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM \"grant\" \
+                     WHERE id > $1 \
+                       AND (kind = 'metrics-scrape' OR jsonb_exists(metadata, 'label_key')) \
+                       AND ((state <> 'active' AND updated_at >= $3) \
+                            OR (state = 'active' AND expires_at <= $2 AND expires_at >= $3)) \
+                     ORDER BY id ASC LIMIT $4",
+                    &[&after_id, &now, &since, &limit],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+
     async fn count_active_grants_by_kind(
         &self,
         now: OffsetDateTime,
