@@ -40,6 +40,8 @@ pub const MAX_CONNS_PER_POD: usize = 8;
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Time without a new connection before a shut down agent server drops its listener.
 const SHUTDOWN_QUIET_PERIOD: Duration = Duration::from_millis(100);
+/// Upper bound for the accept window after shutdown, whatever the connection rate.
+const SHUTDOWN_ACCEPT_MAX: Duration = Duration::from_secs(2);
 static LINK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Counts active agent connections per pod UID.
@@ -333,17 +335,22 @@ impl AgentServer {
         let pod_limiter = PodConnLimiter::new(MAX_CONNS_PER_POD);
 
         // After shutdown fires the server keeps accepting until no connection arrives for
-        // `SHUTDOWN_QUIET_PERIOD`. A client can resolve the stable symlink to this socket
-        // just before the rollout renames it. Its `connect(2)` then waits in the kernel
-        // accept queue. Dropping the listener with that connection queued resets it.
+        // `SHUTDOWN_QUIET_PERIOD`, but never longer than `SHUTDOWN_ACCEPT_MAX` in total. A
+        // client can resolve the stable symlink to this socket just before the rollout
+        // renames it. Its `connect(2)` then waits in the kernel accept queue. Dropping the
+        // listener with that connection queued resets it. The hard cap stops a client that
+        // connects without pause from holding the server in this window.
         let mut quiet_deadline: Option<tokio::time::Instant> = None;
+        let mut hard_deadline = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
                 _ = shutdown.changed(), if quiet_deadline.is_none() => {
                     if *shutdown.borrow() {
                         self.ready.store(false, Ordering::Release);
-                        quiet_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD);
+                        let now = tokio::time::Instant::now();
+                        hard_deadline = now + SHUTDOWN_ACCEPT_MAX;
+                        quiet_deadline = Some(now + SHUTDOWN_QUIET_PERIOD);
                     }
                 }
                 _ = tokio::time::sleep_until(quiet_deadline.unwrap_or_else(tokio::time::Instant::now)),
@@ -355,31 +362,31 @@ impl AgentServer {
                     match accept_res {
                         Ok((stream, _)) => {
                             if quiet_deadline.is_some() {
-                                quiet_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD);
+                                let next = tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD;
+                                quiet_deadline = Some(next.min(hard_deadline));
                             }
-                            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                                // Bounded write in its own task so a slow peer cannot stall accept.
-                                tasks.spawn(async move {
-                                    let mut s = stream;
-                                    let _ = tokio::time::timeout(
-                                        BUSY_WRITE_TIMEOUT,
-                                        write_json_line(&mut s, &agent_err("too_many_connections", true, "connection limit reached")),
-                                    )
-                                    .await;
-                                });
-                                continue;
-                            };
-                            let svc = Arc::clone(&self.service);
-                            let resolver = Arc::clone(&self.resolver);
-                            let limiter = Arc::clone(&pod_limiter);
-                            tasks.spawn(async move {
-                                let _permit = permit;
-                                handle_agent_conn(stream, svc, resolver, limiter).await;
-                            });
+                            self.dispatch(stream, &sem, &pod_limiter, &mut tasks);
                         }
+                        // In the shutdown window, drain in-flight RPCs instead of aborting them.
+                        Err(_) if quiet_deadline.is_some() => break,
                         Err(e) => return Err(BrokerError::Io(format!("agent accept error: {e}"))),
                     }
                 }
+            }
+        }
+
+        // The quiet timer can win while connections wait in the accept queue (for example
+        // after a long task stall). Accept what is already queued, without waiting, so
+        // that dropping the listener does not reset it. The hard cap bounds this loop.
+        while tokio::time::Instant::now() < hard_deadline {
+            let queued = std::future::poll_fn(|cx| match self.listener.poll_accept(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            match queued {
+                Some(Ok((stream, _))) => self.dispatch(stream, &sem, &pod_limiter, &mut tasks),
+                Some(Err(_)) | None => break,
             }
         }
 
@@ -388,6 +395,38 @@ impl AgentServer {
         while tasks.join_next().await.is_some() {}
         let _ = fs::remove_file(&self.pod_socket_path);
         Ok(())
+    }
+
+    /// Starts the handler task for one accepted connection, or answers `too_many_connections`.
+    fn dispatch(
+        &self,
+        stream: UnixStream,
+        sem: &Arc<tokio::sync::Semaphore>,
+        pod_limiter: &Arc<PodConnLimiter>,
+        tasks: &mut JoinSet<()>,
+    ) {
+        let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
+            // Bounded write in its own task so a slow peer cannot stall accept.
+            tasks.spawn(async move {
+                let mut s = stream;
+                let _ = tokio::time::timeout(
+                    BUSY_WRITE_TIMEOUT,
+                    write_json_line(
+                        &mut s,
+                        &agent_err("too_many_connections", true, "connection limit reached"),
+                    ),
+                )
+                .await;
+            });
+            return;
+        };
+        let svc = Arc::clone(&self.service);
+        let resolver = Arc::clone(&self.resolver);
+        let limiter = Arc::clone(pod_limiter);
+        tasks.spawn(async move {
+            let _permit = permit;
+            handle_agent_conn(stream, svc, resolver, limiter).await;
+        });
     }
 }
 
