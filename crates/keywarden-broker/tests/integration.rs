@@ -2197,3 +2197,262 @@ async fn healthz_fails_when_listener_never_accepts() {
     let _ = tx.send(true);
     task.await.expect("join").expect("clean");
 }
+
+// ---------------------------------------------------------------------------
+// Tombstone id order must equal commit order (PostgreSQL only)
+// ---------------------------------------------------------------------------
+
+/// Both tests below hold the global revocation lock while they wait. They share one database,
+/// so they must not run at the same time.
+static REVOCATION_LOCK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A revoke waits for a row lock that a held-open transaction owns. A second revoke on
+/// another pod starts later. A node cursor moves to the highest id it sees, so the later
+/// revoke must not become visible before the waiting one, or the node loses the first one.
+#[tokio::test]
+async fn postgres_tombstone_ids_become_visible_in_id_order() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
+    let prefix = format!("ord-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let tagged_dsn = dsn_with_application_name(&dsn, &prefix);
+    let store_a = Arc::new(
+        PostgresStore::connect_and_migrate(PostgresConfig::without_tls(tagged_dsn.clone()))
+            .await
+            .expect("connect and migrate postgres"),
+    );
+    let store_b =
+        Arc::new(PostgresStore::new(PostgresConfig::without_tls(tagged_dsn)).expect("second pg"));
+    // A third store reads while store_a is blocked, so the read does not depend on a timeout.
+    let reader = PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("reader pg");
+    let now = OffsetDateTime::now_utc();
+    let grant = GrantRecord {
+        id: format!("{prefix}-grant"),
+        kind: GrantKind::Ssh,
+        pod: format!("{prefix}-pod"),
+        session: format!("{prefix}-sess"),
+        principal: Some("agent-0123456789".to_owned()),
+        key_fingerprint: Some("SHA256:testfp".to_owned()),
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::hours(1),
+        state: GrantState::Active,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![7000],
+        metadata: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    store_a.insert_grant(&grant).await.expect("insert grant");
+    let revocation = |name: &str, pod: &str, serial: u64| NewRevocation {
+        tombstone_id: Some(format!("{prefix}-{name}")),
+        serial: Some(serial),
+        grant_id: format!("{prefix}-{name}-grant"),
+        pod: pod.to_owned(),
+        nodes: vec!["node-a".to_owned()],
+        reason: "order".to_owned(),
+        created_at: now + Duration::seconds(1),
+    };
+    let baseline = reader
+        .list_revocations_after(0)
+        .await
+        .expect("baseline")
+        .iter()
+        .map(|r| r.id)
+        .max()
+        .unwrap_or(0);
+
+    // Hold the row lock on the grant with a separate connection.
+    let (holder, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("holder connection");
+    let conn_task = tokio::spawn(conn);
+    holder.batch_execute("BEGIN").await.expect("begin");
+    holder
+        .execute(
+            "UPDATE \"grant\" SET updated_at = updated_at WHERE id = $1",
+            &[&grant.id],
+        )
+        .await
+        .expect("lock grant row");
+
+    let first = {
+        let (s, g) = (Arc::clone(&store_a), grant.clone());
+        let rev = revocation("first", &g.pod, 7000);
+        tokio::spawn(async move { s.apply_revocation(&g.pod, Some(&g.session), &rev).await })
+    };
+    // Wait until the first revoke waits for the row lock.
+    let mut waiting = false;
+    for _ in 0..100 {
+        let n = holder
+            .query_one(
+                "SELECT count(*)::bigint FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND application_name = $1 \
+                   AND query LIKE '%UPDATE \"grant\" SET state%'",
+                &[&prefix],
+            )
+            .await
+            .expect("activity")
+            .get::<_, i64>(0);
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    assert!(waiting, "first revoke never waited for the row lock");
+
+    // The second revoke starts later and may finish first or wait. Both are allowed.
+    let second = {
+        let s = Arc::clone(&store_b);
+        let rev = revocation("second", &format!("{prefix}-other-pod"), 7001);
+        tokio::spawn(async move { s.record_revocation(&rev).await })
+    };
+    tokio::time::sleep(StdDuration::from_millis(500)).await;
+    let visible_while_blocked: Vec<i64> = reader
+        .list_revocations_after(baseline)
+        .await
+        .expect("list while blocked")
+        .iter()
+        .map(|r| r.id)
+        .collect();
+
+    holder.batch_execute("COMMIT").await.expect("commit");
+    let first = first.await.expect("join").expect("first revoke");
+    let second = second.await.expect("join").expect("second revoke");
+    drop(holder);
+    conn_task.abort();
+    let (first_id, second_id) = (first.id, second.id);
+    assert!(
+        !(visible_while_blocked.iter().any(|id| *id > first_id)
+            && !visible_while_blocked.contains(&first_id)),
+        "a node reading now would move its cursor past tombstone {first_id} and lose it \
+         (visible ids {visible_while_blocked:?}, second id {second_id})"
+    );
+    assert!(first_id < second_id, "ids must follow commit order");
+}
+
+fn dsn_with_application_name(dsn: &str, name: &str) -> String {
+    let sep = if dsn.contains('?') { '&' } else { '?' };
+    format!("{dsn}{sep}application_name={name}")
+}
+
+/// A revoke that waits for a grant row lock holds the global revocation lock. The server must
+/// stop that statement on its own, because the 10 s client timeout leaves the backend running.
+/// The revoke must return a retryable error. Then the global lock must be free again.
+#[tokio::test]
+async fn postgres_revoke_row_lock_wait_times_out_and_frees_the_global_lock() {
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
+    let prefix = format!("tmo-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let tagged = dsn_with_application_name(&dsn, &prefix);
+    let mut cfg_a = PostgresConfig::without_tls(tagged.clone());
+    cfg_a.max_retries = 1;
+    let store_a = Arc::new(
+        PostgresStore::connect_and_migrate(cfg_a)
+            .await
+            .expect("connect and migrate postgres"),
+    );
+    let store_b = PostgresStore::new(PostgresConfig::without_tls(dsn.clone())).expect("second pg");
+    let now = OffsetDateTime::now_utc();
+    let grant = GrantRecord {
+        id: format!("{prefix}-grant"),
+        kind: GrantKind::Ssh,
+        pod: format!("{prefix}-pod"),
+        session: format!("{prefix}-sess"),
+        principal: Some("agent-0123456789".to_owned()),
+        key_fingerprint: Some("SHA256:testfp".to_owned()),
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::hours(1),
+        state: GrantState::Active,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![7100],
+        metadata: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    store_a.insert_grant(&grant).await.expect("insert grant");
+    let revocation = |name: &str, serial: u64| NewRevocation {
+        tombstone_id: Some(format!("{prefix}-{name}")),
+        serial: Some(serial),
+        grant_id: format!("{prefix}-{name}-grant"),
+        pod: grant.pod.clone(),
+        nodes: vec!["node-a".to_owned()],
+        reason: "timeout".to_owned(),
+        created_at: now + Duration::seconds(1),
+    };
+
+    let (holder, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("holder connection");
+    let conn_task = tokio::spawn(conn);
+    holder.batch_execute("BEGIN").await.expect("begin");
+    holder
+        .execute(
+            "UPDATE \"grant\" SET updated_at = updated_at WHERE id = $1",
+            &[&grant.id],
+        )
+        .await
+        .expect("lock grant row");
+
+    let started = std::time::Instant::now();
+    let first = {
+        let (s, g) = (Arc::clone(&store_a), grant.clone());
+        let rev = revocation("first", 7100);
+        tokio::spawn(async move { s.apply_revocation(&g.pod, Some(&g.session), &rev).await })
+    };
+    let err = first
+        .await
+        .expect("join")
+        .expect_err("a revoke that waits for the row lock must time out");
+    assert!(err.is_retryable(), "timeout must be retryable, got {err:?}");
+    assert!(
+        started.elapsed() < StdDuration::from_secs(10),
+        "the server must stop the statement before the 10 s client timeout ({:?})",
+        started.elapsed()
+    );
+
+    // The holder still owns the row lock. The global lock must be free for another revoke.
+    let second = tokio::time::timeout(
+        StdDuration::from_secs(3),
+        store_b.record_revocation(&revocation("second", 7101)),
+    )
+    .await
+    .expect("second revoke must not wait for an orphan statement")
+    .expect("second revoke");
+    assert!(second.id > 0);
+
+    // No backend of the first store is left behind.
+    let leftover = holder
+        .query_one(
+            "SELECT count(*)::bigint FROM pg_stat_activity \
+             WHERE application_name = $1 AND state = 'active' AND pid <> pg_backend_pid() \
+               AND query LIKE '%UPDATE \"grant\" SET state%'",
+            &[&prefix],
+        )
+        .await
+        .expect("activity")
+        .get::<_, i64>(0);
+    assert_eq!(
+        leftover, 0,
+        "the timed-out revoke must not stay on the server"
+    );
+
+    holder.batch_execute("ROLLBACK").await.expect("rollback");
+    drop(holder);
+    conn_task.abort();
+}
