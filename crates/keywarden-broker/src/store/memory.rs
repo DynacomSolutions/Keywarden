@@ -131,9 +131,10 @@ fn check_update_allowed(g: &Inner, grant: &GrantRecord) -> Result<(), BrokerErro
     }
 }
 
-/// Returns `grant` with the serials and `child_pods` already stored on the row preserved first,
-/// so an update never drops a serial or child pod that a concurrent re-sign or delegated grant
-/// wrote (the Postgres store does the same in SQL).
+/// Returns `grant` with the serials, `child_pods`, and `approval_tokens` already stored on
+/// the row preserved first, so an update never drops a serial, child pod, or approval token
+/// that a concurrent re-sign, extend, amend, or delegated grant wrote (the Postgres store does
+/// the same in SQL).
 fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
     let mut merged = grant.clone();
     if let Some(stored) = g.grants.get(&grant.id) {
@@ -145,23 +146,25 @@ fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
         }
         merged.serials = serials;
 
-        if let Some(stored_children) = stored
-            .metadata
-            .get("child_pods")
-            .and_then(serde_json::Value::as_array)
-        {
-            if let Some(obj) = merged.metadata.as_object_mut() {
-                let mut combined = stored_children.clone();
-                if let Some(new_children) =
-                    obj.get("child_pods").and_then(serde_json::Value::as_array)
-                {
-                    for item in new_children {
-                        if !combined.contains(item) {
-                            combined.push(item.clone());
+        for array_key in ["child_pods", "approval_tokens"] {
+            if let Some(stored_items) = stored
+                .metadata
+                .get(array_key)
+                .and_then(serde_json::Value::as_array)
+            {
+                if let Some(obj) = merged.metadata.as_object_mut() {
+                    let mut combined = stored_items.clone();
+                    if let Some(new_items) =
+                        obj.get(array_key).and_then(serde_json::Value::as_array)
+                    {
+                        for item in new_items {
+                            if !combined.contains(item) {
+                                combined.push(item.clone());
+                            }
                         }
                     }
+                    obj.insert(array_key.to_owned(), serde_json::Value::Array(combined));
                 }
-                obj.insert("child_pods".to_owned(), serde_json::Value::Array(combined));
             }
         }
     }
@@ -590,6 +593,25 @@ impl Store for InMemoryStore {
                 created_at: at,
             });
         }
+        for child in super::child_pod_tombstones(std::slice::from_ref(&revoked), at, None, reason) {
+            let tid = child.tombstone_id.clone();
+            if g.revocations.iter().any(|r| r.tombstone_id == tid) {
+                continue;
+            }
+            g.next_revocation_id += 1;
+            let id = g.next_revocation_id;
+            g.revocations.push(RevocationRecord {
+                user: None,
+                id,
+                tombstone_id: tid,
+                serial: child.serial,
+                grant_id: child.grant_id,
+                pod: child.pod,
+                nodes: child.nodes,
+                reason: child.reason,
+                created_at: child.created_at,
+            });
+        }
         if let Some(event) = event {
             g.next_event_id += 1;
             let id = g.next_event_id;
@@ -656,6 +678,31 @@ impl Store for InMemoryStore {
                 nodes: extra.nodes,
                 reason: extra.reason,
                 created_at: extra.created_at,
+            });
+        }
+        // Tombstone every child pod recorded on revoked SSH grants atomically under the lock.
+        for child in super::child_pod_tombstones(
+            &revoked,
+            revocation.created_at,
+            Some(&revocation.nodes),
+            &revocation.reason,
+        ) {
+            let tid = child.tombstone_id.clone();
+            if g.revocations.iter().any(|r| r.tombstone_id == tid) {
+                continue;
+            }
+            g.next_revocation_id += 1;
+            let id = g.next_revocation_id;
+            g.revocations.push(RevocationRecord {
+                user: None,
+                id,
+                tombstone_id: tid,
+                serial: child.serial,
+                grant_id: child.grant_id,
+                pod: child.pod,
+                nodes: child.nodes,
+                reason: child.reason,
+                created_at: child.created_at,
             });
         }
         if let Some(ref tid) = revocation.tombstone_id {

@@ -194,6 +194,10 @@ impl H {
             delegated_from_pod: None,
             delegated_from_session: None,
             delegated_thread_id: None,
+            delegated_ancestor_thread_ids: None,
+            delegated_approval_tokens: None,
+            parent_first_grant_at: None,
+            parent_expires_at: None,
         }
     }
 }

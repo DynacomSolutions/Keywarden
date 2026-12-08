@@ -14,9 +14,9 @@ use keywarden_broker::{
     AwsGateTransport, AwsSsoReadRequest, BrokerConfig, BrokerError, BrokerService,
     CloudwardenSecretRequest, DbGateTransport, DbReadQueryRequest, DbReadRequest, GrantKind,
     GrantRecord, GrantState, GwsGateTransport, GwsTokenRequest, InMemoryStore,
-    MetricsScrapeRequest, PeerIdentity, RecordingPodLabeler, RevokeAccessRequest, RevokeSpool,
-    SecretsGateTransport, SignerClient, SshAccessRequest, StaticThreadLineageResolver, Store,
-    ThreadLineage,
+    MetricsScrapeRequest, PeerIdentity, PodLabeler, RecordingPodLabeler, RevokeAccessRequest,
+    RevokeRequest, RevokeSpool, SecretsGateTransport, SignerClient, SshAccessRequest,
+    StaticThreadLineageResolver, Store, ThreadLineage,
 };
 use keywarden_db_gate::{
     DbQueryResult, DropResponse, HealthzResponse as DbHealthz, MintResponse, SweepResponse,
@@ -1402,5 +1402,952 @@ async fn non_ssh_gates_support_scoped_inheritance_and_target_isolation() {
     assert!(
         labeler.labels_for_pod("agents", "pod-child").is_empty(),
         "child metrics label must be removed when parent grant is revoked"
+    );
+}
+
+/// Test 8: Cross-node SSH delegation with TWO separate signers and brokers sharing one Store.
+/// Parent signs on Node A (Signer A); child runs on Node B (Signer B with empty state.json) and
+/// obtains a delegated SSH certificate offline-verified from the parent's signed approval tokens.
+#[tokio::test]
+async fn test8_cross_node_delegated_ssh_works_across_two_separate_signers() {
+    let dir = TempDir::new().expect("tempdir");
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid timestamp");
+    let clock = Arc::new(Mutex::new(now));
+
+    let issuer_sk = SigningKey::from_bytes(&[11u8; 32]);
+    let mut issuer_keys = TrustedKeyRing::new();
+    issuer_keys
+        .insert(
+            TrustedKey::from_bytes(
+                "issuer-1",
+                "approval-service",
+                issuer_sk.verifying_key().to_bytes(),
+            )
+            .expect("trusted key"),
+        )
+        .expect("insert issuer key");
+
+    let node_a_sk = SigningKey::from_bytes(&[31u8; 32]);
+    let node_b_sk = SigningKey::from_bytes(&[32u8; 32]);
+    let mut node_keys = NodeKeyRing::new();
+    node_keys
+        .insert_bytes("node-a", node_a_sk.verifying_key().to_bytes())
+        .expect("node-a");
+    node_keys
+        .insert_bytes("node-b", node_b_sk.verifying_key().to_bytes())
+        .expect("node-b");
+
+    let ca_private = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).expect("gen ca");
+    let ca_key_path = dir.path().join("ca_ed25519");
+    std::fs::write(
+        &ca_key_path,
+        ca_private
+            .to_openssh(ssh_key::LineEnding::LF)
+            .expect("ca pem")
+            .as_bytes(),
+    )
+    .expect("write ca key");
+
+    let start_signer = |name: &str| {
+        let state_dir = dir.path().join(format!("state-{name}"));
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+        let sock = dir.path().join(format!("signer-{name}.sock"));
+        let ca = CaSigner::from_file(&ca_key_path, false).expect("load ca");
+        let ca_fp = ca.fingerprint().to_owned();
+        let mut cfg = SignerConfig::new(
+            "cross-deploy",
+            state_dir,
+            issuer_keys.clone(),
+            node_keys.clone(),
+        );
+        cfg.strict_perms = false;
+        let clk = Arc::clone(&clock);
+        let svc = Arc::new(
+            SignerService::with_clock(
+                cfg,
+                ca,
+                Arc::new(move || *clk.lock().unwrap_or_else(|e| e.into_inner())),
+            )
+            .expect("signer service"),
+        );
+        let server = SignerServer::bind(
+            ServerConfig {
+                socket_path: sock.clone(),
+                allowed_broker_uid: current_uid(),
+                strict_perms: false,
+                enable_seccomp: false,
+            },
+            svc,
+        )
+        .expect("bind signer");
+        let shutdown = server.shutdown_handle();
+        let handle = std::thread::spawn(move || {
+            let _ = server.serve();
+        });
+        (sock, ca_fp, shutdown, handle)
+    };
+
+    let (sock_a, ca_fp, shutdown_a, handle_a) = start_signer("node-a");
+    let (sock_b, _, shutdown_b, handle_b) = start_signer("node-b");
+
+    let resolver = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-parent-a",
+                ThreadLineage {
+                    thread_id: "thr-parent".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-parent".to_owned()),
+                    ancestor_thread_ids: Vec::new(),
+                },
+            )
+            .with_pod(
+                "pod-child-b",
+                ThreadLineage {
+                    thread_id: "thr-child-b".to_owned(),
+                    parent_thread_id: Some("thr-parent".to_owned()),
+                    root_thread_id: Some("thr-parent".to_owned()),
+                    ancestor_thread_ids: vec!["thr-parent".to_owned()],
+                },
+            ),
+    );
+
+    let shared_store = Arc::new(InMemoryStore::new());
+    let make_broker = |name: &str, sock: &std::path::Path| {
+        let spool = RevokeSpool::open(dir.path().join(format!("spool-{name}"))).expect("spool");
+        let mut cfg = BrokerConfig::new("cross-deploy", issuer_keys.clone(), node_keys.clone());
+        cfg.lineage_resolver =
+            Some(Arc::clone(&resolver) as Arc<dyn keywarden_broker::ThreadLineageResolver>);
+        let clk = Arc::clone(&clock);
+        Arc::new(
+            BrokerService::with_clock(
+                cfg,
+                Arc::clone(&shared_store) as Arc<dyn Store>,
+                SignerClient::new(sock, current_uid()),
+                spool,
+                Arc::new(move || *clk.lock().unwrap_or_else(|e| e.into_inner())),
+            )
+            .expect("broker"),
+        )
+    };
+
+    let broker_a = make_broker("node-a", &sock_a);
+    let broker_b = make_broker("node-b", &sock_b);
+
+    // Attest node-a and node-b into the shared store.
+    for (node, sk) in [("node-a", &node_a_sk), ("node-b", &node_b_sk)] {
+        let raw = sign_attestation(
+            sk,
+            &NodeAttestation {
+                node: node.to_owned(),
+                ca_fingerprint: ca_fp.clone(),
+                timestamp: format_utc_rfc3339(now).expect("ts"),
+                sshd_config_ok: true,
+                revoked_keys_readable: true,
+                loopback_test_ok: true,
+            },
+        )
+        .expect("sign att");
+        broker_a.submit_attestation(&raw).await.expect("submit att");
+    }
+
+    // Parent signs on Node A with `thread_and_children`.
+    let tok = sign_token(
+        &issuer_sk,
+        "issuer-1",
+        &TokenClaims {
+            iss: "approval-service".to_owned(),
+            aud: "keywarden:cross-deploy".to_owned(),
+            kind: TokenKind::Ssh,
+            pod: "pod-parent-a".to_owned(),
+            session: "sess-parent".to_owned(),
+            nodes: Some(vec!["node-a".to_owned(), "node-b".to_owned()]),
+            minutes: 45,
+            jti: "jti_cross_node_broker_001".to_owned(),
+            iat: format_utc_rfc3339(now).expect("iat"),
+            exp: format_utc_rfc3339(now + Duration::seconds(TOKEN_LIFETIME_SECONDS)).expect("exp"),
+            approver: "owner-1".to_owned(),
+            version: SUPPORTED_VERSION,
+            key: None,
+            tenant: None,
+            secret: None,
+            account: None,
+            scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
+            grant_scope: Some(GrantScope::ThreadAndChildren),
+            thread_id: Some("thr-parent".to_owned()),
+            target_threads: None,
+        },
+    )
+    .expect("sign token");
+
+    let parent_principal = derive_principal("pod-parent-a");
+    let parent_resp = broker_a
+        .request_ssh(
+            peer_for("pod-parent-a"),
+            SshAccessRequest {
+                session: "sess-parent".to_owned(),
+                user: parent_principal.clone(),
+                thread: "thr-parent".to_owned(),
+                principal: parent_principal,
+                public_key: make_pubkey(),
+                nodes: vec!["node-a".to_owned(), "node-b".to_owned()],
+                minutes: Some(45),
+                token: Some(tok),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("parent ssh on Node A");
+
+    // Advance 15 minutes (past the 10-minute approval token issue window) and re-attest node-b.
+    {
+        let mut g = clock.lock().unwrap();
+        *g += Duration::minutes(15);
+    }
+    let t1 = *clock.lock().unwrap();
+    let raw_b = sign_attestation(
+        &node_b_sk,
+        &NodeAttestation {
+            node: "node-b".to_owned(),
+            ca_fingerprint: ca_fp.clone(),
+            timestamp: format_utc_rfc3339(t1).expect("ts"),
+            sshd_config_ok: true,
+            revoked_keys_readable: true,
+            loopback_test_ok: true,
+        },
+    )
+    .expect("sign att b");
+    broker_b
+        .submit_attestation(&raw_b)
+        .await
+        .expect("submit att b");
+
+    // Child pod on Node B calls Broker B -> Signer B (which has NO local state.json entry for parent).
+    let child_principal = derive_principal("pod-child-b");
+    let child_resp = broker_b
+        .request_ssh(
+            peer_for("pod-child-b"),
+            SshAccessRequest {
+                session: "sess-child-b".to_owned(),
+                user: child_principal.clone(),
+                thread: "thr-child-b".to_owned(),
+                principal: child_principal.clone(),
+                public_key: make_pubkey(),
+                nodes: vec!["node-b".to_owned()],
+                minutes: Some(10),
+                token: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("cross-node child ssh on Node B succeeds");
+    assert_eq!(child_resp.grant_id, parent_resp.grant_id);
+    assert_eq!(child_resp.sign.principal, child_principal);
+
+    // Revoking parent on Node A tombstones both the child serial and child pod atomically.
+    broker_a
+        .revoke_access(
+            peer_for("pod-parent-a"),
+            RevokeAccessRequest {
+                kind: "ssh".to_owned(),
+                target: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("parent revoke on Node A");
+    let revs = shared_store
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    assert!(revs
+        .iter()
+        .any(|r| r.serial == Some(child_resp.sign.serial)));
+    assert!(revs.iter().any(|r| {
+        r.tombstone_id.as_deref()
+            == Some(format!("grant:{}:child-pod:pod-child-b", parent_resp.grant_id).as_str())
+    }));
+
+    shutdown_a.store(true, Ordering::Release);
+    shutdown_b.store(true, Ordering::Release);
+    let _ = handle_a.join();
+    let _ = handle_b.join();
+}
+
+/// Test 9: Revoking a parent grant via `revoke()` while the store is offline spools a
+/// `record_only` child-pod tombstone. When flushed, it MUST NOT revoke an unrelated active
+/// grant owned directly by `child_pod`.
+#[tokio::test]
+async fn test9_spooled_parent_revoke_preserves_unrelated_active_grant_owned_by_child_pod() {
+    let resolver = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-parent",
+                ThreadLineage {
+                    thread_id: "thr-parent".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-parent".to_owned()),
+                    ancestor_thread_ids: Vec::new(),
+                },
+            )
+            .with_pod(
+                "pod-child",
+                ThreadLineage {
+                    thread_id: "thr-child".to_owned(),
+                    parent_thread_id: Some("thr-parent".to_owned()),
+                    root_thread_id: Some("thr-parent".to_owned()),
+                    ancestor_thread_ids: vec!["thr-parent".to_owned()],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a", "node-b"], Some(resolver), |_| {}).await;
+
+    // 1. Parent obtains a scoped SSH grant on node-a.
+    let parent_tok = h.sign_ssh_token(
+        "pod-parent",
+        "sess-parent",
+        &["node-a"],
+        30,
+        "jti_parent_spool_000001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    let parent_resp = h
+        .service
+        .request_ssh(
+            peer_for("pod-parent"),
+            h.ssh_req(
+                "pod-parent",
+                "sess-parent",
+                "thr-parent",
+                &["node-a"],
+                Some(30),
+                Some(parent_tok),
+            ),
+        )
+        .await
+        .expect("parent ssh");
+
+    // 2. Child inherits parent's grant on node-a.
+    h.service
+        .request_ssh(
+            peer_for("pod-child"),
+            h.ssh_req(
+                "pod-child",
+                "sess-child-inherited",
+                "thr-child",
+                &["node-a"],
+                Some(15),
+                None,
+            ),
+        )
+        .await
+        .expect("child inherited ssh");
+
+    // 3. Child ALSO obtains its OWN independent SSH grant on node-b.
+    let child_own_tok = h.sign_ssh_token(
+        "pod-child",
+        "sess-child-own",
+        &["node-b"],
+        30,
+        "jti_child_own_grant_001",
+        None,
+        None,
+        None,
+    );
+    h.service
+        .request_ssh(
+            peer_for("pod-child"),
+            h.ssh_req(
+                "pod-child",
+                "sess-child-own",
+                "thr-child",
+                &["node-b"],
+                Some(30),
+                Some(child_own_tok),
+            ),
+        )
+        .await
+        .expect("child own ssh");
+
+    // 4. Simulate store outage, revoke parent via `revoke()`, then bring store back and flush.
+    h.store.set_offline(true);
+    let rev = h
+        .service
+        .revoke(
+            peer_for("pod-parent"),
+            RevokeRequest {
+                session: Some("sess-parent".to_owned()),
+                grant_id: None,
+                serial: None,
+                nodes: vec!["node-a".to_owned()],
+                reason: Some("outage revoke".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("spooled revoke succeeds offline");
+    assert!(!rev.flushed);
+    assert!(rev.spool_depth >= 2);
+
+    h.store.set_offline(false);
+    let (flushed, remaining) = h.service.flush_spool().await.expect("flush spool");
+    assert!(flushed >= 2);
+    assert_eq!(remaining, 0);
+
+    // Parent grant is revoked and child-pod tombstone was recorded.
+    assert!(h
+        .store
+        .get_active_grant("pod-parent", "sess-parent", GrantKind::Ssh, h.now())
+        .await
+        .expect("check parent")
+        .is_none());
+    let revs = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    assert!(revs.iter().any(|r| {
+        r.tombstone_id.as_deref()
+            == Some(format!("grant:{}:child-pod:pod-child", parent_resp.grant_id).as_str())
+    }));
+
+    // Child's OWN unrelated active grant on node-b MUST remain active!
+    let child_own_still_active = h
+        .store
+        .get_active_grant("pod-child", "sess-child-own", GrantKind::Ssh, h.now())
+        .await
+        .expect("check child own grant");
+    assert!(
+        child_own_still_active.is_some(),
+        "spooled child-pod tombstone must NOT revoke unrelated active grants owned by child_pod"
+    );
+}
+
+/// Test 10: Expired scoped `metrics-scrape` grant cleans up child pod labels during
+/// `sweep_stale_labels()` while preserving a child pod's own active label (and `revoke_access`
+/// does the same).
+#[tokio::test]
+async fn test10_expired_and_revoked_scoped_metrics_clean_child_labels_preserving_child_own_grant() {
+    let labeler = Arc::new(RecordingPodLabeler::new());
+    let resolver = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-parent",
+                ThreadLineage {
+                    thread_id: "t-parent".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("t-parent".to_owned()),
+                    ancestor_thread_ids: Vec::new(),
+                },
+            )
+            .with_pod(
+                "pod-child-1",
+                ThreadLineage {
+                    thread_id: "t-child-1".to_owned(),
+                    parent_thread_id: Some("t-parent".to_owned()),
+                    root_thread_id: Some("t-parent".to_owned()),
+                    ancestor_thread_ids: vec!["t-parent".to_owned()],
+                },
+            )
+            .with_pod(
+                "pod-child-2",
+                ThreadLineage {
+                    thread_id: "t-child-2".to_owned(),
+                    parent_thread_id: Some("t-parent".to_owned()),
+                    root_thread_id: Some("t-parent".to_owned()),
+                    ancestor_thread_ids: vec!["t-parent".to_owned()],
+                },
+            ),
+    );
+    let labeler_cfg = Arc::clone(&labeler);
+    let h = ScopedSshHarness::start(&["node-a"], Some(resolver), move |cfg| {
+        cfg.metrics_targets.insert("app-ns".to_owned(), vec![9090]);
+        cfg.pod_labeler = labeler_cfg;
+    })
+    .await;
+
+    let now = h.now();
+    let label_key = "keywarden.io/access-metrics-app-ns";
+
+    // Insert a scoped metrics-scrape grant for parent expiring in 10 minutes.
+    let parent_grant = GrantRecord {
+        id: "grt-metrics-expire-1".to_owned(),
+        kind: GrantKind::MetricsScrape,
+        pod: "pod-parent".to_owned(),
+        session: "app-ns".to_owned(),
+        principal: None,
+        key_fingerprint: None,
+        nodes: vec!["app-ns".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::minutes(10),
+        state: GrantState::Active,
+        approver: "auto".to_owned(),
+        issuer: "broker".to_owned(),
+        serials: Vec::new(),
+        metadata: json!({
+            "target": "app-ns",
+            "namespace": "agents",
+            "pod_name": "pod-pod-parent",
+            "label_key": label_key,
+            "grant_scope": "thread_and_children",
+            "owner_thread_id": "t-parent",
+        }),
+        created_at: now,
+        updated_at: now,
+    };
+    h.store
+        .insert_grant(&parent_grant)
+        .await
+        .expect("insert parent metrics grant");
+    labeler
+        .apply_access_label(
+            "agents",
+            "pod-parent",
+            Some("pod-pod-parent"),
+            label_key,
+            "granted",
+        )
+        .await
+        .expect("apply parent label");
+
+    // Both children inherit the scoped grant.
+    for child in ["pod-child-1", "pod-child-2"] {
+        h.service
+            .request_metrics_scrape(
+                peer_for(child),
+                MetricsScrapeRequest {
+                    target: "app-ns".to_owned(),
+                    minutes: Some(10),
+                    reason: "inherit".to_owned(),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("child inherits metrics");
+    }
+
+    // Give pod-child-2 its OWN active metrics-scrape grant expiring in 30 minutes.
+    let child2_own = GrantRecord {
+        id: "grt-child2-own".to_owned(),
+        kind: GrantKind::MetricsScrape,
+        pod: "pod-child-2".to_owned(),
+        session: "app-ns".to_owned(),
+        principal: None,
+        key_fingerprint: None,
+        nodes: vec!["app-ns".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::minutes(30),
+        state: GrantState::Active,
+        approver: "auto".to_owned(),
+        issuer: "broker".to_owned(),
+        serials: Vec::new(),
+        metadata: json!({
+            "target": "app-ns",
+            "namespace": "agents",
+            "pod_name": "pod-pod-child-2",
+            "label_key": label_key,
+        }),
+        created_at: now,
+        updated_at: now,
+    };
+    h.store
+        .insert_grant(&child2_own)
+        .await
+        .expect("insert child2 own grant");
+
+    // Advance past parent expiry (15m > 10m), while child2's own grant (30m) is still active.
+    {
+        let mut g = h.clock.lock().unwrap();
+        *g += Duration::minutes(15);
+    }
+    let removed = h.service.sweep_stale_labels().await.expect("sweep labels");
+    assert_eq!(removed, 2, "must remove labels for parent and child-1 only");
+    assert!(
+        labeler.labels_for_pod("agents", "pod-parent").is_empty(),
+        "expired parent label must be removed"
+    );
+    assert!(
+        labeler.labels_for_pod("agents", "pod-child-1").is_empty(),
+        "expired child-1 label must be removed"
+    );
+    assert_eq!(
+        labeler
+            .labels_for_pod("agents", "pod-child-2")
+            .get(label_key)
+            .map(String::as_str),
+        Some("granted"),
+        "child-2 own active metrics label must be preserved"
+    );
+}
+
+/// Test 11: A concurrently revoked parent grant fails `write_grant_change` BEFORE
+/// `secrets_gate.relay` or `db_gate.mint` executes.
+#[tokio::test]
+async fn test11_concurrent_revoke_blocks_delegated_secrets_and_db_gates_before_execution() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct CountingSecretsGate {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl SecretsGateTransport for CountingSecretsGate {
+        async fn healthz(&self) -> Result<SecretsHealthz, BrokerError> {
+            Err(BrokerError::Config("unused in stub".to_owned()))
+        }
+        async fn relay(
+            &self,
+            req: &SecretRelayRequest,
+        ) -> Result<SecretRelayResponse, BrokerError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(SecretRelayResponse {
+                action: req.action,
+                project: req.project.clone(),
+                secrets: BTreeMap::new(),
+                written: Vec::new(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingDbGate {
+        mint_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl DbGateTransport for CountingDbGate {
+        async fn healthz(&self) -> Result<DbHealthz, BrokerError> {
+            Err(BrokerError::Config("unused in stub".to_owned()))
+        }
+        async fn mint(
+            &self,
+            pod_hash: &str,
+            tenant: &str,
+            not_after: OffsetDateTime,
+        ) -> Result<MintResponse, BrokerError> {
+            self.mint_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(MintResponse {
+                role: format!("kw_{pod_hash}"),
+                group: format!("kw_ro_{tenant}"),
+                not_after,
+            })
+        }
+        async fn query(
+            &self,
+            _pod_hash: &str,
+            _tenant: &str,
+            _not_after: OffsetDateTime,
+            _sql: &str,
+        ) -> Result<DbQueryResult, BrokerError> {
+            Ok(DbQueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                row_count: 0,
+                truncated: false,
+            })
+        }
+        async fn drop_pod(&self, _pod_hash: &str) -> Result<DropResponse, BrokerError> {
+            Ok(DropResponse {
+                dropped: Vec::new(),
+            })
+        }
+        async fn sweep(
+            &self,
+            _active_pod_hashes: Option<BTreeSet<String>>,
+        ) -> Result<SweepResponse, BrokerError> {
+            Ok(SweepResponse {
+                dropped: Vec::new(),
+            })
+        }
+    }
+
+    /// Store wrapper that revokes the grant right as `write_grant_change` runs,
+    /// simulating a concurrent parent revocation between `find_scoped_grant` and `write_grant_change`.
+    #[derive(Debug)]
+    struct RevokeBeforeWriteStore {
+        inner: Arc<InMemoryStore>,
+    }
+    #[async_trait]
+    impl Store for RevokeBeforeWriteStore {
+        async fn ping(&self) -> Result<(), BrokerError> {
+            self.inner.ping().await
+        }
+        async fn spend_nonce(
+            &self,
+            jti: &str,
+            grant_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+            self.inner.spend_nonce(jti, grant_id, at).await
+        }
+        async fn spend_shadow_nonce(
+            &self,
+            jti: &str,
+            grant_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+            self.inner.spend_shadow_nonce(jti, grant_id, at).await
+        }
+        async fn cancel_nonce(
+            &self,
+            jti: &str,
+            reason: &str,
+            at: OffsetDateTime,
+        ) -> Result<(), BrokerError> {
+            self.inner.cancel_nonce(jti, reason, at).await
+        }
+        async fn insert_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+            self.inner.insert_grant(grant).await
+        }
+        async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+            self.inner.update_grant(grant).await
+        }
+        async fn get_active_grant(
+            &self,
+            pod: &str,
+            session: &str,
+            kind: GrantKind,
+            now: OffsetDateTime,
+        ) -> Result<Option<GrantRecord>, BrokerError> {
+            self.inner.get_active_grant(pod, session, kind, now).await
+        }
+        async fn list_active_grants_for_pod(
+            &self,
+            pod: &str,
+            now: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.list_active_grants_for_pod(pod, now).await
+        }
+        async fn list_active_scoped_grants(
+            &self,
+            kind: GrantKind,
+            now: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.list_active_scoped_grants(kind, now).await
+        }
+        async fn count_active_grants_by_kind(
+            &self,
+            now: OffsetDateTime,
+        ) -> Result<Vec<(GrantKind, u64)>, BrokerError> {
+            self.inner.count_active_grants_by_kind(now).await
+        }
+        async fn mark_grants_revoked(
+            &self,
+            pod: &str,
+            session: Option<&str>,
+            at: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.mark_grants_revoked(pod, session, at).await
+        }
+        async fn append_grant_event(
+            &self,
+            event: &keywarden_broker::NewGrantEvent,
+        ) -> Result<keywarden_broker::GrantEvent, BrokerError> {
+            self.inner.append_grant_event(event).await
+        }
+        async fn list_grant_events(
+            &self,
+            grant_id: &str,
+        ) -> Result<Vec<keywarden_broker::GrantEvent>, BrokerError> {
+            self.inner.list_grant_events(grant_id).await
+        }
+        async fn record_revocation(
+            &self,
+            revocation: &keywarden_broker::NewRevocation,
+        ) -> Result<keywarden_broker::RevocationRecord, BrokerError> {
+            self.inner.record_revocation(revocation).await
+        }
+        async fn list_revocations_after(
+            &self,
+            last_id: i64,
+        ) -> Result<Vec<keywarden_broker::RevocationRecord>, BrokerError> {
+            self.inner.list_revocations_after(last_id).await
+        }
+        async fn upsert_node_attestation(
+            &self,
+            attestation: &keywarden_broker::NodeAttestationRecord,
+        ) -> Result<(), BrokerError> {
+            self.inner.upsert_node_attestation(attestation).await
+        }
+        async fn get_node_attestation(
+            &self,
+            node: &str,
+        ) -> Result<Option<keywarden_broker::NodeAttestationRecord>, BrokerError> {
+            self.inner.get_node_attestation(node).await
+        }
+        async fn write_grant_change(
+            &self,
+            change: &keywarden_broker::GrantChange,
+        ) -> Result<(), BrokerError> {
+            // Simulate a concurrent revoke landing just before our write_grant_change.
+            self.inner
+                .mark_grants_revoked(
+                    &change.grant.pod,
+                    Some(&change.grant.session),
+                    change.grant.updated_at,
+                )
+                .await?;
+            self.inner.write_grant_change(change).await
+        }
+        async fn revoke_grant(
+            &self,
+            grant_id: &str,
+            pod: &str,
+            at: OffsetDateTime,
+            reason: &str,
+            event: Option<&keywarden_broker::NewGrantEvent>,
+            audit: Option<&keywarden_broker::NewAuditRecord>,
+        ) -> Result<Option<GrantRecord>, BrokerError> {
+            self.inner
+                .revoke_grant(grant_id, pod, at, reason, event, audit)
+                .await
+        }
+        async fn list_node_attestations(
+            &self,
+        ) -> Result<Vec<keywarden_broker::NodeAttestationRecord>, BrokerError> {
+            self.inner.list_node_attestations().await
+        }
+        async fn append_audit(
+            &self,
+            audit: &keywarden_broker::NewAuditRecord,
+        ) -> Result<keywarden_broker::AuditRecord, BrokerError> {
+            self.inner.append_audit(audit).await
+        }
+        async fn list_audits(&self) -> Result<Vec<keywarden_broker::AuditRecord>, BrokerError> {
+            self.inner.list_audits().await
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("ts");
+    let inner = Arc::new(InMemoryStore::new());
+    let store = Arc::new(RevokeBeforeWriteStore {
+        inner: Arc::clone(&inner),
+    });
+    let secrets_gate = Arc::new(CountingSecretsGate {
+        calls: AtomicUsize::new(0),
+    });
+    let db_gate = Arc::new(CountingDbGate {
+        mint_calls: AtomicUsize::new(0),
+    });
+    let resolver = Arc::new(StaticThreadLineageResolver::new().with_pod(
+        "pod-child",
+        ThreadLineage {
+            thread_id: "t-child".to_owned(),
+            parent_thread_id: Some("t-parent".to_owned()),
+            root_thread_id: Some("t-parent".to_owned()),
+            ancestor_thread_ids: vec!["t-parent".to_owned()],
+        },
+    ));
+    let mut cfg = BrokerConfig::new("race-deploy", TrustedKeyRing::new(), NodeKeyRing::new());
+    cfg.lineage_resolver = Some(resolver);
+    cfg.secrets_gate = Some(Arc::clone(&secrets_gate) as Arc<dyn SecretsGateTransport>);
+    cfg.db_gate = Some(Arc::clone(&db_gate) as Arc<dyn DbGateTransport>);
+    let spool = RevokeSpool::open(dir.path().join("spool")).expect("spool");
+    let broker = BrokerService::with_clock(
+        cfg,
+        store,
+        SignerClient::new(dir.path().join("unused.sock"), current_uid()),
+        spool,
+        Arc::new(move || now),
+    )
+    .expect("broker");
+
+    inner
+        .insert_grant(&GrantRecord {
+            id: "grt-race-secret".to_owned(),
+            kind: GrantKind::CloudwardenSecret,
+            pod: "pod-parent".to_owned(),
+            session: "sess-sec".to_owned(),
+            principal: None,
+            key_fingerprint: None,
+            nodes: vec!["read:proj/API_KEY".to_owned()],
+            first_grant_at: now,
+            expires_at: now + Duration::minutes(15),
+            state: GrantState::Active,
+            approver: "owner".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: Vec::new(),
+            metadata: json!({
+                "secret_claim": "read:proj/API_KEY",
+                "grant_scope": "thread_and_children",
+                "owner_thread_id": "t-parent",
+            }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("insert secret grant");
+
+    inner
+        .insert_grant(&GrantRecord {
+            id: "grt-race-db".to_owned(),
+            kind: GrantKind::DbRead,
+            pod: "pod-parent".to_owned(),
+            session: "sess-db".to_owned(),
+            principal: Some("kw_parent".to_owned()),
+            key_fingerprint: None,
+            nodes: vec!["analytics".to_owned()],
+            first_grant_at: now,
+            expires_at: now + Duration::minutes(15),
+            state: GrantState::Active,
+            approver: "owner".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: Vec::new(),
+            metadata: json!({
+                "tenant": "analytics",
+                "grant_scope": "thread_and_children",
+                "owner_thread_id": "t-parent",
+            }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("insert db grant");
+
+    let sec_err = broker
+        .request_cloudwarden_secret(
+            peer_for("pod-child"),
+            CloudwardenSecretRequest {
+                session: "sess-child".to_owned(),
+                action: SecretAction::Read,
+                project: "proj".to_owned(),
+                keys: vec!["API_KEY".to_owned()],
+                pod_token: PodToken::new("pod-tok"),
+                values: BTreeMap::new(),
+                token: String::new(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("concurrently revoked parent must reject secret relay");
+    assert_eq!(sec_err.code(), "grant_conflict");
+    assert_eq!(
+        secrets_gate.calls.load(Ordering::Acquire),
+        0,
+        "secrets_gate.relay must NOT execute when parent is concurrently revoked"
+    );
+
+    let db_err = broker
+        .request_db_read(
+            peer_for("pod-child"),
+            DbReadRequest {
+                session: "sess-child".to_owned(),
+                tenant: "analytics".to_owned(),
+                token: String::new(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("concurrently revoked parent must reject db mint");
+    assert_eq!(db_err.code(), "grant_conflict");
+    assert_eq!(
+        db_gate.mint_calls.load(Ordering::Acquire),
+        0,
+        "db_gate.mint must NOT execute when parent is concurrently revoked"
     );
 }

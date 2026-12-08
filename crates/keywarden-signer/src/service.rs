@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use keywarden_token::{
-    derive_principal, format_utc_rfc3339, parse_utc_rfc3339, verify_token, GrantScope, TokenError,
-    TokenKind, TrustedKeyRing, VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS,
+    derive_principal, format_utc_rfc3339, is_valid_thread_id, parse_utc_rfc3339, verify_token,
+    GrantScope, TokenError, TokenKind, TrustedKeyRing, VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS,
     DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES,
 };
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,18 @@ pub struct SignRequest {
     /// Verified thread ID of the caller inheriting a scoped grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_thread_id: Option<String>,
+    /// Verified ancestor thread IDs of the caller inheriting a `thread_and_children` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_ancestor_thread_ids: Option<Vec<String>>,
+    /// Signed approval tokens from the parent grant for cross-node delegated signing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_approval_tokens: Option<Vec<String>>,
+    /// Parent grant start timestamp (RFC 3339 UTC) for cross-node delegated signing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_first_grant_at: Option<String>,
+    /// Parent grant expiry timestamp (RFC 3339 UTC) for cross-node delegated signing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +193,11 @@ impl SignerService {
         self.check_attestations(&req_nodes, &req.attestations, now)?;
         let has_delegation = req.delegated_from_pod.is_some()
             || req.delegated_from_session.is_some()
-            || req.delegated_thread_id.is_some();
+            || req.delegated_thread_id.is_some()
+            || req.delegated_ancestor_thread_ids.is_some()
+            || req.delegated_approval_tokens.is_some()
+            || req.parent_first_grant_at.is_some()
+            || req.parent_expires_at.is_some();
         if req.token.is_some() && has_delegation {
             return Err(E::InvalidRequest(
                 "delegation fields cannot be combined with an approval token".into(),
@@ -195,10 +211,16 @@ impl SignerService {
             (Some(tok), None, None) => {
                 self.sign_with_token(req, &req_nodes, &user_key, &key_fp, tok, now)
             }
-            (None, Some(parent_pod), Some(parent_session)) => {
-                self.resign_delegated(req, parent_pod, parent_session, &req_nodes, &user_key, now)
-            }
-            (None, None, None) if req.delegated_thread_id.is_none() => {
+            (None, Some(parent_pod), Some(parent_session)) => self.resign_delegated(
+                req,
+                parent_pod,
+                parent_session,
+                &req_nodes,
+                &user_key,
+                &key_fp,
+                now,
+            ),
+            (None, None, None) if !has_delegation => {
                 self.resign(req, &req_nodes, &user_key, &key_fp, now)
             }
             _ => Err(E::InvalidRequest(
@@ -248,14 +270,14 @@ impl SignerService {
     fn verify_approval(
         &self,
         raw: &str,
-        key_fp: &str,
+        key_fp: Option<&str>,
         now: OffsetDateTime,
         ignore_expiry: bool,
     ) -> Result<keywarden_token::VerifiedToken, E> {
         let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
         opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
         opts.max_grant_minutes = self.cfg.max_grant_minutes;
-        opts.expected_key_fingerprint = Some(key_fp.to_owned());
+        opts.expected_key_fingerprint = key_fp.map(str::to_owned);
         opts.ignore_expiry = ignore_expiry;
         let res = verify_token(raw, &self.cfg.issuer_keys, &opts);
         if !ignore_expiry {
@@ -278,7 +300,9 @@ impl SignerService {
         raw_token: &str,
         now: OffsetDateTime,
     ) -> Result<SignResponse, E> {
-        let claims = self.verify_approval(raw_token, key_fp, now, false)?.claims;
+        let claims = self
+            .verify_approval(raw_token, Some(key_fp), now, false)?
+            .claims;
         let cm = |m: &str| E::ClaimMismatch(m.into());
         let nm = |m: &str| E::NodeSetMismatch(m.into());
         ensure(
@@ -387,7 +411,9 @@ impl SignerService {
             ensure(now < win_end, E::GrantExpired)?;
             let (mut union, mut last_jti) = (BTreeSet::new(), String::new());
             for stored in &g.tokens {
-                let c = self.verify_approval(stored, key_fp, now, true)?.claims;
+                let c = self
+                    .verify_approval(stored, Some(key_fp), now, true)?
+                    .claims;
                 ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                 ensure(
                     c.pod == g.pod && c.session == g.session,
@@ -421,6 +447,7 @@ impl SignerService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resign_delegated(
         &self,
         req: &SignRequest,
@@ -428,6 +455,7 @@ impl SignerService {
         parent_session: &str,
         req_nodes: &BTreeSet<String>,
         user_key: &ssh_key::PublicKey,
+        key_fp: &str,
         now: OffsetDateTime,
     ) -> Result<SignResponse, E> {
         let caller_thread = req
@@ -437,79 +465,177 @@ impl SignerService {
             .ok_or_else(|| {
                 E::InvalidRequest("delegated_thread_id is required for delegated sign".into())
             })?;
+        ensure(
+            is_valid_thread_id(caller_thread),
+            E::InvalidRequest("delegated_thread_id is invalid".into()),
+        )?;
+        let ancestors = req.delegated_ancestor_thread_ids.as_deref().unwrap_or(&[]);
+        for ancestor in ancestors {
+            ensure(
+                is_valid_thread_id(ancestor),
+                E::InvalidRequest(
+                    "delegated_ancestor_thread_ids contains an invalid thread ID".into(),
+                ),
+            )?;
+        }
         let key = grant_map_key(parent_pod, parent_session);
         self.state.transact(|state| {
-            let g = state.grants.get_mut(&key).ok_or(E::GrantNotFound)?;
-            let same = g.pod == parent_pod && g.session == parent_session && !g.tokens.is_empty();
-            ensure(same, E::GrantNotFound)?;
-            let win_end = parse_utc_rfc3339(&g.window_end, "window_end")?;
+            if let Some(g) = state.grants.get_mut(&key) {
+                let same =
+                    g.pod == parent_pod && g.session == parent_session && !g.tokens.is_empty();
+                ensure(same, E::GrantNotFound)?;
+                let win_end = parse_utc_rfc3339(&g.window_end, "window_end")?;
+                ensure(now < win_end, E::GrantExpired)?;
+                let mut union = BTreeSet::new();
+                let mut last_jti = String::new();
+                let mut grant_scope: Option<GrantScope> = None;
+                let mut owner_thread_id: Option<String> = None;
+                let mut target_threads: Option<Vec<String>> = None;
+                for stored in &g.tokens {
+                    let c = self
+                        .verify_approval(stored, Some(&g.key_fingerprint), now, true)?
+                        .claims;
+                    ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
+                    ensure(
+                        c.pod == g.pod && c.session == g.session,
+                        E::ClaimMismatch("stored".into()),
+                    )?;
+                    if c.kind == TokenKind::Ssh {
+                        grant_scope = c.grant_scope;
+                        owner_thread_id = c.thread_id;
+                        target_threads = c.target_threads;
+                    }
+                    if matches!(c.kind, TokenKind::Ssh | TokenKind::SshAmend) {
+                        union.extend(c.nodes.unwrap_or_default());
+                    }
+                    last_jti = c.jti;
+                }
+                verify_delegated_scope(
+                    grant_scope.unwrap_or(GrantScope::Thread),
+                    owner_thread_id.as_deref(),
+                    target_threads.as_deref(),
+                    caller_thread,
+                    ancestors,
+                    &req.pod,
+                    parent_pod,
+                    key_fp,
+                    Some(g.key_fingerprint.as_str()),
+                )?;
+                let ok = req_nodes.is_subset(&g.approved_nodes) && req_nodes.is_subset(&union);
+                ensure(ok, E::NodeSetMismatch("outside approved".into()))?;
+                let valid_before = delegated_valid_before(now, win_end, req.minutes)?;
+                let resp = self.issue_cert(
+                    req,
+                    user_key,
+                    &last_jti,
+                    now,
+                    valid_before,
+                    &g.approved_nodes,
+                )?;
+                g.serials.push(resp.serial);
+                return Ok(resp);
+            }
+
+            // Cross-node fallback: the parent grant was issued on another node, so verify the
+            // parent's signed approval token chain offline against our trusted issuer keys.
+            let tokens = req
+                .delegated_approval_tokens
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .ok_or(E::GrantNotFound)?;
+            let first_grant_raw = req
+                .parent_first_grant_at
+                .as_deref()
+                .ok_or(E::GrantNotFound)?;
+            let expires_raw = req.parent_expires_at.as_deref().ok_or(E::GrantNotFound)?;
+            let first_grant_at = parse_utc_rfc3339(first_grant_raw, "parent_first_grant_at")?;
+            let win_end = parse_utc_rfc3339(expires_raw, "parent_expires_at")?;
             ensure(now < win_end, E::GrantExpired)?;
-            let mut union = BTreeSet::new();
+            ensure(
+                first_grant_at <= win_end,
+                E::ClaimMismatch("parent_expires_at precedes parent_first_grant_at".into()),
+            )?;
+            let max_win = Duration::minutes(i64::from(self.cfg.max_window_minutes));
+            ensure(win_end <= first_grant_at + max_win, E::WindowCapExceeded)?;
+
+            let skew = Duration::seconds(self.cfg.token_clock_skew_seconds);
+            let mut seen_jti = BTreeSet::new();
+            let mut approved = BTreeSet::new();
+            let mut total_minutes: u64 = 0;
             let mut last_jti = String::new();
             let mut grant_scope: Option<GrantScope> = None;
             let mut owner_thread_id: Option<String> = None;
             let mut target_threads: Option<Vec<String>> = None;
-            for stored in &g.tokens {
-                let c = self
-                    .verify_approval(stored, &g.key_fingerprint, now, true)?
-                    .claims;
+            let mut token_key_fp: Option<String> = None;
+
+            for (idx, raw_tok) in tokens.iter().enumerate() {
+                let verified = self.verify_approval(raw_tok, None, now, true)?;
+                let c = verified.claims;
                 ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                 ensure(
-                    c.pod == g.pod && c.session == g.session,
-                    E::ClaimMismatch("stored".into()),
+                    c.pod == parent_pod && c.session == parent_session,
+                    E::ClaimMismatch("delegated approval token pod/session mismatch".into()),
                 )?;
-                if c.kind == TokenKind::Ssh {
+                ensure(seen_jti.insert(c.jti.clone()), E::DuplicateJti)?;
+                let tok_nodes = unique_nodes(c.nodes.as_deref().unwrap_or_default())?;
+                if idx == 0 {
+                    ensure(
+                        c.kind == TokenKind::Ssh,
+                        E::InvalidTokenKind(c.kind.as_str()),
+                    )?;
+                    ensure(
+                        first_grant_at >= verified.iat - skew
+                            && first_grant_at <= verified.exp + skew,
+                        E::ClaimMismatch(
+                            "parent_first_grant_at falls outside initial token issue window".into(),
+                        ),
+                    )?;
+                    approved = tok_nodes;
+                    total_minutes = u64::from(c.minutes);
                     grant_scope = c.grant_scope;
-                    owner_thread_id = c.thread_id;
-                    target_threads = c.target_threads;
+                    owner_thread_id = c.thread_id.clone();
+                    target_threads = c.target_threads.clone();
+                    token_key_fp = c.key.clone();
+                } else {
+                    match c.kind {
+                        TokenKind::SshExtend => {
+                            ensure(tok_nodes == approved, E::NodeSetMismatch("extend".into()))?;
+                            total_minutes = total_minutes.saturating_add(u64::from(c.minutes));
+                        }
+                        TokenKind::SshAmend => {
+                            let dup = tok_nodes.iter().any(|n| approved.contains(n));
+                            ensure(!dup, E::NodeSetMismatch("amend exists".into()))?;
+                            approved.extend(tok_nodes);
+                        }
+                        other => return Err(E::InvalidTokenKind(other.as_str())),
+                    }
                 }
-                if matches!(c.kind, TokenKind::Ssh | TokenKind::SshAmend) {
-                    union.extend(c.nodes.unwrap_or_default());
-                }
+                self.cfg.static_targets.check_token(&approved, &c)?;
                 last_jti = c.jti;
             }
-            let scope = grant_scope.unwrap_or(GrantScope::Thread);
-            let owner = owner_thread_id
-                .as_deref()
-                .ok_or_else(|| E::ClaimMismatch("parent grant is not thread-scoped".into()))?;
-            match scope {
-                GrantScope::Thread => {
-                    ensure(
-                        caller_thread == owner,
-                        E::ClaimMismatch("thread scope does not allow other threads".into()),
-                    )?;
-                }
-                GrantScope::ThreadAndChildren => {}
-                GrantScope::ThreadToThread => {
-                    let allowed = target_threads
-                        .as_deref()
-                        .is_some_and(|targets| targets.iter().any(|t| t == caller_thread));
-                    ensure(
-                        allowed,
-                        E::ClaimMismatch("caller thread is not in target_threads".into()),
-                    )?;
-                }
-            }
-            let ok = req_nodes.is_subset(&g.approved_nodes) && req_nodes.is_subset(&union);
-            ensure(ok, E::NodeSetMismatch("outside approved".into()))?;
-            let valid_before = match req.minutes {
-                Some(0) => return Err(E::InvalidRequest("minutes >= 1".into())),
-                Some(m) => now
-                    .checked_add(Duration::minutes(i64::from(m)))
-                    .unwrap_or(win_end)
-                    .min(win_end),
-                None => win_end,
-            };
-            let resp = self.issue_cert(
-                req,
-                user_key,
-                &last_jti,
-                now,
-                valid_before,
-                &g.approved_nodes,
+
+            let approved_dur = Duration::minutes(i64::try_from(total_minutes).unwrap_or(i64::MAX));
+            ensure(
+                win_end <= first_grant_at + approved_dur,
+                E::WindowCapExceeded,
             )?;
-            g.serials.push(resp.serial);
-            Ok(resp)
+            verify_delegated_scope(
+                grant_scope.unwrap_or(GrantScope::Thread),
+                owner_thread_id.as_deref(),
+                target_threads.as_deref(),
+                caller_thread,
+                ancestors,
+                &req.pod,
+                parent_pod,
+                key_fp,
+                token_key_fp.as_deref(),
+            )?;
+            ensure(
+                req_nodes.is_subset(&approved),
+                E::NodeSetMismatch("outside approved".into()),
+            )?;
+            let valid_before = delegated_valid_before(now, win_end, req.minutes)?;
+            self.issue_cert(req, user_key, &last_jti, now, valid_before, &approved)
         })
     }
 
@@ -555,6 +681,70 @@ impl SignerService {
             approved_nodes: approved.iter().cloned().collect(),
         })
     }
+}
+
+fn delegated_valid_before(
+    now: OffsetDateTime,
+    win_end: OffsetDateTime,
+    minutes: Option<u32>,
+) -> Result<OffsetDateTime, E> {
+    match minutes {
+        Some(0) => Err(E::InvalidRequest("minutes >= 1".into())),
+        Some(m) => Ok(now
+            .checked_add(Duration::minutes(i64::from(m)))
+            .unwrap_or(win_end)
+            .min(win_end)),
+        None => Ok(win_end),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_delegated_scope(
+    scope: GrantScope,
+    owner_thread_id: Option<&str>,
+    target_threads: Option<&[String]>,
+    caller_thread: &str,
+    ancestors: &[String],
+    caller_pod: &str,
+    parent_pod: &str,
+    caller_key_fp: &str,
+    parent_key_fp: Option<&str>,
+) -> Result<(), E> {
+    let owner = owner_thread_id
+        .ok_or_else(|| E::ClaimMismatch("parent grant is not thread-scoped".into()))?;
+    match scope {
+        GrantScope::Thread => {
+            ensure(
+                caller_thread == owner,
+                E::ClaimMismatch("thread scope does not allow other threads".into()),
+            )?;
+            ensure(
+                caller_pod == parent_pod,
+                E::ClaimMismatch("thread scope does not allow other pods".into()),
+            )?;
+            ensure(
+                parent_key_fp == Some(caller_key_fp),
+                E::KeyFingerprintMismatch,
+            )?;
+        }
+        GrantScope::ThreadAndChildren => {
+            let allowed =
+                caller_thread == owner || ancestors.iter().any(|ancestor| ancestor == owner);
+            ensure(
+                allowed,
+                E::ClaimMismatch("caller thread lineage does not descend from owner thread".into()),
+            )?;
+        }
+        GrantScope::ThreadToThread => {
+            let allowed =
+                target_threads.is_some_and(|targets| targets.iter().any(|t| t == caller_thread));
+            ensure(
+                allowed,
+                E::ClaimMismatch("caller thread is not in target_threads".into()),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn unique_nodes(nodes: &[String]) -> Result<BTreeSet<String>, E> {

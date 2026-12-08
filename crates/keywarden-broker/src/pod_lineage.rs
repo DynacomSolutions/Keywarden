@@ -26,14 +26,16 @@ use crate::pod_labeler::{
 };
 use crate::sa_verifier::DEFAULT_SA_DIR;
 
-/// Trusted pod annotation carrying the thread identifier.
-pub const ANNOTATION_THREAD_ID: &str = "agents.dynacom.dev/thread-id";
-/// Trusted pod annotation carrying the immediate parent thread identifier.
-pub const ANNOTATION_PARENT_THREAD_ID: &str = "agents.dynacom.dev/parent-thread-id";
-/// Trusted pod annotation carrying the root thread identifier.
-pub const ANNOTATION_ROOT_THREAD_ID: &str = "agents.dynacom.dev/root-thread-id";
-/// Trusted pod annotation carrying comma-separated ancestor thread identifiers.
-pub const ANNOTATION_ANCESTOR_THREAD_IDS: &str = "agents.dynacom.dev/ancestor-thread-ids";
+/// Default Kubernetes annotation prefix for trusted thread lineage annotations.
+pub const DEFAULT_LINEAGE_ANNOTATION_PREFIX: &str = "keywarden.io";
+/// Default trusted pod annotation carrying the thread identifier.
+pub const ANNOTATION_THREAD_ID: &str = "keywarden.io/thread-id";
+/// Default trusted pod annotation carrying the immediate parent thread identifier.
+pub const ANNOTATION_PARENT_THREAD_ID: &str = "keywarden.io/parent-thread-id";
+/// Default trusted pod annotation carrying the root thread identifier.
+pub const ANNOTATION_ROOT_THREAD_ID: &str = "keywarden.io/root-thread-id";
+/// Default trusted pod annotation carrying comma-separated ancestor thread identifiers.
+pub const ANNOTATION_ANCESTOR_THREAD_IDS: &str = "keywarden.io/ancestor-thread-ids";
 
 /// Configuration for [`KubePodLineageResolver`].
 #[derive(Debug, Clone)]
@@ -46,6 +48,8 @@ pub struct KubePodLineageConfig {
     pub ca_cert_path: Option<PathBuf>,
     /// Per-request timeout for connect, handshake, write and response read.
     pub timeout: Duration,
+    /// Annotation prefix used to read thread lineage keys (default `keywarden.io`).
+    pub annotation_prefix: String,
 }
 
 impl KubePodLineageConfig {
@@ -57,7 +61,15 @@ impl KubePodLineageConfig {
             token_path: sa_dir.join("token"),
             ca_cert_path: Some(sa_dir.join("ca.crt")),
             timeout: DEFAULT_KUBE_LABELER_TIMEOUT,
+            annotation_prefix: DEFAULT_LINEAGE_ANNOTATION_PREFIX.to_owned(),
         }
+    }
+
+    /// Sets a custom Kubernetes annotation prefix for thread lineage keys.
+    #[must_use]
+    pub fn with_annotation_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.annotation_prefix = prefix.into();
+        self
     }
 }
 
@@ -68,6 +80,11 @@ pub struct KubePodLineageResolver {
     token_path: PathBuf,
     tls_connector: Option<TlsConnector>,
     timeout: Duration,
+    annotation_prefix: String,
+    thread_id_key: String,
+    parent_thread_id_key: String,
+    root_thread_id_key: String,
+    ancestor_thread_ids_key: String,
 }
 
 impl fmt::Debug for KubePodLineageResolver {
@@ -77,6 +94,7 @@ impl fmt::Debug for KubePodLineageResolver {
             .field("token_path", &self.token_path)
             .field("tls_enabled", &self.tls_connector.is_some())
             .field("timeout", &self.timeout)
+            .field("annotation_prefix", &self.annotation_prefix)
             .finish()
     }
 }
@@ -94,6 +112,15 @@ impl KubePodLineageResolver {
                 "Kubernetes pod lineage resolver token_path must not be empty".to_owned(),
             ));
         }
+        if cfg.annotation_prefix.is_empty() || cfg.annotation_prefix.trim() != cfg.annotation_prefix
+        {
+            return Err(BrokerError::Config(
+                "Kubernetes pod lineage annotation_prefix must be non-empty and trimmed".to_owned(),
+            ));
+        }
+        validate_dns1123_subdomain(&cfg.annotation_prefix, "annotation_prefix").map_err(|e| {
+            BrokerError::Config(format!("invalid pod lineage annotation_prefix: {e}"))
+        })?;
 
         let endpoint = parse_api_base_url(&cfg.api_base_url)?;
         let tls_connector = match (endpoint.use_tls, &cfg.ca_cert_path) {
@@ -118,32 +145,61 @@ impl KubePodLineageResolver {
             (false, None) => None,
         };
 
+        let prefix = cfg.annotation_prefix;
+        let thread_id_key = format!("{prefix}/thread-id");
+        let parent_thread_id_key = format!("{prefix}/parent-thread-id");
+        let root_thread_id_key = format!("{prefix}/root-thread-id");
+        let ancestor_thread_ids_key = format!("{prefix}/ancestor-thread-ids");
+
         Ok(Self {
             endpoint,
             token_path: cfg.token_path,
             tls_connector,
             timeout: cfg.timeout,
+            annotation_prefix: prefix,
+            thread_id_key,
+            parent_thread_id_key,
+            root_thread_id_key,
+            ancestor_thread_ids_key,
         })
     }
 
     /// Builds a [`KubePodLineageResolver`] from the standard in-cluster environment
-    /// and `/var/run/secrets/kubernetes.io/serviceaccount`.
+    /// and `/var/run/secrets/kubernetes.io/serviceaccount` using [`DEFAULT_LINEAGE_ANNOTATION_PREFIX`].
     pub fn in_cluster() -> Result<Self, BrokerError> {
-        Self::from_in_cluster(Path::new(DEFAULT_SA_DIR))
+        Self::in_cluster_with_prefix(DEFAULT_LINEAGE_ANNOTATION_PREFIX)
+    }
+
+    /// Builds a [`KubePodLineageResolver`] from the standard in-cluster environment
+    /// with a custom `annotation_prefix`.
+    pub fn in_cluster_with_prefix(
+        annotation_prefix: impl Into<String>,
+    ) -> Result<Self, BrokerError> {
+        Self::from_in_cluster_with_prefix(Path::new(DEFAULT_SA_DIR), annotation_prefix)
     }
 
     /// Builds a [`KubePodLineageResolver`] from the in-cluster environment and a
     /// custom service-account directory.
     pub fn from_in_cluster(sa_dir: &Path) -> Result<Self, BrokerError> {
+        Self::from_in_cluster_with_prefix(sa_dir, DEFAULT_LINEAGE_ANNOTATION_PREFIX)
+    }
+
+    /// Builds a [`KubePodLineageResolver`] from the in-cluster environment, a custom
+    /// service-account directory, and a custom `annotation_prefix`.
+    pub fn from_in_cluster_with_prefix(
+        sa_dir: &Path,
+        annotation_prefix: impl Into<String>,
+    ) -> Result<Self, BrokerError> {
         let host = std::env::var("KUBERNETES_SERVICE_HOST").ok();
         let port = std::env::var("KUBERNETES_SERVICE_PORT").ok();
-        Self::from_cluster_env(host.as_deref(), port.as_deref(), sa_dir)
+        Self::from_cluster_env(host.as_deref(), port.as_deref(), sa_dir, annotation_prefix)
     }
 
     fn from_cluster_env(
         host: Option<&str>,
         port: Option<&str>,
         sa_dir: &Path,
+        annotation_prefix: impl Into<String>,
     ) -> Result<Self, BrokerError> {
         let host = host
             .map(str::trim)
@@ -174,7 +230,8 @@ impl KubePodLineageResolver {
             format!("https://{host}:{port}")
         };
 
-        let cfg = KubePodLineageConfig::from_sa_dir(api_base_url, sa_dir);
+        let cfg = KubePodLineageConfig::from_sa_dir(api_base_url, sa_dir)
+            .with_annotation_prefix(annotation_prefix);
         fs::metadata(&cfg.token_path)
             .map_err(|e| BrokerError::Config(format!("broker service-account token: {e}")))?;
         Self::new(cfg)
@@ -314,7 +371,7 @@ impl ThreadLineageResolver for KubePodLineageResolver {
         };
 
         let Some(thread_id) = annotations
-            .get(ANNOTATION_THREAD_ID)
+            .get(&self.thread_id_key)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -328,14 +385,14 @@ impl ThreadLineageResolver for KubePodLineageResolver {
         }
 
         let parent_thread_id = parse_optional_thread_annotation(
-            annotations.get(ANNOTATION_PARENT_THREAD_ID),
-            ANNOTATION_PARENT_THREAD_ID,
+            annotations.get(&self.parent_thread_id_key),
+            &self.parent_thread_id_key,
             namespace,
             pod_name,
         )?;
         let root_thread_id = parse_optional_thread_annotation(
-            annotations.get(ANNOTATION_ROOT_THREAD_ID),
-            ANNOTATION_ROOT_THREAD_ID,
+            annotations.get(&self.root_thread_id_key),
+            &self.root_thread_id_key,
             namespace,
             pod_name,
         )?;
@@ -343,7 +400,7 @@ impl ThreadLineageResolver for KubePodLineageResolver {
         let mut ancestor_thread_ids = Vec::new();
         let mut seen = BTreeSet::new();
         if let Some(raw_ancestors) = annotations
-            .get(ANNOTATION_ANCESTOR_THREAD_IDS)
+            .get(&self.ancestor_thread_ids_key)
             .and_then(Value::as_str)
         {
             for part in raw_ancestors.split(',') {
@@ -353,7 +410,8 @@ impl ThreadLineageResolver for KubePodLineageResolver {
                 }
                 if !is_valid_thread_id(candidate) {
                     return Err(BrokerError::ClaimMismatch(format!(
-                        "invalid ancestor thread ID in annotation '{ANNOTATION_ANCESTOR_THREAD_IDS}' on pod '{namespace}/{pod_name}'"
+                        "invalid ancestor thread ID in annotation '{}' on pod '{namespace}/{pod_name}'",
+                        self.ancestor_thread_ids_key
                     )));
                 }
                 if seen.insert(candidate.to_owned()) {
@@ -483,6 +541,14 @@ mod tests {
     }
 
     fn resolver_for(dir: &TempDir, base_url: String) -> KubePodLineageResolver {
+        resolver_for_prefix(dir, base_url, DEFAULT_LINEAGE_ANNOTATION_PREFIX)
+    }
+
+    fn resolver_for_prefix(
+        dir: &TempDir,
+        base_url: String,
+        prefix: &str,
+    ) -> KubePodLineageResolver {
         let token_path = dir.path().join("token");
         fs::write(&token_path, "test-sa-token\n").expect("write token");
         KubePodLineageResolver::new(KubePodLineageConfig {
@@ -490,6 +556,7 @@ mod tests {
             token_path,
             ca_cert_path: None,
             timeout: Duration::from_secs(5),
+            annotation_prefix: prefix.to_owned(),
         })
         .expect("build resolver")
     }
@@ -638,5 +705,51 @@ mod tests {
             None
         );
         handle404.abort();
+    }
+
+    #[tokio::test]
+    async fn custom_annotation_prefix_is_honoured_and_invalid_prefix_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        let pod_uid = "12345678-90ab-cdef-1234-567890abcdef";
+        let body = json!({
+            "metadata": {
+                "name": "worker-custom",
+                "namespace": "agents",
+                "uid": pod_uid,
+                "annotations": {
+                    "agents.example.com/thread-id": "thr-custom",
+                    "agents.example.com/parent-thread-id": "thr-parent"
+                }
+            }
+        })
+        .to_string();
+        let (url, _, handle) = spawn_mock_kube_pod_api("200 OK", body).await;
+        let resolver = resolver_for_prefix(&dir, url, "agents.example.com");
+
+        let lineage = resolver
+            .resolve_lineage(&peer(pod_uid, "agents", "worker-custom"))
+            .await
+            .expect("resolve custom prefix")
+            .expect("lineage present");
+        assert_eq!(lineage.thread_id, "thr-custom");
+        assert_eq!(lineage.parent_thread_id.as_deref(), Some("thr-parent"));
+        handle.abort();
+
+        let token_path = dir.path().join("token-bad");
+        fs::write(&token_path, "test-sa-token\n").expect("write token");
+        for bad_prefix in ["", " keywarden.io", "bad/prefix", "UPPER.example.com"] {
+            let err = KubePodLineageResolver::new(KubePodLineageConfig {
+                api_base_url: "http://127.0.0.1:8080".to_owned(),
+                token_path: token_path.clone(),
+                ca_cert_path: None,
+                timeout: Duration::from_secs(5),
+                annotation_prefix: bad_prefix.to_owned(),
+            })
+            .expect_err("invalid annotation_prefix must fail");
+            assert!(
+                matches!(err, BrokerError::Config(_)),
+                "expected Config error for '{bad_prefix}', got {err:?}"
+            );
+        }
     }
 }

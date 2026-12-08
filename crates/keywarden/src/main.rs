@@ -17,10 +17,11 @@ use keywarden_aws_gate::{
 };
 use keywarden_broker::{
     AgentServer, AgentServerConfig, AwsGateClient, BrokerConfig, BrokerService, DbGateClient,
-    GwsGateClient, InMemoryStore, KubePodLabeler, LinuxPeerIdentityResolver, MetricsHttpServer,
-    NamespaceRestrictedVerifier, NodeServer, PostgresConfig, PostgresStore, RevokeSpool,
-    SecretsGateClient, ShadowServer, SignerClient, Store, TokenReviewVerifier,
-    DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_SA_DIR,
+    GwsGateClient, InMemoryStore, KubePodLabeler, KubePodLineageResolver,
+    LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
+    PostgresConfig, PostgresStore, RevokeSpool, SecretsGateClient, ShadowServer, SignerClient,
+    Store, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_ATTESTATION_CACHE_SECONDS,
+    DEFAULT_LINEAGE_ANNOTATION_PREFIX, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
     parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
@@ -152,7 +153,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -407,6 +408,8 @@ struct BrokerCli {
     metrics_targets: BTreeMap<String, Vec<u16>>,
     access_label_prefix: String,
     kube_pod_labeler: bool,
+    kube_pod_lineage: bool,
+    kube_pod_lineage_prefix: String,
     max_grant_minutes: u32,
     max_window_minutes: u32,
     attestation_cache_seconds: i64,
@@ -478,6 +481,8 @@ where
     let mut metrics_targets: BTreeMap<String, Vec<u16>> = BTreeMap::new();
     let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
     let mut kube_pod_labeler = false;
+    let mut kube_pod_lineage = false;
+    let mut kube_pod_lineage_prefix = DEFAULT_LINEAGE_ANNOTATION_PREFIX.to_owned();
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
     let mut attestation_cache_seconds = DEFAULT_ATTESTATION_CACHE_SECONDS;
@@ -612,6 +617,14 @@ where
                 access_label_prefix = val;
             }
             "--kube-pod-labeler" => kube_pod_labeler = true,
+            "--kube-pod-lineage" => kube_pod_lineage = true,
+            "--kube-pod-lineage-prefix" => {
+                let val = next_val("--kube-pod-lineage-prefix")?;
+                if val.trim().is_empty() || val.trim() != val || val.contains('/') {
+                    return Err(format!("invalid --kube-pod-lineage-prefix '{val}'"));
+                }
+                kube_pod_lineage_prefix = val;
+            }
             "--require-sa-token" => require_sa_token = true,
             "--sa-audience" => sa_audience = Some(next_val("--sa-audience")?),
             "--allowed-namespace" => allowed_namespaces.push(next_val("--allowed-namespace")?),
@@ -692,6 +705,8 @@ where
         metrics_targets,
         access_label_prefix,
         kube_pod_labeler,
+        kube_pod_lineage,
+        kube_pod_lineage_prefix,
         max_grant_minutes,
         max_window_minutes,
         attestation_cache_seconds,
@@ -762,6 +777,8 @@ where
         metrics_targets,
         access_label_prefix,
         kube_pod_labeler,
+        kube_pod_lineage,
+        kube_pod_lineage_prefix,
         max_grant_minutes,
         max_window_minutes,
         attestation_cache_seconds,
@@ -789,6 +806,11 @@ where
     if kube_pod_labeler {
         let labeler = KubePodLabeler::in_cluster().map_err(|e| e.to_string())?;
         broker_cfg.pod_labeler = Arc::new(labeler);
+    }
+    if kube_pod_lineage {
+        let resolver = KubePodLineageResolver::in_cluster_with_prefix(kube_pod_lineage_prefix)
+            .map_err(|e| e.to_string())?;
+        broker_cfg.lineage_resolver = Some(Arc::new(resolver));
     }
     if let (Some(sock), Some(uid)) = (db_gate_socket, db_gate_uid) {
         broker_cfg.db_gate = Some(Arc::new(DbGateClient::new(sock, uid)));
@@ -2501,6 +2523,69 @@ mod tests {
         assert!(run(["keywarden", "broker", "--help"].into_iter())
             .expect("broker help succeeds")
             .contains("--kube-pod-labeler"));
+    }
+
+    #[test]
+    fn broker_kube_pod_lineage_flags_are_parsed() {
+        let base = [
+            "--socket-dir",
+            "/run/kw",
+            "--signer-socket",
+            "/run/signer.sock",
+            "--signer-uid",
+            "1000",
+            "--spool-dir",
+            "/var/spool/kw",
+            "--metrics-addr",
+            "127.0.0.1:9100",
+            "--deployment-id",
+            "dep-1",
+            "--issuer-keys",
+            "/etc/kw/issuer.json",
+            "--node-keys",
+            "/etc/kw/nodes.json",
+            "--in-memory-store",
+        ];
+
+        // Disabled by default, with default annotation prefix `keywarden.io`.
+        let parsed = parse_broker_args(base.into_iter(), Some("pod-1".to_owned()))
+            .expect("broker without --kube-pod-lineage succeeds");
+        let BrokerParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(!cli.kube_pod_lineage);
+        assert_eq!(cli.kube_pod_lineage_prefix, "keywarden.io");
+
+        // Enabled with custom prefix when both flags are passed.
+        let mut with_flags = base.to_vec();
+        with_flags.extend([
+            "--kube-pod-lineage",
+            "--kube-pod-lineage-prefix",
+            "agents.example.com",
+        ]);
+        let parsed = parse_broker_args(with_flags.into_iter(), Some("pod-1".to_owned()))
+            .expect("broker with --kube-pod-lineage succeeds");
+        let BrokerParse::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(cli.kube_pod_lineage);
+        assert_eq!(cli.kube_pod_lineage_prefix, "agents.example.com");
+
+        // Invalid prefix (empty, untrimmed, or containing '/') is rejected.
+        for bad in ["", " keywarden.io", "bad/prefix"] {
+            let mut bad_args = base.to_vec();
+            bad_args.extend(["--kube-pod-lineage-prefix", bad]);
+            assert!(
+                parse_broker_args(bad_args.into_iter(), Some("pod-1".to_owned())).is_err(),
+                "prefix '{bad}' must be rejected"
+            );
+        }
+
+        // Help output documents both flags.
+        let help =
+            run(["keywarden", "broker", "--help"].into_iter()).expect("broker help succeeds");
+        assert!(help.contains("--kube-pod-lineage"));
+        assert!(help.contains("--kube-pod-lineage-prefix"));
     }
 
     #[test]

@@ -46,6 +46,23 @@ impl ThreadLineage {
             || self.root_thread_id.as_deref() == Some(ancestor_id)
             || self.ancestor_thread_ids.iter().any(|id| id == ancestor_id)
     }
+
+    /// Collects all unique verified ancestor thread IDs (parent, root, and explicit ancestors).
+    #[must_use]
+    pub fn all_ancestors(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for candidate in self
+            .parent_thread_id
+            .iter()
+            .chain(self.root_thread_id.iter())
+            .chain(self.ancestor_thread_ids.iter())
+        {
+            if !candidate.is_empty() && !out.iter().any(|existing: &String| existing == candidate) {
+                out.push(candidate.clone());
+            }
+        }
+        out
+    }
 }
 
 /// Verified caller identity mapped from a Unix socket peer.

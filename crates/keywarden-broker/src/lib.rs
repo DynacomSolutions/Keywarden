@@ -37,6 +37,7 @@ pub use pod_labeler::{
 pub use pod_lineage::{
     KubePodLineageConfig, KubePodLineageResolver, ANNOTATION_ANCESTOR_THREAD_IDS,
     ANNOTATION_PARENT_THREAD_ID, ANNOTATION_ROOT_THREAD_ID, ANNOTATION_THREAD_ID,
+    DEFAULT_LINEAGE_ANNOTATION_PREFIX,
 };
 pub use rpc::{
     publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
