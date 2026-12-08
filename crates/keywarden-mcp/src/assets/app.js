@@ -34,6 +34,20 @@
     return parts.length > 0 ? parts.join(", ") : "(unspecified)";
   }
 
+  const GRANT_SCOPE_OPTIONS = [
+    { value: "thread", label: "This thread only" },
+    { value: "thread_and_children", label: "This thread and all child threads" },
+    { value: "thread_to_thread", label: "Specific target thread(s)" }
+  ];
+
+  function formatGrantScope(scope) {
+    const normalized = scope || "thread";
+    const match = GRANT_SCOPE_OPTIONS.find(function (opt) {
+      return opt.value === normalized;
+    });
+    return match ? match.label + " (" + match.value + ")" : String(normalized);
+  }
+
   function makeMeta(label, value) {
     const p = document.createElement("div");
     p.className = "meta-line";
@@ -103,6 +117,13 @@
 
       box.appendChild(makeMeta("Pod / Session", card.pod + " / " + card.session));
       box.appendChild(makeMeta("Target", formatTarget(card.target)));
+      box.appendChild(makeMeta("Scope", formatGrantScope(card.grant_scope)));
+      if (card.thread_id) {
+        box.appendChild(makeMeta("Thread", card.thread_id));
+      }
+      if (Array.isArray(card.target_threads) && card.target_threads.length > 0) {
+        box.appendChild(makeMeta("Target threads", card.target_threads.join(", ")));
+      }
       box.appendChild(makeMeta("Reason", card.reason));
       box.appendChild(makeMeta("Risk", card.risk_summary));
       box.appendChild(makeMeta("Duration", card.duration_cap_minutes + " min (max " + card.max_duration_minutes + " min)"));
@@ -122,6 +143,44 @@
         label.appendChild(input);
         actions.appendChild(label);
 
+        const scopeLabel = document.createElement("label");
+        scopeLabel.textContent = "Scope: ";
+        const scopeSelect = document.createElement("select");
+        scopeSelect.className = "scope-select";
+        GRANT_SCOPE_OPTIONS.forEach(function (opt) {
+          const option = document.createElement("option");
+          option.value = opt.value;
+          option.textContent = opt.label;
+          scopeSelect.appendChild(option);
+        });
+        const initialScope = GRANT_SCOPE_OPTIONS.some(function (opt) {
+          return opt.value === card.grant_scope;
+        }) ? card.grant_scope : "thread";
+        scopeSelect.value = initialScope;
+        scopeLabel.appendChild(scopeSelect);
+        actions.appendChild(scopeLabel);
+
+        const targetsLabel = document.createElement("label");
+        targetsLabel.className = "target-threads-field" + (initialScope === "thread_to_thread" ? "" : " hidden");
+        targetsLabel.textContent = "Target threads: ";
+        const targetsInput = document.createElement("input");
+        targetsInput.type = "text";
+        targetsInput.className = "target-threads-input";
+        targetsInput.placeholder = "thread-a, thread-b";
+        if (Array.isArray(card.target_threads) && card.target_threads.length > 0) {
+          targetsInput.value = card.target_threads.join(", ");
+        }
+        targetsLabel.appendChild(targetsInput);
+        actions.appendChild(targetsLabel);
+
+        scopeSelect.addEventListener("change", function () {
+          if (scopeSelect.value === "thread_to_thread") {
+            targetsLabel.classList.remove("hidden");
+          } else {
+            targetsLabel.classList.add("hidden");
+          }
+        });
+
         const allowBtn = document.createElement("button");
         allowBtn.type = "button";
         allowBtn.className = "btn btn-primary";
@@ -129,10 +188,23 @@
         allowBtn.addEventListener("click", async function () {
           try {
             const mins = parseInt(input.value, 10);
-            await postJson("/api/requests/" + encodeURIComponent(card.request_id) + "/approve", {
+            const selectedScope = scopeSelect.value || "thread";
+            const targetThreads = selectedScope === "thread_to_thread"
+              ? targetsInput.value
+                  .split(",")
+                  .map(function (item) { return item.trim(); })
+                  .filter(function (item) { return item.length > 0; })
+              : [];
+            const payload = {
               approver: "owner",
-              minutes: Number.isFinite(mins) ? mins : card.duration_cap_minutes
-            });
+              minutes: Number.isFinite(mins) ? mins : card.duration_cap_minutes,
+              grant_scope: selectedScope,
+              target_threads: targetThreads
+            };
+            if (card.thread_id) {
+              payload.thread_id = card.thread_id;
+            }
+            await postJson("/api/requests/" + encodeURIComponent(card.request_id) + "/approve", payload);
             showBanner("Approved " + card.request_id + ".");
             await loadCards();
           } catch (err) {
@@ -189,6 +261,13 @@
       box.appendChild(header);
 
       box.appendChild(makeMeta("Target", formatTarget(grant.target)));
+      box.appendChild(makeMeta("Scope", formatGrantScope(grant.grant_scope)));
+      if (grant.thread_id) {
+        box.appendChild(makeMeta("Thread", grant.thread_id));
+      }
+      if (Array.isArray(grant.target_threads) && grant.target_threads.length > 0) {
+        box.appendChild(makeMeta("Target threads", grant.target_threads.join(", ")));
+      }
       box.appendChild(makeMeta("Expires", grant.expires_at));
       box.appendChild(makeMeta("Issuer / Approver", grant.issuer + " / " + grant.approver));
 

@@ -12,7 +12,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::broker::{
-    ApprovePendingRequest, BrokerClient, BrokerError, DenyPendingRequest, RevokeRequest,
+    validate_grant_scope, ApprovePendingRequest, BrokerClient, BrokerError, DenyPendingRequest,
+    GrantScope, RevokeRequest,
 };
 use crate::cards::{ApprovalCard, RequestCard, RevokeCard, StatusCard, CARD_VERSION};
 use crate::metrics::Metrics;
@@ -118,6 +119,12 @@ struct ApproveBody {
     approver: Option<String>,
     #[serde(default)]
     minutes: Option<u32>,
+    #[serde(default)]
+    grant_scope: GrantScope,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    target_threads: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -368,18 +375,24 @@ fn handle_post_action(
     metrics: &Arc<Metrics>,
     base_url: Option<&str>,
 ) -> (&'static str, HttpResponse) {
-    if let Some(raw_id) = strip_prefix_and_suffix(path, "/api/requests/", "/approve") {
+    let approve_match = strip_prefix_and_suffix(path, "/api/requests/", "/approve")
+        .map(|id| ("/api/requests/:id/approve", id))
+        .or_else(|| {
+            strip_prefix_and_suffix(path, "/api/approvals/", "/approve")
+                .map(|id| ("/api/approvals/:id/approve", id))
+        });
+    if let Some((route_label, raw_id)) = approve_match {
         if let Err(msg) = check_same_origin(req, base_url) {
             metrics.record_web_card_action("approve", "forbidden");
             return (
-                "/api/requests/:id/approve",
+                route_label,
                 json_response(403, "Forbidden", &json!({ "error": msg })),
             );
         }
         if let Err(msg) = check_json_content_type(req) {
             metrics.record_web_card_action("approve", "unsupported_media_type");
             return (
-                "/api/requests/:id/approve",
+                route_label,
                 json_response(415, "Unsupported Media Type", &json!({ "error": msg })),
             );
         }
@@ -388,7 +401,7 @@ fn handle_post_action(
             Err(msg) => {
                 metrics.record_web_card_action("approve", "error");
                 return (
-                    "/api/requests/:id/approve",
+                    route_label,
                     json_response(400, "Bad Request", &json!({ "error": msg })),
                 );
             }
@@ -398,22 +411,63 @@ fn handle_post_action(
             Err(msg) => {
                 metrics.record_web_card_action("approve", "error");
                 return (
-                    "/api/requests/:id/approve",
+                    route_label,
                     json_response(400, "Bad Request", &json!({ "error": msg })),
                 );
             }
         };
+        let pending = match broker.get_pending(&id) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                metrics.record_web_card_action("approve", "error");
+                return (
+                    route_label,
+                    broker_error_response(&BrokerError::NotFound(format!(
+                        "request '{id}' not found"
+                    ))),
+                );
+            }
+            Err(err) => {
+                metrics.record_web_card_action("approve", "error");
+                return (route_label, broker_error_response(&err));
+            }
+        };
+        if let (Some(existing), Some(supplied)) =
+            (pending.thread_id.as_deref(), body.thread_id.as_deref())
+        {
+            if existing != supplied {
+                metrics.record_web_card_action("approve", "error");
+                return (
+                    route_label,
+                    broker_error_response(&BrokerError::InvalidRequest(
+                        "approval thread_id does not match pending request thread_id".to_owned(),
+                    )),
+                );
+            }
+        }
+        let effective_thread_id = body.thread_id.or(pending.thread_id);
+        if let Err(err) = validate_grant_scope(
+            body.grant_scope,
+            effective_thread_id.as_deref(),
+            &body.target_threads,
+        ) {
+            metrics.record_web_card_action("approve", "error");
+            return (route_label, broker_error_response(&err));
+        }
         let approve_req = ApprovePendingRequest {
             request_id: id,
             approver: body.approver.unwrap_or_else(|| "owner".to_owned()),
             minutes: body.minutes,
+            grant_scope: body.grant_scope,
+            thread_id: effective_thread_id,
+            target_threads: body.target_threads,
         };
         return match broker.approve_pending(&approve_req) {
             Ok(decision) => {
                 metrics.record_web_card_action("approve", "ok");
                 let card = ApprovalCard::from_pending(&decision.request, base_url);
                 (
-                    "/api/requests/:id/approve",
+                    route_label,
                     json_response(
                         200,
                         "OK",
@@ -426,7 +480,7 @@ fn handle_post_action(
             }
             Err(e) => {
                 metrics.record_web_card_action("approve", "error");
-                ("/api/requests/:id/approve", broker_error_response(&e))
+                (route_label, broker_error_response(&e))
             }
         };
     }

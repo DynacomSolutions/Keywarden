@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::thread;
 
 use keywarden_mcp::{
-    acp_manifest, escape_html, AccessKind, AccessRequest, AccessTarget, ApprovalCard,
-    ApprovalStatus, BrokerClient, InMemoryBrokerClient, McpConfig, McpServer, Metrics, RequestCard,
-    RevokeCard, RevokeRequest, SpoolStatus, StatusCard, UnixSocketBrokerClient, WebConfig,
-    WebServer, CARD_VERSION, MCP_PROTOCOL_VERSION,
+    acp_manifest, escape_html, AccessKind, AccessRequest, AccessTarget, ActiveGrant, ApprovalCard,
+    ApprovalStatus, ApprovePendingRequest, BrokerClient, GrantScope, GrantView,
+    InMemoryBrokerClient, McpConfig, McpServer, Metrics, PendingRequest, RequestCard, RevokeCard,
+    RevokeRequest, SpoolStatus, StatusCard, UnixSocketBrokerClient, WebConfig, WebServer,
+    CARD_VERSION, MCP_PROTOCOL_VERSION,
 };
 use keywarden_token::GwsScope;
 use serde_json::{json, Value};
@@ -347,6 +348,9 @@ fn card_schemas_and_html_escaping_prevent_xss() {
             reason: "Rotate <img src=x onerror=alert(1)> key".to_owned(),
             approval_token: None,
             ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
         })
         .expect("request succeeds");
 
@@ -386,6 +390,9 @@ fn card_schemas_and_html_escaping_prevent_xss() {
             reason: "Read sheet".to_owned(),
             approval_token: None,
             ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
         })
         .expect("auto-approved grant succeeds");
     broker.set_db_down(true);
@@ -423,6 +430,9 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
             reason: "Check disk usage".to_owned(),
             approval_token: None,
             ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
         })
         .expect("seed req-0001");
     let _ = broker
@@ -438,6 +448,9 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
             reason: "Run read query".to_owned(),
             approval_token: None,
             ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
         })
         .expect("seed req-0002");
 
@@ -635,6 +648,9 @@ fn web_csrf_content_type_authority_and_id_validation() {
             reason: "Test CSRF and validation".to_owned(),
             approval_token: None,
             ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
         })
         .expect("seed req-0001");
 
@@ -1479,6 +1495,584 @@ fn unix_socket_broker_client_forwards_aws_sso_read() {
     assert_eq!(res.region, "us-east-1");
     assert_eq!(res.account_id, "123456789012");
     assert_eq!(res.role_name, "ReadOnlyAudit");
+
+    server_thread.join().expect("server thread exits cleanly");
+}
+
+#[test]
+fn web_approval_grant_scope_selection_and_validation() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+
+    // Seed pending requests with and without thread_id.
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: Some("agent-1".to_owned()),
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 20,
+            reason: "Inspect child pods".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: Some("thread-parent-1".to_owned()),
+            target_threads: Vec::new(),
+        })
+        .expect("seed req-0001");
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::DbRead,
+            pod: Some("agent-2".to_owned()),
+            session: Some("sess-2".to_owned()),
+            target: AccessTarget {
+                tenant: Some("billing".to_owned()),
+                ..AccessTarget::default()
+            },
+            minutes: 15,
+            reason: "Share query with peer thread".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: Some("thread-source-2".to_owned()),
+            target_threads: Vec::new(),
+        })
+        .expect("seed req-0002");
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: Some("agent-3".to_owned()),
+            session: Some("sess-3".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-b".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 10,
+            reason: "Default backwards-compatible approval".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        })
+        .expect("seed req-0003");
+
+    let server = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            base_url: None,
+        },
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+    )
+    .expect("bind ephemeral port");
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+    let same_origin = format!("http://{addr}");
+
+    // 1. GET /app.js contains all scope selector options and avoids innerHTML.
+    let (status, _, js_body) = send_http(addr, "GET", "/app.js", &[], None);
+    assert_eq!(status, 200);
+    assert!(js_body.contains("\"thread\""));
+    assert!(js_body.contains("\"thread_and_children\""));
+    assert!(js_body.contains("\"thread_to_thread\""));
+    assert!(js_body.contains("This thread only"));
+    assert!(js_body.contains("This thread and all child threads"));
+    assert!(js_body.contains("Specific target thread(s)"));
+    assert!(!js_body.contains("innerHTML"));
+
+    // 2. Reject invalid grant_scope string with HTTP 400.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0001/approve",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner","grant_scope":"cluster_wide"}"#),
+    );
+    assert_eq!(status, 400);
+
+    // 3. Reject thread scope with non-empty target_threads with HTTP 400.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0001/approve",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner","grant_scope":"thread","target_threads":["thread-peer-1"]}"#),
+    );
+    assert_eq!(status, 400);
+
+    // 4. Reject thread_and_children with non-empty target_threads with HTTP 400.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0001/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_and_children","target_threads":["thread-peer-1"]}"#,
+        ),
+    );
+    assert_eq!(status, 400);
+
+    // 5. Reject thread_and_children and thread_to_thread when thread_id is missing on both pending request and approval.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0003/approve",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner","grant_scope":"thread_and_children"}"#),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0003/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#,
+        ),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0003/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#,
+        ),
+    );
+    assert_eq!(status, 400);
+
+    // 6. Approve req-0001 via /api/approvals/{id}/approve with thread_and_children.
+    let (status, _, approve1_body) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0001/approve",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner","minutes":15,"grant_scope":"thread_and_children"}"#),
+    );
+    assert_eq!(status, 200);
+    let approve1: Value = serde_json::from_str(&approve1_body).expect("approve1 JSON");
+    assert_eq!(approve1["card"]["status"], "approved");
+    assert_eq!(approve1["card"]["grant_scope"], "thread_and_children");
+    assert_eq!(approve1["card"]["thread_id"], "thread-parent-1");
+    assert_eq!(approve1["grant"]["grant_scope"], "thread_and_children");
+    assert_eq!(approve1["grant"]["thread_id"], "thread-parent-1");
+
+    // 7. Reject thread_to_thread without target_threads, with empty list, with wildcard *, or >16 entries.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0002/approve",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner","grant_scope":"thread_to_thread"}"#),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0002/approve",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":[]}"#),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0002/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-*"]}"#,
+        ),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0002/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-?"]}"#,
+        ),
+    );
+    assert_eq!(status, 400);
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("thread-{i}")).collect();
+    let too_many_body = json!({
+        "approver": "owner",
+        "grant_scope": "thread_to_thread",
+        "target_threads": too_many
+    })
+    .to_string();
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0002/approve",
+        &[("Origin", &same_origin)],
+        Some(&too_many_body),
+    );
+    assert_eq!(status, 400);
+
+    // 8. Approve req-0002 with valid thread_to_thread target_threads.
+    let (status, _, approve2_body) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0002/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a","thread-peer-b"]}"#,
+        ),
+    );
+    assert_eq!(status, 200);
+    let approve2: Value = serde_json::from_str(&approve2_body).expect("approve2 JSON");
+    assert_eq!(approve2["card"]["grant_scope"], "thread_to_thread");
+    assert_eq!(
+        approve2["card"]["target_threads"],
+        json!(["thread-peer-a", "thread-peer-b"])
+    );
+    assert_eq!(approve2["grant"]["grant_scope"], "thread_to_thread");
+    assert_eq!(
+        approve2["grant"]["target_threads"],
+        json!(["thread-peer-a", "thread-peer-b"])
+    );
+
+    // 9. Backwards-compatible approval of req-0003 without grant_scope defaults to "thread".
+    let (status, _, approve3_body) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0003/approve",
+        &[("Origin", &same_origin)],
+        Some(r#"{"approver":"owner"}"#),
+    );
+    assert_eq!(status, 200);
+    let approve3: Value = serde_json::from_str(&approve3_body).expect("approve3 JSON");
+    assert_eq!(approve3["grant"]["grant_scope"], "thread");
+    assert!(approve3["grant"].get("target_threads").is_none());
+
+    // 10. GET /api/cards reflects grant_scope, thread_id, and target_threads on StatusCard grants.
+    let (status, _, cards_body) = send_http(addr, "GET", "/api/cards", &[], None);
+    assert_eq!(status, 200);
+    let cards: Value = serde_json::from_str(&cards_body).expect("cards JSON");
+    let grants = cards["status"]["grants"].as_array().expect("grants array");
+    assert_eq!(grants.len(), 3);
+    assert_eq!(grants[0]["grant_scope"], "thread_and_children");
+    assert_eq!(grants[0]["thread_id"], "thread-parent-1");
+    assert_eq!(grants[1]["grant_scope"], "thread_to_thread");
+    assert_eq!(
+        grants[1]["target_threads"],
+        json!(["thread-peer-a", "thread-peer-b"])
+    );
+    assert_eq!(grants[2]["grant_scope"], "thread");
+
+    handle.shutdown();
+}
+
+#[test]
+fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+    let server = McpServer::new(
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+        McpConfig::default(),
+    );
+
+    let input_lines = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        // Valid thread_and_children request
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "ssh",
+                    "nodes": ["node-a"],
+                    "minutes": 15,
+                    "reason": "Delegate to child workers",
+                    "grant_scope": "thread_and_children",
+                    "thread_id": "thread-root-1"
+                }
+            }
+        }),
+        // Valid thread_to_thread request
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "db-read",
+                    "tenant": "billing",
+                    "minutes": 10,
+                    "reason": "Cross-thread read",
+                    "grant_scope": "thread_to_thread",
+                    "thread_id": "thread-root-2",
+                    "target_threads": ["thread-worker-a"]
+                }
+            }
+        }),
+        // Inspect approval card for req-0002
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "keywarden_approval_card",
+                "arguments": { "request_id": "req-0002" }
+            }
+        }),
+        // Invalid: thread_and_children without thread_id
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "ssh",
+                    "nodes": ["node-a"],
+                    "minutes": 10,
+                    "reason": "Missing thread_id",
+                    "grant_scope": "thread_and_children"
+                }
+            }
+        }),
+        // Invalid: thread_to_thread with wildcard target
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "ssh",
+                    "nodes": ["node-a"],
+                    "minutes": 10,
+                    "reason": "Wildcard rejected",
+                    "grant_scope": "thread_to_thread",
+                    "thread_id": "thread-root-3",
+                    "target_threads": ["thread-*"]
+                }
+            }
+        }),
+        // Invalid: thread_to_thread without thread_id
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "ssh",
+                    "nodes": ["node-a"],
+                    "minutes": 10,
+                    "reason": "Missing thread_id for thread_to_thread",
+                    "grant_scope": "thread_to_thread",
+                    "target_threads": ["thread-worker-a"]
+                }
+            }
+        }),
+    ];
+
+    let mut wire_in = String::new();
+    for line in &input_lines {
+        wire_in.push_str(&serde_json::to_string(line).expect("serialize"));
+        wire_in.push('\n');
+    }
+    let mut wire_out = Vec::new();
+    server
+        .serve_io(Cursor::new(wire_in.as_bytes()), &mut wire_out)
+        .expect("serve_io succeeds");
+
+    let responses: Vec<Value> = String::from_utf8(wire_out)
+        .expect("UTF-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON"))
+        .collect();
+    assert_eq!(responses.len(), 7);
+
+    // 1. keywarden_request schema advertises grant_scope, thread_id, and target_threads.
+    let req_tool = responses[0]["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "keywarden_request")
+        .expect("keywarden_request tool");
+    let props = &req_tool["inputSchema"]["properties"];
+    assert_eq!(
+        props["grant_scope"]["enum"],
+        json!(["thread", "thread_and_children", "thread_to_thread"])
+    );
+    assert_eq!(props["grant_scope"]["default"], "thread");
+    assert_eq!(props["target_threads"]["type"], "array");
+    assert_eq!(props["thread_id"]["type"], "string");
+
+    // 2. RequestCard carries thread_and_children and thread_id.
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["grant_scope"],
+        "thread_and_children"
+    );
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["thread_id"],
+        "thread-root-1"
+    );
+
+    // 3. RequestCard carries thread_to_thread and target_threads.
+    assert_eq!(responses[2]["result"]["isError"], false);
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["grant_scope"],
+        "thread_to_thread"
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["target_threads"],
+        json!(["thread-worker-a"])
+    );
+
+    // 4. ApprovalCard includes grant_scope, thread_id, and target_threads.
+    assert_eq!(responses[3]["result"]["isError"], false);
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["grant_scope"],
+        "thread_to_thread"
+    );
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["thread_id"],
+        "thread-root-2"
+    );
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["target_threads"],
+        json!(["thread-worker-a"])
+    );
+
+    // 5, 6 & 7. Invalid scope inputs return tool errors.
+    assert_eq!(responses[4]["result"]["isError"], true);
+    assert_eq!(responses[5]["result"]["isError"], true);
+    assert_eq!(responses[6]["result"]["isError"], true);
+
+    // Backwards compatibility: legacy JSON payloads without scope fields deserialize cleanly.
+    let legacy_pending: PendingRequest = serde_json::from_value(json!({
+        "request_id": "req-legacy",
+        "kind": "ssh",
+        "pod": "pod-1",
+        "session": "sess-1",
+        "target": { "nodes": ["node-a"] },
+        "requested_minutes": 15,
+        "duration_cap_minutes": 15,
+        "reason": "legacy",
+        "risk_summary": "risk",
+        "status": "pending",
+        "created_at": "2026-12-08T00:00:00Z",
+        "expires_at": "2026-12-08T00:10:00Z"
+    }))
+    .expect("legacy PendingRequest deserializes");
+    assert_eq!(legacy_pending.grant_scope, GrantScope::Thread);
+    assert!(legacy_pending.thread_id.is_none());
+    assert!(legacy_pending.target_threads.is_empty());
+
+    let legacy_grant: ActiveGrant = serde_json::from_value(json!({
+        "grant_id": "grant-legacy",
+        "kind": "ssh",
+        "pod": "pod-1",
+        "session": "sess-1",
+        "target": { "nodes": ["node-a"] },
+        "issued_at": "2026-12-08T00:00:00Z",
+        "expires_at": "2026-12-08T00:15:00Z",
+        "remaining_seconds": 900,
+        "issuer": "approval-card",
+        "approver": "owner"
+    }))
+    .expect("legacy ActiveGrant deserializes");
+    assert_eq!(legacy_grant.grant_scope, GrantScope::Thread);
+    let view = GrantView::from(&legacy_grant);
+    assert_eq!(view.grant_scope, GrantScope::Thread);
+    assert!(view.target_threads.is_empty());
+
+    let legacy_approve: ApprovePendingRequest = serde_json::from_value(json!({
+        "request_id": "req-legacy",
+        "approver": "owner"
+    }))
+    .expect("legacy ApprovePendingRequest deserializes");
+    assert_eq!(legacy_approve.grant_scope, GrantScope::Thread);
+    assert!(legacy_approve.thread_id.is_none());
+    assert!(legacy_approve.target_threads.is_empty());
+}
+
+#[test]
+fn unix_socket_broker_client_forwards_approve_pending_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("keywarden.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+    let server_thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        reader.read_line(&mut line).expect("read rpc line");
+        let req: Value = serde_json::from_str(&line).expect("parse rpc request");
+
+        assert_eq!(req["op"], "approve_pending");
+        assert_eq!(req["params"]["request_id"], "req-0001");
+        assert_eq!(req["params"]["grant_scope"], "thread_to_thread");
+        assert_eq!(req["params"]["thread_id"], "thread-src");
+        assert_eq!(req["params"]["target_threads"], json!(["thread-dst"]));
+
+        let resp = json!({
+            "ok": true,
+            "result": {
+                "request": {
+                    "request_id": "req-0001",
+                    "kind": "ssh",
+                    "pod": "pod-1",
+                    "session": "sess-1",
+                    "target": { "nodes": ["node-a"] },
+                    "requested_minutes": 15,
+                    "duration_cap_minutes": 15,
+                    "reason": "test",
+                    "risk_summary": "risk",
+                    "status": "approved",
+                    "approver": "owner",
+                    "created_at": "2026-12-08T00:00:00Z",
+                    "expires_at": "2026-12-08T00:10:00Z",
+                    "grant_scope": "thread_to_thread",
+                    "thread_id": "thread-src",
+                    "target_threads": ["thread-dst"]
+                },
+                "grant": {
+                    "grant_id": "grant-0001",
+                    "kind": "ssh",
+                    "pod": "pod-1",
+                    "session": "sess-1",
+                    "target": { "nodes": ["node-a"] },
+                    "issued_at": "2026-12-08T00:00:00Z",
+                    "expires_at": "2026-12-08T00:15:00Z",
+                    "remaining_seconds": 900,
+                    "issuer": "approval-card",
+                    "approver": "owner",
+                    "grant_scope": "thread_to_thread",
+                    "thread_id": "thread-src",
+                    "target_threads": ["thread-dst"]
+                }
+            }
+        });
+        let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
+        writeln!(stream, "{encoded}").expect("write rpc response");
+        stream.flush().expect("flush rpc response");
+    });
+
+    let client = UnixSocketBrokerClient::new(&sock_path);
+    let decision = client
+        .approve_pending(&ApprovePendingRequest {
+            request_id: "req-0001".to_owned(),
+            approver: "owner".to_owned(),
+            minutes: Some(15),
+            grant_scope: GrantScope::ThreadToThread,
+            thread_id: Some("thread-src".to_owned()),
+            target_threads: vec!["thread-dst".to_owned()],
+        })
+        .expect("approve_pending succeeds");
+    assert_eq!(decision.request.grant_scope, GrantScope::ThreadToThread);
+    let grant = decision.grant.expect("grant returned");
+    assert_eq!(grant.grant_scope, GrantScope::ThreadToThread);
+    assert_eq!(grant.target_threads, vec!["thread-dst"]);
 
     server_thread.join().expect("server thread exits cleanly");
 }

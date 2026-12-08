@@ -12,14 +12,14 @@ pub mod metrics;
 pub mod web;
 
 pub use broker::{
-    AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget, ActiveGrant,
-    ApprovalDecisionResult, ApprovalStatus, ApprovePendingRequest, AwsSsoReadRequest,
+    validate_grant_scope, AccessKind, AccessRequest, AccessRequestOutcome, AccessTarget,
+    ActiveGrant, ApprovalDecisionResult, ApprovalStatus, ApprovePendingRequest, AwsSsoReadRequest,
     AwsSsoReadResult, BrokerClient, BrokerError, BrokerStatus, CloudwardenSecretRequest,
     CloudwardenSecretResult, ComponentHealth, DbReadQueryRequest, DbReadQueryResult, DbReadRequest,
-    DbReadResult, DenyPendingRequest, GwsTokenRequest, GwsTokenResult, InMemoryBrokerClient,
-    MetricsScrapeRequest, MetricsScrapeResult, PendingRequest, RevokeAccessRequest,
-    RevokeAccessResult, RevokeRequest, RevokeResult, SpoolStatus, UnixSocketBrokerClient,
-    DEFAULT_SOCKET_PATH,
+    DbReadResult, DenyPendingRequest, GrantScope, GwsTokenRequest, GwsTokenResult,
+    InMemoryBrokerClient, MetricsScrapeRequest, MetricsScrapeResult, PendingRequest,
+    RevokeAccessRequest, RevokeAccessResult, RevokeRequest, RevokeResult, SpoolStatus,
+    UnixSocketBrokerClient, DEFAULT_SOCKET_PATH,
 };
 pub use cards::{
     escape_html, ApprovalCard, CardAction, ChatCard, GrantView, RequestCard, RevokeCard,

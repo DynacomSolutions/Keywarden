@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use keywarden_token::DEFAULT_MAX_GRANT_MINUTES;
+use keywarden_token::{GrantScope, DEFAULT_MAX_GRANT_MINUTES};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{
@@ -37,6 +37,12 @@ pub struct RequestCard {
     pub requested_minutes: u32,
     pub reason: String,
     pub risk_summary: String,
+    #[serde(default)]
+    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_threads: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_url: Option<String>,
 }
@@ -56,6 +62,12 @@ pub struct ApprovalCard {
     pub max_duration_minutes: u32,
     pub reason: String,
     pub risk_summary: String,
+    #[serde(default)]
+    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_threads: Vec<String>,
     pub status: ApprovalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver: Option<String>,
@@ -75,6 +87,12 @@ pub struct GrantView {
     pub remaining_seconds: u64,
     pub issuer: String,
     pub approver: String,
+    #[serde(default)]
+    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_threads: Vec<String>,
 }
 
 impl From<&ActiveGrant> for GrantView {
@@ -88,6 +106,9 @@ impl From<&ActiveGrant> for GrantView {
             remaining_seconds: grant.remaining_seconds,
             issuer: grant.issuer.clone(),
             approver: grant.approver.clone(),
+            grant_scope: grant.grant_scope,
+            thread_id: grant.thread_id.clone(),
+            target_threads: grant.target_threads.clone(),
         }
     }
 }
@@ -139,6 +160,9 @@ impl RequestCard {
             requested_minutes: pending.requested_minutes,
             reason: pending.reason.clone(),
             risk_summary: pending.risk_summary.clone(),
+            grant_scope: pending.grant_scope,
+            thread_id: pending.thread_id.clone(),
+            target_threads: pending.target_threads.clone(),
             approval_url: build_approval_url(base_url, &pending.request_id),
         }
     }
@@ -155,6 +179,17 @@ impl RequestCard {
             self.pod, self.session
         );
         let _ = writeln!(out, "- **Target**: {}", self.target.summary());
+        let _ = writeln!(out, "- **Scope**: `{}`", self.grant_scope.as_str());
+        if let Some(ref tid) = self.thread_id {
+            let _ = writeln!(out, "- **Thread**: `{tid}`");
+        }
+        if !self.target_threads.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Target threads**: {}",
+                self.target_threads.join(", ")
+            );
+        }
         let _ = writeln!(
             out,
             "- **Requested duration**: {} minutes",
@@ -209,6 +244,9 @@ impl ApprovalCard {
             max_duration_minutes: DEFAULT_MAX_GRANT_MINUTES,
             reason: pending.reason.clone(),
             risk_summary: pending.risk_summary.clone(),
+            grant_scope: pending.grant_scope,
+            thread_id: pending.thread_id.clone(),
+            target_threads: pending.target_threads.clone(),
             status: pending.status,
             approver: pending.approver.clone(),
             actions,
@@ -233,6 +271,17 @@ impl ApprovalCard {
             self.pod, self.session
         );
         let _ = writeln!(out, "- **Target**: {}", self.target.summary());
+        let _ = writeln!(out, "- **Scope**: `{}`", self.grant_scope.as_str());
+        if let Some(ref tid) = self.thread_id {
+            let _ = writeln!(out, "- **Thread**: `{tid}`");
+        }
+        if !self.target_threads.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Target threads**: {}",
+                self.target_threads.join(", ")
+            );
+        }
         let _ = writeln!(
             out,
             "- **Duration cap**: {} min (requested {} min, max {} min)",
@@ -304,12 +353,24 @@ impl StatusCard {
         } else {
             let _ = writeln!(out, "- **Active grants** ({}):", self.grants.len());
             for grant in &self.grants {
+                let mut scope_suffix = format!(" | scope `{}`", grant.grant_scope.as_str());
+                if let Some(ref tid) = grant.thread_id {
+                    let _ = write!(scope_suffix, " | thread `{tid}`");
+                }
+                if !grant.target_threads.is_empty() {
+                    let _ = write!(
+                        scope_suffix,
+                        " | target_threads `{}`",
+                        grant.target_threads.join(",")
+                    );
+                }
                 let _ = writeln!(
                     out,
-                    "  - `{}` (`{}`): {} | expires `{}` ({}s left) | issuer `{}`",
+                    "  - `{}` (`{}`): {}{} | expires `{}` ({}s left) | issuer `{}`",
                     grant.grant_id,
                     grant.kind,
                     grant.target.summary(),
+                    scope_suffix,
                     grant.expires_at,
                     grant.remaining_seconds,
                     grant.issuer
