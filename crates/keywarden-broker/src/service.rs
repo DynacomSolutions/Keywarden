@@ -1810,10 +1810,6 @@ impl BrokerService {
                     g.nodes.iter().any(|t| t == &req.target)
                         || g.metadata.get("target").and_then(serde_json::Value::as_str)
                             == Some(req.target.as_str())
-                        || g.metadata
-                            .get("namespace")
-                            .and_then(serde_json::Value::as_str)
-                            == Some(req.target.as_str())
                 })
                 .await?
             {
@@ -1830,6 +1826,23 @@ impl BrokerService {
                 };
                 record_child_pod(&mut parent.metadata, &child_entry)?;
                 parent.updated_at = now;
+                // Confirm the parent grant is still active and record the child pod BEFORE
+                // applying the pod label so a concurrently revoked parent never labels a child pod.
+                self.store
+                    .write_grant_change(&GrantChange {
+                        write: GrantWrite::Update,
+                        grant: parent.clone(),
+                        event: None,
+                        audit: None,
+                    })
+                    .await
+                    .inspect_err(|e| {
+                        self.record_grant_write_error_for(
+                            GrantKind::MetricsScrape,
+                            e,
+                            "update_grant",
+                        );
+                    })?;
                 self.cfg
                     .pod_labeler
                     .apply_access_label(

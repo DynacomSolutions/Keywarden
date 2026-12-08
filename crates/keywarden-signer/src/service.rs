@@ -597,6 +597,24 @@ impl SignerService {
                     target_threads = c.target_threads.clone();
                     token_key_fp = c.key.clone();
                 } else {
+                    let running_end = (first_grant_at
+                        + Duration::minutes(i64::try_from(total_minutes).unwrap_or(i64::MAX)))
+                    .min(first_grant_at + max_win);
+                    ensure(
+                        verified.exp + skew >= first_grant_at && verified.iat - skew <= running_end,
+                        E::ClaimMismatch(
+                            "follow-up approval token falls outside parent grant window".into(),
+                        ),
+                    )?;
+                    if let Some(ref k) = c.key {
+                        match token_key_fp.as_deref() {
+                            Some(expected) if expected != k.as_str() => {
+                                return Err(E::KeyFingerprintMismatch);
+                            }
+                            None => token_key_fp = Some(k.clone()),
+                            Some(_) => {}
+                        }
+                    }
                     match c.kind {
                         TokenKind::SshExtend => {
                             ensure(tok_nodes == approved, E::NodeSetMismatch("extend".into()))?;
