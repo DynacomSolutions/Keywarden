@@ -35,6 +35,76 @@ macro_rules! revocation_order_lock_cte {
         "lk AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtext('keywarden_revocation_order')))"
     };
 }
+
+/// Preserves stored `child_pods` and `approval_tokens` JSONB arrays on concurrent grant updates
+/// (`$8::jsonb` is the incoming metadata).
+macro_rules! merge_grant_metadata_sql {
+    () => {
+        "CASE \
+           WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
+             AND jsonb_typeof($8::jsonb->'approval_tokens') = 'array' \
+           THEN jsonb_set( \
+             CASE \
+               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                 AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
+               THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
+                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
+                   SELECT elem, min(ord) AS first_ord FROM ( \
+                     SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
+                     UNION ALL \
+                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
+                   ) u GROUP BY elem \
+                 ) d), '[]'::jsonb)) \
+               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                 AND NOT jsonb_exists($8::jsonb, 'child_pods') \
+               THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
+               ELSE $8::jsonb END, \
+             '{approval_tokens}', COALESCE( \
+               (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
+                 SELECT elem, min(ord) AS first_ord FROM ( \
+                   SELECT elem, ord FROM jsonb_array_elements(metadata->'approval_tokens') WITH ORDINALITY AS a(elem, ord) \
+                   UNION ALL \
+                   SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'approval_tokens') WITH ORDINALITY AS b(elem, ord) \
+                 ) u GROUP BY elem \
+               ) d), '[]'::jsonb)) \
+           WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
+             AND NOT jsonb_exists($8::jsonb, 'approval_tokens') \
+           THEN jsonb_set( \
+             CASE \
+               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                 AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
+               THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
+                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
+                   SELECT elem, min(ord) AS first_ord FROM ( \
+                     SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
+                     UNION ALL \
+                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
+                   ) u GROUP BY elem \
+                 ) d), '[]'::jsonb)) \
+               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                 AND NOT jsonb_exists($8::jsonb, 'child_pods') \
+               THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
+               ELSE $8::jsonb END, \
+             '{approval_tokens}', metadata->'approval_tokens') \
+           ELSE \
+             CASE \
+               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                 AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
+               THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
+                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
+                   SELECT elem, min(ord) AS first_ord FROM ( \
+                     SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
+                     UNION ALL \
+                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
+                   ) u GROUP BY elem \
+                 ) d), '[]'::jsonb)) \
+               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                 AND NOT jsonb_exists($8::jsonb, 'child_pods') \
+               THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
+               ELSE $8::jsonb END \
+         END"
+    };
+}
 use crate::store::{
     AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
     NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
@@ -584,13 +654,17 @@ impl Store for PostgresStore {
             async move {
                 let updated = client
                     .execute(
-                        "UPDATE \"grant\" \
-                         SET principal = $2, key_fingerprint = $3, nodes = $4, \
-                             expires_at = $5, state = $6, \
-                             serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
-                                 WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
-                             metadata = $8, updated_at = $9 \
-                         WHERE id = $1 AND (state = 'active' OR $6 = 'revoked')",
+                        concat!(
+                            "UPDATE \"grant\" \
+                             SET principal = $2, key_fingerprint = $3, nodes = $4, \
+                                 expires_at = $5, state = $6, \
+                                 serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
+                                     WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
+                                 metadata = ",
+                            merge_grant_metadata_sql!(),
+                            ", updated_at = $9 \
+                             WHERE id = $1 AND (state = 'active' OR $6 = 'revoked')"
+                        ),
                         &[
                             &grant.id,
                             &grant.principal,
@@ -652,6 +726,28 @@ impl Store for PostgresStore {
                      WHERE pod = $1 AND state = 'active' AND expires_at > $2 \
                      ORDER BY created_at ASC",
                     &[&pod, &now],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+
+    async fn list_active_scoped_grants(
+        &self,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        let kind_str = kind.as_str();
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM \"grant\" \
+                     WHERE kind = $1 AND state = 'active' AND expires_at > $2 \
+                       AND jsonb_exists(metadata, 'grant_scope') \
+                     ORDER BY created_at ASC",
+                    &[&kind_str, &now],
                 )
                 .await
                 .map_err(|e| self.classify_pg_error(e))?;
@@ -1005,16 +1101,18 @@ impl Store for PostgresStore {
                 ]);
             }
             GrantWrite::Update => {
-                sql.push_str(
+                sql.push_str(concat!(
                     "UPDATE \"grant\" \
                      SET principal = $2, key_fingerprint = $3, nodes = $4, \
                          expires_at = $5, state = $6, \
                          serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
                              WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
-                         metadata = $8, updated_at = $9 \
+                         metadata = ",
+                    merge_grant_metadata_sql!(),
+                    ", updated_at = $9 \
                      WHERE id = $1 AND (state = 'active' OR $6 = 'revoked') \
-                     RETURNING 1",
-                );
+                     RETURNING 1"
+                ));
                 params.extend_from_slice(&[
                     &grant.id,
                     &grant.principal,
@@ -1113,8 +1211,10 @@ impl Store for PostgresStore {
         // The advisory lock comes first and gates `upd`, so it is taken before the grant row
         // lock. `apply_revocation` uses the same order, so the two never deadlock. Every form
         // of this statement (with or without event and audit) shares this prefix.
-        let mut sql = String::from(
-            concat!("WITH ", revocation_order_lock_cte!(), ", \
+        let mut sql = String::from(concat!(
+            "WITH ",
+            revocation_order_lock_cte!(),
+            ", \
              upd AS ( \
                UPDATE \"grant\" SET state = 'revoked', updated_at = $2 \
                WHERE id = $1 AND pod = $4 AND state = 'active' \
@@ -1124,8 +1224,24 @@ impl Store for PostgresStore {
                (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
                SELECT 'grant:' || u.id || ':' || s, s, u.id, u.pod, u.nodes, $3::text, $2::timestamptz \
                FROM upd u CROSS JOIN LATERAL unnest(u.serials) AS s \
-               ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1)"),
-        );
+               ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1), \
+             child_ins AS ( \
+               INSERT INTO revocation \
+               (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+               SELECT DISTINCT 'grant:' || u.id || ':child-pod:' || cp.child_pod, NULL::bigint, u.id, \
+                      cp.child_pod, u.nodes, $3::text, $2::timestamptz \
+               FROM upd u \
+               CROSS JOIN LATERAL jsonb_array_elements( \
+                 CASE WHEN jsonb_typeof(u.metadata->'child_pods') = 'array' \
+                      THEN u.metadata->'child_pods' ELSE '[]'::jsonb END \
+               ) AS elem \
+               CROSS JOIN LATERAL ( \
+                 SELECT CASE WHEN jsonb_typeof(elem) = 'string' THEN elem #>> '{}' \
+                             ELSE elem->>'pod' END AS child_pod \
+               ) AS cp \
+               WHERE u.kind = 'ssh' AND cp.child_pod IS NOT NULL AND cp.child_pod <> '' \
+               ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1)"
+        ));
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             vec![&grant_id, &at, &reason, &pod];
         if let Some(event) = event {
@@ -1207,18 +1323,39 @@ impl Store for PostgresStore {
         self.run_with_retry(|client| async move {
             let row = client
                 .query_one(
-                    concat!("WITH ", revocation_order_lock_cte!(), ", \
+                    concat!(
+                        "WITH ",
+                        revocation_order_lock_cte!(),
+                        ", \
                      upd AS ( \
                        UPDATE \"grant\" SET state = 'revoked', updated_at = $1 \
                        WHERE pod = $2 AND ($3::text IS NULL OR session = $3::text) \
                          AND state = 'active' AND EXISTS (SELECT 1 FROM lk) \
-                       RETURNING id, pod, serials), \
+                       RETURNING id, kind, pod, nodes, serials, metadata), \
                      extra AS ( \
                        INSERT INTO revocation \
                        (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
                        SELECT 'grant:' || u.id || ':' || s, s, u.id, u.pod, $8::text[], $9::text, $1::timestamptz \
                        FROM upd u CROSS JOIN LATERAL unnest(u.serials) AS s \
                        WHERE s IS DISTINCT FROM $5::bigint \
+                       ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1), \
+                     child_extra AS ( \
+                       INSERT INTO revocation \
+                       (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                       SELECT DISTINCT 'grant:' || u.id || ':child-pod:' || cp.child_pod, NULL::bigint, u.id, \
+                              cp.child_pod, \
+                              CASE WHEN cardinality($8::text[]) > 0 THEN $8::text[] ELSE u.nodes END, \
+                              $9::text, $1::timestamptz \
+                       FROM upd u \
+                       CROSS JOIN LATERAL jsonb_array_elements( \
+                         CASE WHEN jsonb_typeof(u.metadata->'child_pods') = 'array' \
+                              THEN u.metadata->'child_pods' ELSE '[]'::jsonb END \
+                       ) AS elem \
+                       CROSS JOIN LATERAL ( \
+                         SELECT CASE WHEN jsonb_typeof(elem) = 'string' THEN elem #>> '{}' \
+                                     ELSE elem->>'pod' END AS child_pod \
+                       ) AS cp \
+                       WHERE u.kind = 'ssh' AND cp.child_pod IS NOT NULL AND cp.child_pod <> '' \
                        ON CONFLICT (tombstone_id) DO NOTHING RETURNING 1), \
                      ins AS ( \
                        INSERT INTO revocation \
@@ -1227,7 +1364,8 @@ impl Store for PostgresStore {
                               $1::timestamptz FROM lk \
                        ON CONFLICT (tombstone_id) DO UPDATE \
                          SET tombstone_id = excluded.tombstone_id RETURNING *) \
-                     SELECT * FROM ins"),
+                     SELECT * FROM ins"
+                    ),
                     &[
                         &revocation.created_at,
                         &pod,

@@ -5,7 +5,7 @@ use std::path::Path;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use keywarden_token::{
-    format_utc_rfc3339, verify_token, GwsScope, TokenClaims, TokenKind, TrustedKeyRing,
+    format_utc_rfc3339, verify_token, GrantScope, GwsScope, TokenClaims, TokenKind, TrustedKeyRing,
     VerifiedToken, VerifyOptions, DEFAULT_MAX_GRANT_MINUTES, MIN_JTI_LEN, SUPPORTED_VERSION,
     TOKEN_LIFETIME_SECONDS,
 };
@@ -55,6 +55,12 @@ pub struct IssueRequest {
     pub aws_role: Option<String>,
     /// Optional target AWS region (allowed for `aws-sso-read` only).
     pub aws_region: Option<String>,
+    /// Optional grant scope controlling thread reuse (defaults to `thread`).
+    pub grant_scope: Option<GrantScope>,
+    /// Optional owning thread ID (required for `thread_and_children` and `thread_to_thread`).
+    pub thread_id: Option<String>,
+    /// Optional explicit target thread IDs (required for `thread_to_thread` only).
+    pub target_threads: Option<Vec<String>>,
     /// Optional explicit timestamp (defaults to current UTC time truncated to whole seconds).
     pub now: Option<OffsetDateTime>,
     /// Maximum single-grant duration in minutes (defaults to 60).
@@ -88,6 +94,9 @@ impl IssueRequest {
             aws_account_id: None,
             aws_role: None,
             aws_region: None,
+            grant_scope: None,
+            thread_id: None,
+            target_threads: None,
             now: None,
             max_grant_minutes: DEFAULT_MAX_GRANT_MINUTES,
         }
@@ -174,6 +183,9 @@ pub fn issue_token(
         aws_account_id: req.aws_account_id.clone(),
         aws_role: req.aws_role.clone(),
         aws_region: req.aws_region.clone(),
+        grant_scope: req.grant_scope,
+        thread_id: req.thread_id.clone(),
+        target_threads: req.target_threads.clone(),
     };
 
     let token = backend.sign_claims(&claims, req.max_grant_minutes)?;

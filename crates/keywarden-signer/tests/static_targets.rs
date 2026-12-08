@@ -165,6 +165,9 @@ impl H {
             aws_account_id: None,
             aws_role: None,
             aws_region: None,
+            grant_scope: None,
+            thread_id: None,
+            target_threads: None,
         };
         sign_token(sk, kid, &claims).expect("token")
     }
@@ -188,6 +191,13 @@ impl H {
             minutes,
             token,
             attestations: attested.iter().map(|n| self.attest(n)).collect(),
+            delegated_from_pod: None,
+            delegated_from_session: None,
+            delegated_thread_id: None,
+            delegated_ancestor_thread_ids: None,
+            delegated_approval_tokens: None,
+            parent_first_grant_at: None,
+            parent_expires_at: None,
         }
     }
 }

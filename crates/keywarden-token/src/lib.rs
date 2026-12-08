@@ -12,9 +12,10 @@ pub mod principal;
 pub mod spend;
 
 pub use claims::{
-    format_utc_rfc3339, parse_utc_rfc3339, GwsScope, TokenClaims, TokenFooter, TokenKind,
-    VerifiedToken, VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
-    DEFAULT_MAX_WINDOW_MINUTES, MIN_JTI_LEN, SUPPORTED_VERSION, TOKEN_LIFETIME_SECONDS,
+    format_utc_rfc3339, is_valid_thread_id, parse_utc_rfc3339, GrantScope, GwsScope, TokenClaims,
+    TokenFooter, TokenKind, VerifiedToken, VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS,
+    DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES, MAX_TARGET_THREADS, MAX_THREAD_ID_LEN,
+    MIN_JTI_LEN, SUPPORTED_VERSION, TOKEN_LIFETIME_SECONDS,
 };
 pub use error::TokenError;
 pub use keyring::{signing_key_from_hex, TrustedKey, TrustedKeyRing};

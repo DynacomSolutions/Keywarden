@@ -9,7 +9,7 @@ use keywarden_issuer::{
     verify_with_keyring, AuditEvent, CancelRecord, EncryptedFileKey, IssueRequest, IssuerError,
     KdfParams, PublicKeyMetadata, SigningKeyBackend, DEFAULT_BREAK_GLASS_ISS,
 };
-use keywarden_token::{GwsScope, TokenClaims, TokenKind, MIN_JTI_LEN};
+use keywarden_token::{GrantScope, GwsScope, TokenClaims, TokenKind, MIN_JTI_LEN};
 use tempfile::tempdir;
 use time::OffsetDateTime;
 
@@ -840,4 +840,227 @@ fn cli_verify_supports_token_stdin() {
         serde_json::from_slice(&verify_out.stdout).expect("parse verify stdout");
     assert_eq!(claims.jti, issued.claims.jti);
     assert_eq!(claims.tenant.as_deref(), Some("analytics"));
+}
+
+#[test]
+fn issue_and_verify_all_three_grant_scopes_via_lib_and_cli() {
+    let bin = env!("CARGO_BIN_EXE_keywarden-issuer");
+    let dir = tempdir().expect("create temp dir");
+    let key_path = dir.path().join("scope-key.json");
+    let keyring_path = dir.path().join("scope-keyring.json");
+    let passphrase = "scope-test-passphrase";
+
+    let meta = EncryptedFileKey::generate_and_save(
+        &key_path,
+        "cli-scope-1",
+        DEFAULT_BREAK_GLASS_ISS,
+        passphrase,
+        fast_kdf(),
+    )
+    .expect("generate key");
+    let keyring_json = format_keyring_snippet(&meta).expect("format keyring");
+    fs::write(&keyring_path, &keyring_json).expect("write keyring");
+    let keyring = parse_keyring_json(&keyring_json).expect("parse keyring");
+    let backend = EncryptedFileKey::unlock(&key_path, passphrase).expect("unlock key");
+    let now = OffsetDateTime::now_utc();
+    let aud = "keywarden:scope-test";
+
+    // Library round-trip for all 3 scopes.
+    let mut r_thread = IssueRequest::new(
+        aud.to_owned(),
+        "owner-1".to_owned(),
+        "pod-1".to_owned(),
+        "sess-1".to_owned(),
+        TokenKind::Ssh,
+        20,
+    );
+    r_thread.nodes = Some(vec!["node-a".to_owned()]);
+    r_thread.grant_scope = Some(GrantScope::Thread);
+    r_thread.thread_id = Some("thread-1".to_owned());
+    r_thread.now = Some(now);
+    let issued_thread = issue_token(&backend, &r_thread, None).expect("issue thread scope");
+    let verified = verify_with_keyring(&issued_thread.token, &keyring, aud, now).expect("verify");
+    assert_eq!(verified.claims.grant_scope, Some(GrantScope::Thread));
+    assert_eq!(verified.claims.thread_id.as_deref(), Some("thread-1"));
+    assert_eq!(verified.claims.target_threads, None);
+
+    let mut r_children = r_thread.clone();
+    r_children.grant_scope = Some(GrantScope::ThreadAndChildren);
+    r_children.thread_id = Some("thread-parent".to_owned());
+    let issued_children =
+        issue_token(&backend, &r_children, None).expect("issue thread_and_children");
+    let verified = verify_with_keyring(&issued_children.token, &keyring, aud, now).expect("verify");
+    assert_eq!(
+        verified.claims.grant_scope,
+        Some(GrantScope::ThreadAndChildren)
+    );
+    assert_eq!(verified.claims.thread_id.as_deref(), Some("thread-parent"));
+
+    let mut r_t2t = r_thread.clone();
+    r_t2t.grant_scope = Some(GrantScope::ThreadToThread);
+    r_t2t.thread_id = Some("thread-src".to_owned());
+    r_t2t.target_threads = Some(vec!["thread-dst-1".to_owned(), "thread-dst-2".to_owned()]);
+    let issued_t2t = issue_token(&backend, &r_t2t, None).expect("issue thread_to_thread");
+    let verified = verify_with_keyring(&issued_t2t.token, &keyring, aud, now).expect("verify");
+    assert_eq!(
+        verified.claims.grant_scope,
+        Some(GrantScope::ThreadToThread)
+    );
+    assert_eq!(verified.claims.thread_id.as_deref(), Some("thread-src"));
+    assert_eq!(
+        verified.claims.target_threads,
+        Some(vec!["thread-dst-1".to_owned(), "thread-dst-2".to_owned()])
+    );
+
+    let run_cli_issue = |extra_args: &[&str]| {
+        let mut args = vec![
+            "issue",
+            "--key-file",
+            key_path.to_str().expect("utf8 path"),
+            "--aud",
+            aud,
+            "--approver",
+            "owner-cli",
+            "--pod",
+            "pod-cli",
+            "--session",
+            "sess-cli",
+            "--kind",
+            "ssh",
+            "--nodes",
+            "node-1",
+            "--minutes",
+            "15",
+            "--passphrase-stdin",
+        ];
+        args.extend_from_slice(extra_args);
+        let mut child = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn issue");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(format!("{passphrase}\n").as_bytes())
+            .expect("write passphrase");
+        child.wait_with_output().expect("wait issue")
+    };
+
+    let run_cli_verify = |token: &str| -> TokenClaims {
+        let out = Command::new(bin)
+            .args([
+                "verify",
+                "--token",
+                token,
+                "--keyring",
+                keyring_path.to_str().expect("utf8 path"),
+                "--aud",
+                aud,
+            ])
+            .output()
+            .expect("run verify");
+        assert!(
+            out.status.success(),
+            "verify failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse claims")
+    };
+
+    // CLI 1: --grant-scope thread (with optional --thread-id)
+    let out = run_cli_issue(&["--grant-scope", "thread", "--thread-id", "t-only"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tok = String::from_utf8(out.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned();
+    let claims = run_cli_verify(&tok);
+    assert_eq!(claims.grant_scope, Some(GrantScope::Thread));
+    assert_eq!(claims.thread_id.as_deref(), Some("t-only"));
+    assert_eq!(claims.target_threads, None);
+
+    // CLI 2: --grant-scope thread-and-children
+    let out = run_cli_issue(&[
+        "--grant-scope",
+        "thread-and-children",
+        "--thread-id",
+        "t-parent",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tok = String::from_utf8(out.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned();
+    let claims = run_cli_verify(&tok);
+    assert_eq!(claims.grant_scope, Some(GrantScope::ThreadAndChildren));
+    assert_eq!(claims.thread_id.as_deref(), Some("t-parent"));
+    assert_eq!(claims.target_threads, None);
+
+    // CLI 3: --grant-scope thread-to-thread with repeatable --target-thread
+    let out = run_cli_issue(&[
+        "--grant-scope",
+        "thread-to-thread",
+        "--thread-id",
+        "t-src",
+        "--target-thread",
+        "t-dst-a",
+        "--target-thread",
+        "t-dst-b",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tok = String::from_utf8(out.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned();
+    let claims = run_cli_verify(&tok);
+    assert_eq!(claims.grant_scope, Some(GrantScope::ThreadToThread));
+    assert_eq!(claims.thread_id.as_deref(), Some("t-src"));
+    assert_eq!(
+        claims.target_threads,
+        Some(vec!["t-dst-a".to_owned(), "t-dst-b".to_owned()])
+    );
+
+    // Negative CLI cases: rejected before signing.
+    let bad_missing_tid = run_cli_issue(&["--grant-scope", "thread-and-children"]);
+    assert!(!bad_missing_tid.status.success());
+
+    let bad_target_on_thread = run_cli_issue(&[
+        "--grant-scope",
+        "thread",
+        "--thread-id",
+        "t-1",
+        "--target-thread",
+        "t-2",
+    ]);
+    assert!(!bad_target_on_thread.status.success());
+
+    let bad_target_on_children = run_cli_issue(&[
+        "--grant-scope",
+        "thread-and-children",
+        "--thread-id",
+        "t-1",
+        "--target-thread",
+        "t-2",
+    ]);
+    assert!(!bad_target_on_children.status.success());
+
+    let bad_t2t_missing_target =
+        run_cli_issue(&["--grant-scope", "thread-to-thread", "--thread-id", "t-1"]);
+    assert!(!bad_t2t_missing_target.status.success());
 }

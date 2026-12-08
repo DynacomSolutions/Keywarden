@@ -18,8 +18,16 @@ pub const INIT_MIGRATION_SQL: &str = include_str!("../../migrations/001_init.sql
 pub const LABEL_SWEEP_INDEX_MIGRATION_SQL: &str =
     include_str!("../../migrations/002_label_sweep_index.sql");
 
+/// Versioned SQL migration that adds the partial index for active thread-scoped grants.
+pub const THREAD_SCOPE_INDEX_MIGRATION_SQL: &str =
+    include_str!("../../migrations/003_thread_scope_index.sql");
+
 /// All bundled idempotent schema migrations in execution order.
-pub const MIGRATIONS_SQL: &[&str] = &[INIT_MIGRATION_SQL, LABEL_SWEEP_INDEX_MIGRATION_SQL];
+pub const MIGRATIONS_SQL: &[&str] = &[
+    INIT_MIGRATION_SQL,
+    LABEL_SWEEP_INDEX_MIGRATION_SQL,
+    THREAD_SCOPE_INDEX_MIGRATION_SQL,
+];
 
 /// Grant kind stored in the `grant` and `audit` tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -287,7 +295,71 @@ pub async fn apply_revocation_stepwise<S: Store + ?Sized>(
     for extra in extra_serial_tombstones(&revoked, revocation) {
         store.record_revocation(&extra).await?;
     }
+    for child in child_pod_tombstones(
+        &revoked,
+        revocation.created_at,
+        Some(&revocation.nodes),
+        &revocation.reason,
+    ) {
+        store.record_revocation(&child).await?;
+    }
     Ok(primary)
+}
+
+/// Extracts unique, non-empty child pod UIDs from `metadata["child_pods"]`.
+#[must_use]
+pub fn extract_child_pod_uids(metadata: &serde_json::Value) -> Vec<String> {
+    let Some(arr) = metadata
+        .get("child_pods")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pod = item
+            .as_str()
+            .or_else(|| item.get("pod").and_then(serde_json::Value::as_str))
+            .filter(|s| !s.is_empty());
+        if let Some(pod) = pod {
+            if !out.iter().any(|existing: &String| existing == pod) {
+                out.push(pod.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Builds `grant:<id>:child-pod:<child_pod>` tombstones for every child pod recorded on
+/// revoked SSH grants.
+#[must_use]
+pub fn child_pod_tombstones(
+    revoked: &[GrantRecord],
+    at: OffsetDateTime,
+    nodes_override: Option<&[String]>,
+    reason: &str,
+) -> Vec<NewRevocation> {
+    revoked
+        .iter()
+        .filter(|grant| grant.kind == GrantKind::Ssh)
+        .flat_map(|grant| {
+            let nodes = match nodes_override {
+                Some(override_nodes) if !override_nodes.is_empty() => override_nodes.to_vec(),
+                _ => grant.nodes.clone(),
+            };
+            extract_child_pod_uids(&grant.metadata)
+                .into_iter()
+                .map(move |child_pod| NewRevocation {
+                    tombstone_id: Some(format!("grant:{}:child-pod:{child_pod}", grant.id)),
+                    serial: None,
+                    grant_id: grant.id.clone(),
+                    pod: child_pod,
+                    nodes: nodes.clone(),
+                    reason: reason.to_owned(),
+                    created_at: at,
+                })
+        })
+        .collect()
 }
 
 /// Builds tombstones for every serial of the revoked grants except `revocation.serial`.
@@ -394,6 +466,15 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         pod: &str,
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError>;
+
+    /// Lists all active, non-expired grants of `kind` that carry `grant_scope` metadata.
+    async fn list_active_scoped_grants(
+        &self,
+        _kind: GrantKind,
+        _now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        Ok(Vec::new())
+    }
 
     /// Lists grants that carry a pod access label and are no longer active, for the label sweep.
     ///

@@ -14,7 +14,7 @@ use keywarden_signer::{
     DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
 use keywarden_token::{
-    format_utc_rfc3339, sign_token, TokenClaims, TokenKind, TrustedKey, TrustedKeyRing,
+    format_utc_rfc3339, sign_token, GrantScope, TokenClaims, TokenKind, TrustedKey, TrustedKeyRing,
     SUPPORTED_VERSION,
 };
 use rand_core::OsRng;
@@ -201,6 +201,9 @@ impl TestHarness {
             aws_account_id: None,
             aws_role: None,
             aws_region: None,
+            grant_scope: None,
+            thread_id: None,
+            target_threads: None,
         };
         sign_token(sk, kid, &claims).expect("sign token")
     }
@@ -219,7 +222,56 @@ impl TestHarness {
             minutes,
             token,
             attestations,
+            delegated_from_pod: None,
+            delegated_from_session: None,
+            delegated_thread_id: None,
+            delegated_ancestor_thread_ids: None,
+            delegated_approval_tokens: None,
+            parent_first_grant_at: None,
+            parent_expires_at: None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scoped_token(
+        &self,
+        kind: TokenKind,
+        pod: &str,
+        session: &str,
+        nodes: &[&str],
+        minutes: u32,
+        jti: &str,
+        grant_scope: Option<GrantScope>,
+        thread_id: Option<&str>,
+        target_threads: Option<Vec<&str>>,
+    ) -> String {
+        let now = self.now();
+        let claims = TokenClaims {
+            iss: "approval-service".into(),
+            aud: "keywarden:test-cluster".into(),
+            kind,
+            pod: pod.into(),
+            session: session.into(),
+            nodes: Some(nodes.iter().map(|s| (*s).to_owned()).collect()),
+            minutes,
+            jti: jti.into(),
+            iat: format_utc_rfc3339(now).expect("iat"),
+            exp: format_utc_rfc3339(now + Duration::minutes(10)).expect("exp"),
+            approver: "owner-1".into(),
+            version: SUPPORTED_VERSION,
+            key: None,
+            tenant: None,
+            secret: None,
+            account: None,
+            scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
+            grant_scope,
+            thread_id: thread_id.map(str::to_owned),
+            target_threads: target_threads.map(|v| v.into_iter().map(str::to_owned).collect()),
+        };
+        sign_token(&self.issuer_sk, "issuer-k1", &claims).expect("sign scoped token")
     }
 }
 
@@ -516,6 +568,9 @@ fn rollout_state_persistence_and_concurrent_flock_race() {
                 aws_account_id: None,
                 aws_role: None,
                 aws_region: None,
+                grant_scope: None,
+                thread_id: None,
+                target_threads: None,
             },
         )
         .expect("race token")
@@ -902,4 +957,518 @@ fn sign_and_resign_reject_another_pods_principal_or_user() {
     ));
     svc.sign(&h.base_req(&["node-a"], None, None))
         .expect("own principal re-sign succeeds");
+}
+
+#[test]
+fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let now = h.now();
+
+    // 1. GrantScope::Thread must reject different pods, different keys, and different threads.
+    let tok_thread = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-thread",
+        &["node-a"],
+        30,
+        "jti_scope_thread_000001",
+        Some(GrantScope::Thread),
+        Some("thr-owner"),
+        None,
+    );
+    let mut init_thread = h.base_req(&["node-a"], Some(30), Some(tok_thread));
+    init_thread.session = "sess-thread".into();
+    svc.sign(&init_thread).expect("initial thread-scoped sign");
+
+    let child_principal = keywarden_token::derive_principal("pod-child");
+    let mut diff_pod = SignRequest {
+        pod: "pod-child".into(),
+        session: "sess-child".into(),
+        user: child_principal.clone(),
+        thread: "thr-owner".into(),
+        principal: child_principal.clone(),
+        public_key: h.user_pub.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(10),
+        token: None,
+        attestations: vec![h.attest("node-a", now)],
+        delegated_from_pod: Some("pod-123".into()),
+        delegated_from_session: Some("sess-thread".into()),
+        delegated_thread_id: Some("thr-owner".into()),
+        delegated_ancestor_thread_ids: None,
+        delegated_approval_tokens: None,
+        parent_first_grant_at: None,
+        parent_expires_at: None,
+    };
+    assert!(matches!(
+        svc.sign(&diff_pod)
+            .expect_err("Thread scope must reject different pod"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    // Same pod and thread, but different key must fail with KeyFingerprintMismatch.
+    let mut diff_key = diff_pod.clone();
+    diff_key.pod = "pod-123".into();
+    diff_key.user = pod_principal();
+    diff_key.principal = pod_principal();
+    diff_key.public_key = h.user_pub_other.clone();
+    assert!(matches!(
+        svc.sign(&diff_key)
+            .expect_err("Thread scope must reject different key"),
+        SignerError::KeyFingerprintMismatch
+    ));
+
+    // Same pod and key, different thread must fail with ClaimMismatch.
+    let mut diff_thread = diff_key.clone();
+    diff_thread.public_key = h.user_pub.clone();
+    diff_thread.delegated_thread_id = Some("thr-other".into());
+    assert!(matches!(
+        svc.sign(&diff_thread)
+            .expect_err("Thread scope must reject different thread"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    // Same pod, key, and thread succeeds.
+    diff_thread.delegated_thread_id = Some("thr-owner".into());
+    svc.sign(&diff_thread)
+        .expect("Thread scope allows same pod, key, and thread");
+
+    // 2. GrantScope::ThreadAndChildren must reject unrelated threads and invalid thread IDs.
+    let tok_children = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-children",
+        &["node-a"],
+        30,
+        "jti_scope_children_0001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    let mut init_children = h.base_req(&["node-a"], Some(30), Some(tok_children));
+    init_children.session = "sess-children".into();
+    svc.sign(&init_children)
+        .expect("initial thread_and_children sign");
+
+    // Unrelated thread without owner in ancestors is rejected.
+    diff_pod.delegated_from_session = Some("sess-children".into());
+    diff_pod.public_key = h.user_pub_other.clone();
+    diff_pod.delegated_thread_id = Some("thr-unrelated".into());
+    diff_pod.delegated_ancestor_thread_ids = Some(vec!["thr-someone-else".into()]);
+    assert!(matches!(
+        svc.sign(&diff_pod)
+            .expect_err("ThreadAndChildren must reject unrelated thread"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    // Missing ancestors for non-owner thread is rejected.
+    diff_pod.delegated_ancestor_thread_ids = None;
+    assert!(matches!(
+        svc.sign(&diff_pod)
+            .expect_err("ThreadAndChildren must reject missing ancestors"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    // Invalid thread ID or invalid ancestor entry is rejected as InvalidRequest.
+    let mut bad_tid = diff_pod.clone();
+    bad_tid.delegated_thread_id = Some("bad thread id".into());
+    assert!(matches!(
+        svc.sign(&bad_tid)
+            .expect_err("invalid delegated_thread_id must fail"),
+        SignerError::InvalidRequest(_)
+    ));
+    let mut bad_anc = diff_pod.clone();
+    bad_anc.delegated_thread_id = Some("thr-child".into());
+    bad_anc.delegated_ancestor_thread_ids = Some(vec!["thr-parent".into(), "bad ancestor".into()]);
+    assert!(matches!(
+        svc.sign(&bad_anc)
+            .expect_err("invalid delegated_ancestor_thread_ids entry must fail"),
+        SignerError::InvalidRequest(_)
+    ));
+
+    // Verified descendant carrying owner in ancestors succeeds with its own pod and key.
+    diff_pod.delegated_thread_id = Some("thr-grandchild".into());
+    diff_pod.delegated_ancestor_thread_ids = Some(vec!["thr-child".into(), "thr-parent".into()]);
+    let child_resp = svc
+        .sign(&diff_pod)
+        .expect("ThreadAndChildren allows descendant thread");
+    assert_eq!(child_resp.principal, child_principal);
+
+    // 3. GrantScope::ThreadToThread must reject unlisted threads and allow listed targets.
+    let tok_t2t = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-t2t",
+        &["node-a"],
+        30,
+        "jti_scope_t2t_000000001",
+        Some(GrantScope::ThreadToThread),
+        Some("thr-owner"),
+        Some(vec!["thr-target-1"]),
+    );
+    let mut init_t2t = h.base_req(&["node-a"], Some(30), Some(tok_t2t));
+    init_t2t.session = "sess-t2t".into();
+    svc.sign(&init_t2t).expect("initial thread_to_thread sign");
+
+    diff_pod.delegated_from_session = Some("sess-t2t".into());
+    diff_pod.delegated_thread_id = Some("thr-not-listed".into());
+    diff_pod.delegated_ancestor_thread_ids = Some(vec!["thr-owner".into()]);
+    assert!(matches!(
+        svc.sign(&diff_pod)
+            .expect_err("ThreadToThread must reject unlisted thread"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    diff_pod.delegated_thread_id = Some("thr-target-1".into());
+    svc.sign(&diff_pod)
+        .expect("ThreadToThread allows listed target thread");
+}
+
+#[test]
+fn cross_node_delegated_sign_verifies_signed_tokens_offline_without_local_state() {
+    let h = TestHarness::new();
+    let signer_node_a = h.service();
+
+    // Node B has a completely separate state directory (empty state.json) sharing the same
+    // trusted issuer keys, node keys, and CA key.
+    let state_b = h._tmp.path().join("state-node-b");
+    fs::create_dir(&state_b).expect("mkdir state-b");
+    fs::set_permissions(&state_b, fs::Permissions::from_mode(0o700)).expect("chmod state-b");
+    let cfg_b = SignerConfig::new(
+        "test-cluster",
+        &state_b,
+        h.issuer_ring.clone(),
+        h.node_ring.clone(),
+    );
+    let ca_b = CaSigner::from_openssh(&h.ca_pem).expect("ca b");
+    let clk_b = Arc::clone(&h.clock);
+    let signer_node_b =
+        SignerService::with_clock(cfg_b, ca_b, Arc::new(move || *clk_b.lock().expect("clock")))
+            .expect("signer b");
+
+    let start = h.now();
+    let tok_init = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-cross",
+        &["node-a"],
+        30,
+        "jti_cross_node_init_001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    let mut init_req = h.base_req(&["node-a"], Some(30), Some(tok_init.clone()));
+    init_req.session = "sess-cross".into();
+    let init_resp = signer_node_a
+        .sign(&init_req)
+        .expect("parent signs on node A");
+
+    // Parent amends on Node A to add node-b.
+    let tok_amend = h.scoped_token(
+        TokenKind::SshAmend,
+        "pod-123",
+        "sess-cross",
+        &["node-b"],
+        0,
+        "jti_cross_node_amend_01",
+        None,
+        None,
+        None,
+    );
+    let mut amend_req = h.base_req(&["node-a", "node-b"], None, Some(tok_amend.clone()));
+    amend_req.session = "sess-cross".into();
+    signer_node_a
+        .sign(&amend_req)
+        .expect("parent amends on node A");
+
+    // Advance 15 minutes (past the 10-minute approval token exp, still inside the 30-min grant).
+    h.advance(Duration::minutes(15));
+    let now = h.now();
+    let child_principal = keywarden_token::derive_principal("pod-child-b");
+    let parent_first = format_utc_rfc3339(start).expect("first");
+    let parent_exp = format_utc_rfc3339(
+        OffsetDateTime::from_unix_timestamp(init_resp.valid_before as i64).expect("exp"),
+    )
+    .expect("exp str");
+
+    let mut req_b = SignRequest {
+        pod: "pod-child-b".into(),
+        session: "sess-child-b".into(),
+        user: child_principal.clone(),
+        thread: "thr-child-b".into(),
+        principal: child_principal.clone(),
+        public_key: h.user_pub_other.clone(),
+        nodes: vec!["node-b".into()],
+        minutes: Some(10),
+        token: None,
+        attestations: vec![h.attest("node-b", now)],
+        delegated_from_pod: Some("pod-123".into()),
+        delegated_from_session: Some("sess-cross".into()),
+        delegated_thread_id: Some("thr-child-b".into()),
+        delegated_ancestor_thread_ids: Some(vec!["thr-parent".into()]),
+        delegated_approval_tokens: Some(vec![tok_init.clone(), tok_amend.clone()]),
+        parent_first_grant_at: Some(parent_first.clone()),
+        parent_expires_at: Some(parent_exp.clone()),
+    };
+
+    // Unrelated thread on Node B must fail.
+    let mut bad_lineage = req_b.clone();
+    bad_lineage.delegated_ancestor_thread_ids = Some(vec!["thr-stranger".into()]);
+    assert!(matches!(
+        signer_node_b
+            .sign(&bad_lineage)
+            .expect_err("unrelated lineage rejected on node B"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    // Inflated parent_expires_at beyond signed token minutes must fail.
+    let mut bad_exp = req_b.clone();
+    bad_exp.parent_expires_at =
+        Some(format_utc_rfc3339(start + Duration::minutes(60)).expect("bad exp"));
+    assert!(matches!(
+        signer_node_b
+            .sign(&bad_exp)
+            .expect_err("inflated expires_at rejected on node B"),
+        SignerError::WindowCapExceeded
+    ));
+
+    // Valid child request on Node B succeeds and issues a cert for node-b.
+    let resp_b = signer_node_b
+        .sign(&req_b)
+        .expect("cross-node delegated sign succeeds on node B");
+    assert_eq!(resp_b.principal, child_principal);
+    assert_eq!(resp_b.approved_nodes, vec!["node-a", "node-b"]);
+
+    // After the parent grant window expires, Node B refuses.
+    h.advance(Duration::minutes(20));
+    req_b.attestations = vec![h.attest("node-b", h.now())];
+    assert!(matches!(
+        signer_node_b
+            .sign(&req_b)
+            .expect_err("expired cross-node parent rejected"),
+        SignerError::GrantExpired
+    ));
+}
+
+#[test]
+fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
+    let h = TestHarness::new();
+
+    // Node B has an empty state directory and relies on offline token-chain verification.
+    let state_b = h._tmp.path().join("state-node-b-stale");
+    fs::create_dir(&state_b).expect("mkdir state-b-stale");
+    fs::set_permissions(&state_b, fs::Permissions::from_mode(0o700)).expect("chmod state-b-stale");
+    let cfg_b = SignerConfig::new(
+        "test-cluster",
+        &state_b,
+        h.issuer_ring.clone(),
+        h.node_ring.clone(),
+    );
+    let ca_b = CaSigner::from_openssh(&h.ca_pem).expect("ca b");
+    let clk_b = Arc::clone(&h.clock);
+    let signer_node_b =
+        SignerService::with_clock(cfg_b, ca_b, Arc::new(move || *clk_b.lock().expect("clock")))
+            .expect("signer b");
+
+    // 1. Mint stale SshExtend and SshAmend tokens from an older expired grant with the same
+    //    (pod, session) pair.
+    let stale_extend = h.scoped_token(
+        TokenKind::SshExtend,
+        "pod-123",
+        "sess-reuse",
+        &["node-a"],
+        30,
+        "jti_stale_extend_000001",
+        None,
+        None,
+        None,
+    );
+    let stale_amend = h.scoped_token(
+        TokenKind::SshAmend,
+        "pod-123",
+        "sess-reuse",
+        &["node-b"],
+        0,
+        "jti_stale_amend_0000001",
+        None,
+        None,
+        None,
+    );
+
+    // Advance well past the stale tokens' expiry before the new grant starts.
+    h.advance(Duration::hours(2));
+    let start = h.now();
+    let tok_init = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-reuse",
+        &["node-a"],
+        30,
+        "jti_fresh_init_00000001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+
+    h.advance(Duration::minutes(5));
+    let now = h.now();
+    let child_principal = keywarden_token::derive_principal("pod-child-b");
+    let parent_first = format_utc_rfc3339(start).expect("first");
+    let parent_exp_30 = format_utc_rfc3339(start + Duration::minutes(30)).expect("exp 30");
+    let parent_exp_60 = format_utc_rfc3339(start + Duration::minutes(60)).expect("exp 60");
+
+    // Stale SshExtend from older grant must be rejected.
+    let req_stale_extend = SignRequest {
+        pod: "pod-child-b".into(),
+        session: "sess-child-b".into(),
+        user: child_principal.clone(),
+        thread: "thr-child-b".into(),
+        principal: child_principal.clone(),
+        public_key: h.user_pub_other.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(10),
+        token: None,
+        attestations: vec![h.attest("node-a", now)],
+        delegated_from_pod: Some("pod-123".into()),
+        delegated_from_session: Some("sess-reuse".into()),
+        delegated_thread_id: Some("thr-child-b".into()),
+        delegated_ancestor_thread_ids: Some(vec!["thr-parent".into()]),
+        delegated_approval_tokens: Some(vec![tok_init.clone(), stale_extend]),
+        parent_first_grant_at: Some(parent_first.clone()),
+        parent_expires_at: Some(parent_exp_60),
+    };
+    assert!(matches!(
+        signer_node_b
+            .sign(&req_stale_extend)
+            .expect_err("stale SshExtend from older grant must fail"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    // Stale SshAmend from older grant must be rejected.
+    let req_stale_amend = SignRequest {
+        nodes: vec!["node-b".into()],
+        attestations: vec![h.attest("node-b", now)],
+        delegated_approval_tokens: Some(vec![tok_init.clone(), stale_amend]),
+        parent_expires_at: Some(parent_exp_30.clone()),
+        ..req_stale_extend.clone()
+    };
+    assert!(matches!(
+        signer_node_b
+            .sign(&req_stale_amend)
+            .expect_err("stale SshAmend from older grant must fail"),
+        SignerError::ClaimMismatch(_)
+    ));
+
+    // 2. Mismatched key fingerprints across delegated_approval_tokens must be rejected.
+    let fp_a = ssh_key::PublicKey::from_openssh(&h.user_pub)
+        .expect("parse user_pub")
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+    let fp_b = ssh_key::PublicKey::from_openssh(&h.user_pub_other)
+        .expect("parse user_pub_other")
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+
+    let sign_with_key = |kind: TokenKind,
+                         nodes: &[&str],
+                         minutes: u32,
+                         jti: &str,
+                         key: Option<String>,
+                         grant_scope: Option<GrantScope>,
+                         thread_id: Option<&str>| {
+        let claims = TokenClaims {
+            iss: "approval-service".into(),
+            aud: "keywarden:test-cluster".into(),
+            kind,
+            pod: "pod-123".into(),
+            session: "sess-reuse".into(),
+            nodes: Some(nodes.iter().map(|s| (*s).to_owned()).collect()),
+            minutes,
+            jti: jti.into(),
+            iat: format_utc_rfc3339(start).expect("iat"),
+            exp: format_utc_rfc3339(start + Duration::minutes(10)).expect("exp"),
+            approver: "owner-1".into(),
+            version: SUPPORTED_VERSION,
+            key,
+            tenant: None,
+            secret: None,
+            account: None,
+            scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
+            grant_scope,
+            thread_id: thread_id.map(str::to_owned),
+            target_threads: None,
+        };
+        sign_token(&h.issuer_sk, "issuer-k1", &claims).expect("sign keyed token")
+    };
+
+    let tok_init_fp_a = sign_with_key(
+        TokenKind::Ssh,
+        &["node-a"],
+        30,
+        "jti_key_init_fp_a_00001",
+        Some(fp_a.clone()),
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+    );
+    let tok_amend_fp_b = sign_with_key(
+        TokenKind::SshAmend,
+        &["node-b"],
+        0,
+        "jti_key_amend_fp_b_0001",
+        Some(fp_b.clone()),
+        None,
+        None,
+    );
+
+    let req_mismatch_init_amend = SignRequest {
+        nodes: vec!["node-b".into()],
+        attestations: vec![h.attest("node-b", now)],
+        delegated_approval_tokens: Some(vec![tok_init_fp_a, tok_amend_fp_b]),
+        parent_expires_at: Some(parent_exp_30.clone()),
+        ..req_stale_extend.clone()
+    };
+    assert!(matches!(
+        signer_node_b
+            .sign(&req_mismatch_init_amend)
+            .expect_err("mismatched key fingerprint between initial and amend token must fail"),
+        SignerError::KeyFingerprintMismatch
+    ));
+
+    // Also reject when initial token has key: None and two follow-up tokens disagree on key.
+    let tok_amend_fp_a = sign_with_key(
+        TokenKind::SshAmend,
+        &["node-b"],
+        0,
+        "jti_key_amend_fp_a_0002",
+        Some(fp_a),
+        None,
+        None,
+    );
+    let tok_amend_fp_b_2 = sign_with_key(
+        TokenKind::SshAmend,
+        &["node-c"],
+        0,
+        "jti_key_amend_fp_b_0003",
+        Some(fp_b),
+        None,
+        None,
+    );
+    let req_mismatch_followups = SignRequest {
+        nodes: vec!["node-c".into()],
+        attestations: vec![h.attest("node-c", now)],
+        delegated_approval_tokens: Some(vec![tok_init, tok_amend_fp_a, tok_amend_fp_b_2]),
+        parent_expires_at: Some(parent_exp_30),
+        ..req_stale_extend
+    };
+    assert!(matches!(
+        signer_node_b
+            .sign(&req_mismatch_followups)
+            .expect_err("mismatched key fingerprint across follow-up tokens must fail"),
+        SignerError::KeyFingerprintMismatch
+    ));
 }

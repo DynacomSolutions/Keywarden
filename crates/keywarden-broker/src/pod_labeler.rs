@@ -27,7 +27,7 @@ pub const DEFAULT_KUBE_LABELER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum HTTP response header block size accepted from the Kubernetes API (16 KiB).
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum HTTP response body size accepted from the Kubernetes API (1 MiB).
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Asynchronous hook that applies and removes per-grant labels on caller pods.
 #[async_trait]
@@ -222,12 +222,12 @@ impl KubePodLabelerConfig {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedEndpoint {
-    use_tls: bool,
-    host: String,
-    port: u16,
-    host_header: String,
-    base_path: String,
+pub(crate) struct ParsedEndpoint {
+    pub(crate) use_tls: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) host_header: String,
+    pub(crate) base_path: String,
 }
 
 /// Real Kubernetes [`PodLabeler`] that patches individual pod labels with
@@ -563,7 +563,7 @@ fn is_uid_mismatch_status(resp_body: &[u8]) -> bool {
         .is_some_and(|msg| msg.contains("metadata.uid"))
 }
 
-fn build_tls_connector(ca_cert_path: &Path) -> Result<TlsConnector, BrokerError> {
+pub(crate) fn build_tls_connector(ca_cert_path: &Path) -> Result<TlsConnector, BrokerError> {
     let ca_pem = fs::read(ca_cert_path)
         .map_err(|e| BrokerError::Config(format!("read Kubernetes CA: {e}")))?;
     let mut roots = RootCertStore::empty();
@@ -585,7 +585,7 @@ fn build_tls_connector(ca_cert_path: &Path) -> Result<TlsConnector, BrokerError>
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-fn parse_api_base_url(raw: &str) -> Result<ParsedEndpoint, BrokerError> {
+pub(crate) fn parse_api_base_url(raw: &str) -> Result<ParsedEndpoint, BrokerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BrokerError::Config(
@@ -683,7 +683,7 @@ fn parse_nonzero_port(raw: &str) -> Result<u16, BrokerError> {
 
 /// Validates a Kubernetes DNS-1123 label (`1..=63` lowercase alphanumeric or `-`,
 /// starting and ending with an alphanumeric character).
-fn validate_dns1123_label(value: &str, field: &str) -> Result<(), BrokerError> {
+pub(crate) fn validate_dns1123_label(value: &str, field: &str) -> Result<(), BrokerError> {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
         return Err(BrokerError::InvalidRequest(format!(
@@ -705,7 +705,7 @@ fn validate_dns1123_label(value: &str, field: &str) -> Result<(), BrokerError> {
 }
 
 /// Validates a Kubernetes DNS-1123 subdomain (`1..=253` chars, dot-separated DNS-1123 labels).
-fn validate_dns1123_subdomain(value: &str, field: &str) -> Result<(), BrokerError> {
+pub(crate) fn validate_dns1123_subdomain(value: &str, field: &str) -> Result<(), BrokerError> {
     if value.is_empty() || value.len() > 253 {
         return Err(BrokerError::InvalidRequest(format!(
             "invalid Kubernetes {field}: length must be 1..=253"
@@ -769,7 +769,7 @@ fn validate_label_segment(value: &str, field: &str, allow_empty: bool) -> Result
     Ok(())
 }
 
-async fn exchange_http<S>(
+pub(crate) async fn exchange_http<S>(
     stream: &mut S,
     raw_req: &[u8],
     max_body: usize,

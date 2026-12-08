@@ -28,6 +28,7 @@ fn test_peer(pod_uid: &str, namespace: &str) -> PeerIdentity {
         pod_uid: pod_uid.to_owned(),
         namespace: Some(namespace.to_owned()),
         pod_name: Some("worker-0".to_owned()),
+        lineage: None,
     }
 }
 
@@ -660,6 +661,7 @@ async fn metrics_scrape_and_revoke_enforce_sa_verifier_when_configured() {
         pod_uid: "pod-sa".to_owned(),
         namespace: None,
         pod_name: None,
+        lineage: None,
     };
 
     // Missing SA token refused.

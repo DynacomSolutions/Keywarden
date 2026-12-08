@@ -64,6 +64,9 @@ fn base_claims() -> TokenClaims {
         aws_account_id: None,
         aws_role: None,
         aws_region: None,
+        grant_scope: None,
+        thread_id: None,
+        target_threads: None,
     }
 }
 

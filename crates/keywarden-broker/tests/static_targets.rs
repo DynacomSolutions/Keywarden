@@ -195,6 +195,9 @@ impl Env {
             aws_account_id: None,
             aws_role: None,
             aws_region: None,
+            grant_scope: None,
+            thread_id: None,
+            target_threads: None,
         };
         sign_token(&self.issuer_sk, "issuer-1", &claims).expect("token")
     }
@@ -217,6 +220,7 @@ fn peer() -> PeerIdentity {
         pod_uid: POD.to_owned(),
         namespace: None,
         pod_name: None,
+        lineage: None,
     }
 }
 

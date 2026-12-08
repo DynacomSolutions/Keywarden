@@ -10,7 +10,7 @@ use keywarden_issuer::{
     IssueRequest, IssuerError, KdfParams, KeyRingDocument, KeyRingEntry, PublicKeyMetadata,
     DEFAULT_BREAK_GLASS_ISS,
 };
-use keywarden_token::{GwsScope, TokenKind};
+use keywarden_token::{GrantScope, GwsScope, TokenKind};
 use serde::Serialize;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -131,6 +131,15 @@ struct IssueArgs {
     /// Optional target AWS region (allowed for aws-sso-read).
     #[arg(long)]
     aws_region: Option<String>,
+    /// Grant scope controlling thread reuse (defaults to thread).
+    #[arg(long, value_enum)]
+    grant_scope: Option<CliGrantScope>,
+    /// Owning thread ID (optional for thread; required for thread-and-children and thread-to-thread).
+    #[arg(long)]
+    thread_id: Option<String>,
+    /// Explicit target thread ID for thread-to-thread grants (repeatable).
+    #[arg(long = "target-thread")]
+    target_thread: Vec<String>,
     /// Optional JSONL audit log file with a monotonic counter.
     #[arg(long)]
     audit_file: Option<PathBuf>,
@@ -184,6 +193,26 @@ impl From<CliGwsScope> for GwsScope {
         match value {
             CliGwsScope::ReadOnly => Self::ReadOnly,
             CliGwsScope::ReadWrite => Self::ReadWrite,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliGrantScope {
+    #[value(name = "thread")]
+    Thread,
+    #[value(name = "thread-and-children")]
+    ThreadAndChildren,
+    #[value(name = "thread-to-thread")]
+    ThreadToThread,
+}
+
+impl From<CliGrantScope> for GrantScope {
+    fn from(value: CliGrantScope) -> Self {
+        match value {
+            CliGrantScope::Thread => Self::Thread,
+            CliGrantScope::ThreadAndChildren => Self::ThreadAndChildren,
+            CliGrantScope::ThreadToThread => Self::ThreadToThread,
         }
     }
 }
@@ -318,6 +347,9 @@ fn run(cli: Cli) -> Result<(), IssuerError> {
                 aws_account_id,
                 aws_role,
                 aws_region,
+                grant_scope,
+                thread_id,
+                target_thread,
                 audit_file,
                 passphrase_stdin,
             } = *args;
@@ -331,6 +363,44 @@ fn run(cli: Cli) -> Result<(), IssuerError> {
                     ));
                 }
             };
+            let effective_scope = grant_scope.unwrap_or(CliGrantScope::Thread);
+            match effective_scope {
+                CliGrantScope::Thread => {
+                    if !target_thread.is_empty() {
+                        return Err(IssuerError::InvalidInput(
+                            "--target-thread is only allowed with --grant-scope thread-to-thread"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                CliGrantScope::ThreadAndChildren => {
+                    if thread_id.is_none() {
+                        return Err(IssuerError::InvalidInput(
+                            "--thread-id is required for --grant-scope thread-and-children"
+                                .to_owned(),
+                        ));
+                    }
+                    if !target_thread.is_empty() {
+                        return Err(IssuerError::InvalidInput(
+                            "--target-thread is only allowed with --grant-scope thread-to-thread"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                CliGrantScope::ThreadToThread => {
+                    if thread_id.is_none() {
+                        return Err(IssuerError::InvalidInput(
+                            "--thread-id is required for --grant-scope thread-to-thread".to_owned(),
+                        ));
+                    }
+                    if target_thread.is_empty() {
+                        return Err(IssuerError::InvalidInput(
+                            "at least one --target-thread is required for --grant-scope thread-to-thread"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
 
             let passphrase = read_passphrase(passphrase_stdin, false)?;
             let backend = EncryptedFileKey::unlock(&key_file, &passphrase)?;
@@ -346,6 +416,13 @@ fn run(cli: Cli) -> Result<(), IssuerError> {
             req.aws_account_id = aws_account_id;
             req.aws_role = aws_role;
             req.aws_region = aws_region;
+            req.grant_scope = grant_scope.map(Into::into);
+            req.thread_id = thread_id;
+            req.target_threads = if target_thread.is_empty() {
+                None
+            } else {
+                Some(target_thread)
+            };
 
             let issued = issue_token(&backend, &req, audit_file.as_deref())?;
             let audit_json = serde_json::to_string(&issued.audit)

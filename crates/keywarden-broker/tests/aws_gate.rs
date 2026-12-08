@@ -37,6 +37,7 @@ fn test_peer(pod_uid: &str, namespace: &str) -> PeerIdentity {
         pod_uid: pod_uid.to_owned(),
         namespace: Some(namespace.to_owned()),
         pod_name: Some("worker-0".to_owned()),
+        lineage: None,
     }
 }
 
@@ -74,6 +75,9 @@ fn make_aws_token(
         aws_account_id: Some(account_id.to_owned()),
         aws_role: Some(role_name.to_owned()),
         aws_region: region.map(str::to_owned),
+        grant_scope: None,
+        thread_id: None,
+        target_threads: None,
     };
     sign_token(signing_key, "k1", &claims).expect("sign aws-sso-read token")
 }

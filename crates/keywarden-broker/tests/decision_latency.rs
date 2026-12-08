@@ -55,6 +55,7 @@ fn peer_for(pod: &str) -> PeerIdentity {
         pod_uid: pod.to_owned(),
         namespace: None,
         pod_name: None,
+        lineage: None,
     }
 }
 
@@ -1092,6 +1093,9 @@ fn approval_token(
         aws_account_id: None,
         aws_role: None,
         aws_region: None,
+        grant_scope: None,
+        thread_id: None,
+        target_threads: None,
     };
     sign_token(sk, "issuer-1", &claims).unwrap()
 }

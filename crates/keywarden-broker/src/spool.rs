@@ -40,6 +40,11 @@ pub struct SpooledRevocation {
     pub reason: String,
     #[serde(with = "rfc3339_utc")]
     pub created_at: OffsetDateTime,
+    /// When `true`, flushing writes only the revocation tombstone without revoking
+    /// active grants owned directly by `pod` (used for child-pod tombstones of a
+    /// revoked parent grant).
+    #[serde(default)]
+    pub record_only: bool,
 }
 
 mod rfc3339_utc {
@@ -264,22 +269,23 @@ impl RevokeSpool {
         let mut flushed = 0usize;
 
         for (path, item) in pending {
-            // One store call revokes the pod's grants and records the tombstone together.
-            store
-                .apply_revocation(
-                    &item.pod,
-                    item.session.as_deref(),
-                    &NewRevocation {
-                        tombstone_id: Some(item.tombstone_id.clone()),
-                        serial: item.serial,
-                        grant_id: item.grant_id.clone(),
-                        pod: item.pod.clone(),
-                        nodes: item.nodes.clone(),
-                        reason: item.reason.clone(),
-                        created_at: item.created_at,
-                    },
-                )
-                .await?;
+            let rev = NewRevocation {
+                tombstone_id: Some(item.tombstone_id.clone()),
+                serial: item.serial,
+                grant_id: item.grant_id.clone(),
+                pod: item.pod.clone(),
+                nodes: item.nodes.clone(),
+                reason: item.reason.clone(),
+                created_at: item.created_at,
+            };
+            if item.record_only {
+                store.record_revocation(&rev).await?;
+            } else {
+                // One store call revokes the pod's grants and records the tombstone together.
+                store
+                    .apply_revocation(&item.pod, item.session.as_deref(), &rev)
+                    .await?;
+            }
             self.remove(&path)?;
             flushed += 1;
         }
@@ -303,7 +309,80 @@ mod tests {
             nodes: vec!["node-a".to_owned()],
             reason: "test".to_owned(),
             created_at: OffsetDateTime::now_utc(),
+            record_only: false,
         }
+    }
+
+    #[tokio::test]
+    async fn record_only_spooled_revocation_does_not_revoke_unrelated_pod_grants() {
+        use crate::store::{GrantKind, GrantRecord, GrantState};
+        use time::Duration;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+        let store = InMemoryStore::new();
+        let now = OffsetDateTime::now_utc();
+
+        // Child pod holds its own independent active SSH grant.
+        let own_grant = GrantRecord {
+            id: "grant-child-own".to_owned(),
+            kind: GrantKind::Ssh,
+            pod: "pod-child".to_owned(),
+            session: "sess-child-own".to_owned(),
+            principal: Some("agent-child".to_owned()),
+            key_fingerprint: Some("SHA256:child".to_owned()),
+            nodes: vec!["node-b".to_owned()],
+            first_grant_at: now,
+            expires_at: now + Duration::minutes(30),
+            state: GrantState::Active,
+            approver: "owner".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: vec![99],
+            metadata: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .insert_grant(&own_grant)
+            .await
+            .expect("insert child own grant");
+
+        let child_tombstone = SpooledRevocation {
+            tombstone_id: "grant:grant-parent:child-pod:pod-child".to_owned(),
+            serial: None,
+            grant_id: "grant-parent".to_owned(),
+            pod: "pod-child".to_owned(),
+            session: None,
+            nodes: vec!["node-a".to_owned()],
+            reason: "parent revoked".to_owned(),
+            created_at: now,
+            record_only: true,
+        };
+        spool.enqueue(&child_tombstone).expect("enqueue child tomb");
+
+        let (flushed, remaining) = spool.flush_to_store(&store).await.expect("flush");
+        assert_eq!((flushed, remaining), (1, 0));
+
+        // Tombstone was recorded.
+        let revs = store.list_revocations_after(0).await.expect("list revs");
+        assert!(revs
+            .iter()
+            .any(|r| r.tombstone_id.as_deref() == Some("grant:grant-parent:child-pod:pod-child")));
+
+        // Child pod's own unrelated active grant remains active!
+        let still_active = store
+            .get_active_grant(
+                "pod-child",
+                "sess-child-own",
+                GrantKind::Ssh,
+                now + Duration::seconds(1),
+            )
+            .await
+            .expect("get active grant");
+        assert!(
+            still_active.is_some(),
+            "record_only child tombstone must not revoke unrelated active grants owned by child_pod"
+        );
     }
 
     #[tokio::test]

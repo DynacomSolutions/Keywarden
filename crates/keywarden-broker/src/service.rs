@@ -13,9 +13,9 @@ use keywarden_signer::{
     StaticTargets, DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
 use keywarden_token::{
-    derive_principal, verify_token, GwsScope, SpendOutcome, TokenError, TokenKind, TrustedKeyRing,
-    VerifyOptions, AGENT_PRINCIPAL_PREFIX, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
-    DEFAULT_MAX_WINDOW_MINUTES,
+    derive_principal, verify_token, GrantScope, GwsScope, SpendOutcome, TokenClaims, TokenError,
+    TokenKind, TrustedKeyRing, VerifyOptions, AGENT_PRINCIPAL_PREFIX, DEFAULT_CLOCK_SKEW_SECONDS,
+    DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,10 @@ use crate::aws_gate_client::AwsGateTransport;
 use crate::db_gate_client::DbGateTransport;
 use crate::error::BrokerError;
 use crate::gws_gate_client::GwsGateTransport;
-use crate::identity::{verify_secondary_sa_token, PeerIdentity, ServiceAccountVerifier};
+use crate::identity::{
+    verify_secondary_sa_token, PeerIdentity, ServiceAccountVerifier, ThreadLineage,
+    ThreadLineageResolver,
+};
 use crate::metrics::BrokerMetrics;
 use crate::pod_labeler::{NoopPodLabeler, PodLabeler};
 use crate::secrets_gate_client::SecretsGateTransport;
@@ -35,8 +38,11 @@ use crate::signer_client::SignerClient;
 use crate::spool::{RevokeSpool, SpooledRevocation};
 use crate::store::{
     GrantChange, GrantKind, GrantRecord, GrantState, GrantWrite, NewAuditRecord, NewGrantEvent,
-    NodeAttestationRecord, RevocationRecord, Store,
+    NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
 };
+
+/// Maximum number of distinct child pods tracked on a single scoped grant.
+const MAX_CHILD_PODS_PER_GRANT: usize = 256;
 
 /// How far back the stale label sweep looks for ended grants.
 const LABEL_SWEEP_LOOKBACK: Duration = Duration::hours(6);
@@ -91,6 +97,7 @@ struct LocalGrant {
     grant_id: String,
     session: String,
     serials: Vec<u64>,
+    child_pods: Vec<String>,
     expires_at: OffsetDateTime,
 }
 
@@ -149,6 +156,8 @@ pub struct BrokerConfig {
     /// Zero disables the cache. Only ready, unexpired records are cached.
     pub attestation_cache_seconds: i64,
     pub sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
+    /// Optional verifier resolving trusted pod thread lineage annotations.
+    pub lineage_resolver: Option<Arc<dyn ThreadLineageResolver>>,
     /// Declared targets without a node daemon. Empty by default: every target needs attestation.
     pub static_targets: StaticTargets,
     /// Allowed `metrics-scrape` targets mapped to their permitted TCP ports.
@@ -182,6 +191,7 @@ impl fmt::Debug for BrokerConfig {
             .field("max_grant_minutes", &self.max_grant_minutes)
             .field("max_window_minutes", &self.max_window_minutes)
             .field("has_sa_verifier", &self.sa_verifier.is_some())
+            .field("has_lineage_resolver", &self.lineage_resolver.is_some())
             .field("has_db_gate", &self.db_gate.is_some())
             .field("has_secrets_gate", &self.secrets_gate.is_some())
             .field("has_gws_gate", &self.gws_gate.is_some())
@@ -215,6 +225,7 @@ impl BrokerConfig {
             attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
             attestation_cache_seconds: DEFAULT_ATTESTATION_CACHE_SECONDS,
             sa_verifier: None,
+            lineage_resolver: None,
             static_targets: StaticTargets::default(),
             metrics_targets: BTreeMap::new(),
             metrics_default_minutes: DEFAULT_METRICS_DEFAULT_MINUTES,
@@ -310,6 +321,7 @@ pub struct MetricsScrapeResponse {
 pub struct DbReadRequest {
     pub session: String,
     pub tenant: String,
+    #[serde(default)]
     pub token: String,
     #[serde(default)]
     pub sa_token: Option<String>,
@@ -356,6 +368,7 @@ pub struct CloudwardenSecretRequest {
     pub pod_token: PodToken,
     #[serde(default)]
     pub values: BTreeMap<String, SecretValue>,
+    #[serde(default)]
     pub token: String,
     #[serde(default)]
     pub sa_token: Option<String>,
@@ -407,6 +420,7 @@ pub struct GwsTokenRequest {
     pub session: String,
     pub account: String,
     pub access: GwsAccessLevel,
+    #[serde(default)]
     pub token: String,
     #[serde(default)]
     pub sa_token: Option<String>,
@@ -455,6 +469,7 @@ pub struct AwsSsoReadRequest {
     pub role_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+    #[serde(default)]
     pub token: String,
     #[serde(default)]
     pub sa_token: Option<String>,
@@ -767,8 +782,22 @@ impl BrokerService {
                 grant_id: grant_id.to_owned(),
                 session: session.to_owned(),
                 serials: vec![serial],
+                child_pods: Vec::new(),
                 expires_at,
             });
+        }
+    }
+
+    fn remember_child_pod(&self, parent_pod: &str, grant_id: &str, child_pod: &str) {
+        let Ok(mut map) = self.local_grants.lock() else {
+            return;
+        };
+        if let Some(grants) = map.get_mut(parent_pod) {
+            if let Some(existing) = grants.iter_mut().find(|g| g.grant_id == grant_id) {
+                if !existing.child_pods.iter().any(|p| p == child_pod) {
+                    existing.child_pods.push(child_pod.to_owned());
+                }
+            }
         }
     }
 
@@ -871,11 +900,17 @@ impl BrokerService {
                     grant_id: g.id.clone(),
                     session: g.session.clone(),
                     serials: Vec::new(),
+                    child_pods: Vec::new(),
                     expires_at: g.expires_at,
                 });
                 for serial in g.serials {
                     if !entry.serials.contains(&serial) {
                         entry.serials.push(serial);
+                    }
+                }
+                for child in extract_child_pods(&g.metadata) {
+                    if !entry.child_pods.contains(&child.pod) {
+                        entry.child_pods.push(child.pod);
                     }
                 }
             }
@@ -896,6 +931,98 @@ impl BrokerService {
 
     fn now(&self) -> OffsetDateTime {
         (self.clock)().to_offset(UtcOffset::UTC)
+    }
+
+    async fn resolve_peer_lineage(
+        &self,
+        peer: &PeerIdentity,
+    ) -> Result<Option<ThreadLineage>, BrokerError> {
+        if let Some(ref resolver) = self.cfg.lineage_resolver {
+            return resolver.resolve_lineage(peer).await;
+        }
+        Ok(peer.lineage.clone())
+    }
+
+    async fn require_verified_lineage(
+        &self,
+        peer: &PeerIdentity,
+    ) -> Result<ThreadLineage, BrokerError> {
+        self.resolve_peer_lineage(peer).await?.ok_or_else(|| {
+            BrokerError::UnauthorizedPeer(
+                "verified thread lineage is required to inherit a scoped grant".to_owned(),
+            )
+        })
+    }
+
+    async fn verify_token_thread_scope(
+        &self,
+        peer: &PeerIdentity,
+        claims: &TokenClaims,
+    ) -> Result<Option<ScopedGrantMeta>, BrokerError> {
+        if claims.grant_scope.is_none() && claims.thread_id.is_none() {
+            return Ok(None);
+        }
+        let scope = claims.grant_scope.unwrap_or(GrantScope::Thread);
+        let Some(ref expected_tid) = claims.thread_id else {
+            return Ok(None);
+        };
+        let lineage = self.resolve_peer_lineage(peer).await?.ok_or_else(|| {
+            BrokerError::UnauthorizedPeer(
+                "verified thread lineage is required for thread-scoped approval tokens".to_owned(),
+            )
+        })?;
+        if lineage.thread_id != *expected_tid {
+            return Err(BrokerError::ClaimMismatch(format!(
+                "token thread_id '{expected_tid}' does not match caller verified thread_id '{}'",
+                lineage.thread_id
+            )));
+        }
+        Ok(Some(ScopedGrantMeta {
+            scope,
+            owner_thread_id: expected_tid.clone(),
+            target_threads: claims.target_threads.clone().unwrap_or_default(),
+        }))
+    }
+
+    async fn find_scoped_grant<P>(
+        &self,
+        kind: GrantKind,
+        lineage: &ThreadLineage,
+        now: OffsetDateTime,
+        mut matches_target: P,
+    ) -> Result<Option<(GrantRecord, ScopedGrantMeta)>, BrokerError>
+    where
+        P: FnMut(&GrantRecord) -> bool,
+    {
+        let grants = self
+            .store
+            .list_active_scoped_grants(kind, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("list_active_scoped_grants");
+            })?;
+        let mut best: Option<(GrantRecord, ScopedGrantMeta)> = None;
+        for grant in grants {
+            if grant.state != GrantState::Active || grant.expires_at <= now {
+                continue;
+            }
+            let Some(meta) = parse_scope_metadata(&grant.metadata) else {
+                continue;
+            };
+            if !meta.authorizes(lineage) {
+                continue;
+            }
+            if !matches_target(&grant) {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(prev, _)| grant.expires_at > prev.expires_at)
+            {
+                best = Some((grant, meta));
+            }
+        }
+        Ok(best)
     }
 
     /// Runs a warm readiness check against both the store and the signer.
@@ -1125,7 +1252,7 @@ impl BrokerService {
             att_tokens.push(rec.token.clone());
         }
 
-        if let Some(ref raw_token) = req.token {
+        if let Some(raw_token) = req.token.as_deref().filter(|t| !t.is_empty()) {
             // Verify token offline.
             let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
             opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
@@ -1168,6 +1295,7 @@ impl BrokerService {
                     "token session does not match request session".to_owned(),
                 ));
             }
+            let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
 
             // Look up existing active grant when extending or amending.
             let existing = existing_read.inspect_err(|_| {
@@ -1232,8 +1360,15 @@ impl BrokerService {
                 public_key: req.public_key.clone(),
                 nodes: req.nodes.clone(),
                 minutes: req.minutes,
-                token: Some(raw_token.clone()),
+                token: Some(raw_token.to_owned()),
                 attestations: att_tokens,
+                delegated_from_pod: None,
+                delegated_from_session: None,
+                delegated_thread_id: None,
+                delegated_ancestor_thread_ids: None,
+                delegated_approval_tokens: None,
+                parent_first_grant_at: None,
+                parent_expires_at: None,
             };
             let sign_resp = match self.signer.sign(sign_req).await {
                 Ok(resp) => {
@@ -1246,6 +1381,10 @@ impl BrokerService {
                 }
             };
 
+            let valid_after = OffsetDateTime::from_unix_timestamp(
+                i64::try_from(sign_resp.valid_after).unwrap_or(0),
+            )
+            .unwrap_or(now);
             let valid_before = OffsetDateTime::from_unix_timestamp(
                 i64::try_from(sign_resp.valid_before).unwrap_or(i64::MAX),
             )
@@ -1261,6 +1400,15 @@ impl BrokerService {
             // The grant row, its lifecycle event and its audit entry commit in one transaction.
             let (action, write, grant) = match claims.kind {
                 TokenKind::Ssh => {
+                    let mut metadata = json!({
+                        "user": req.user,
+                        "thread": req.thread,
+                        "jti": claims.jti,
+                        "approval_tokens": [raw_token],
+                    });
+                    if let Some(ref scoped) = scoped_meta {
+                        apply_scope_metadata(&mut metadata, scoped);
+                    }
                     let record = GrantRecord {
                         id: grant_id.clone(),
                         kind: GrantKind::Ssh,
@@ -1269,17 +1417,13 @@ impl BrokerService {
                         principal: Some(sign_resp.principal.clone()),
                         key_fingerprint: Some(key_fp),
                         nodes: sign_resp.approved_nodes.clone(),
-                        first_grant_at: now,
+                        first_grant_at: valid_after,
                         expires_at: valid_before,
                         state: GrantState::Active,
                         approver: claims.approver.clone(),
                         issuer: claims.iss.clone(),
                         serials: vec![sign_resp.serial],
-                        metadata: json!({
-                            "user": req.user,
-                            "thread": req.thread,
-                            "jti": claims.jti,
-                        }),
+                        metadata,
                         created_at: now,
                         updated_at: now,
                     };
@@ -1292,6 +1436,7 @@ impl BrokerService {
                     record.nodes = sign_resp.approved_nodes.clone();
                     record.expires_at = valid_before;
                     record.serials.push(sign_resp.serial);
+                    record_approval_token(&mut record.metadata, raw_token);
                     record.updated_at = now;
                     let action = if claims.kind == TokenKind::SshExtend {
                         "extend"
@@ -1350,16 +1495,10 @@ impl BrokerService {
                 grant_id,
                 sign: sign_resp,
             })
-        } else {
+        } else if let Some(mut record) = existing_read.inspect_err(|_| {
+            self.metrics.record_store_error("get_active_grant");
+        })? {
             // Re-sign without a new approval token within the active grant window.
-            let mut record = existing_read
-                .inspect_err(|_| {
-                    self.metrics.record_store_error("get_active_grant");
-                })?
-                .ok_or_else(|| {
-                    BrokerError::GrantError("no active grant found for re-sign".to_owned())
-                })?;
-
             let sign_req = SignRequest {
                 pod: peer.pod_uid.clone(),
                 session: req.session.clone(),
@@ -1371,6 +1510,13 @@ impl BrokerService {
                 minutes: req.minutes,
                 token: None,
                 attestations: att_tokens,
+                delegated_from_pod: None,
+                delegated_from_session: None,
+                delegated_thread_id: None,
+                delegated_ancestor_thread_ids: None,
+                delegated_approval_tokens: None,
+                parent_first_grant_at: None,
+                parent_expires_at: None,
             };
             let sign_resp = match self.signer.sign(sign_req).await {
                 Ok(resp) => {
@@ -1418,6 +1564,181 @@ impl BrokerService {
             self.metrics.record_grant(GrantKind::Ssh.as_str(), "resign");
             Ok(SshAccessResponse {
                 grant_id: record.id,
+                sign: sign_resp,
+            })
+        } else {
+            // Scoped-grant inheritance path: no direct (pod, session) grant exists.
+            let caller_lineage = match self.resolve_peer_lineage(peer).await? {
+                Some(lineage) => lineage,
+                None => {
+                    if self.cfg.lineage_resolver.is_some() {
+                        return Err(BrokerError::UnauthorizedPeer(
+                            "verified thread lineage is required to inherit a scoped grant"
+                                .to_owned(),
+                        ));
+                    }
+                    let any_scoped = self
+                        .store
+                        .list_active_scoped_grants(GrantKind::Ssh, now)
+                        .await
+                        .inspect_err(|_| {
+                            self.metrics.record_store_error("list_active_scoped_grants");
+                        })?;
+                    if !any_scoped.is_empty() {
+                        return Err(BrokerError::UnauthorizedPeer(
+                            "verified thread lineage is required to inherit a scoped grant"
+                                .to_owned(),
+                        ));
+                    }
+                    return Err(BrokerError::GrantError(
+                        "no active grant found for re-sign".to_owned(),
+                    ));
+                }
+            };
+            if req.minutes == Some(0) {
+                return Err(BrokerError::InvalidRequest(
+                    "minutes must be at least 1".to_owned(),
+                ));
+            }
+            let Some((mut parent, scoped_meta)) = self
+                .find_scoped_grant(GrantKind::Ssh, &caller_lineage, now, |g| {
+                    req.nodes.iter().all(|n| g.nodes.contains(n))
+                })
+                .await?
+            else {
+                return Err(BrokerError::GrantError(
+                    "no active scoped ssh grant authorizes this thread for the requested nodes"
+                        .to_owned(),
+                ));
+            };
+            if self.has_pending_revoke(&parent.pod, &parent.session)? {
+                return Err(BrokerError::GrantError(
+                    "a revoke for the owning grant is waiting to flush".to_owned(),
+                ));
+            }
+
+            let child_entry = ChildPodEntry {
+                pod: peer.pod_uid.clone(),
+                principal: req.principal.clone(),
+                thread_id: caller_lineage.thread_id.clone(),
+                namespace: peer.namespace.clone(),
+                pod_name: peer.pod_name.clone(),
+            };
+            record_child_pod(&mut parent.metadata, &child_entry)?;
+
+            let approval_tokens = extract_approval_tokens(&parent.metadata);
+            let sign_req = SignRequest {
+                pod: peer.pod_uid.clone(),
+                session: req.session.clone(),
+                user: req.user.clone(),
+                thread: req.thread.clone(),
+                principal: req.principal.clone(),
+                public_key: req.public_key.clone(),
+                nodes: req.nodes.clone(),
+                minutes: req.minutes,
+                token: None,
+                attestations: att_tokens,
+                delegated_from_pod: Some(parent.pod.clone()),
+                delegated_from_session: Some(parent.session.clone()),
+                delegated_thread_id: Some(caller_lineage.thread_id.clone()),
+                delegated_ancestor_thread_ids: Some(caller_lineage.all_ancestors()),
+                delegated_approval_tokens: (!approval_tokens.is_empty()).then_some(approval_tokens),
+                parent_first_grant_at: keywarden_token::format_utc_rfc3339(parent.first_grant_at)
+                    .ok(),
+                parent_expires_at: keywarden_token::format_utc_rfc3339(parent.expires_at).ok(),
+            };
+            let sign_resp = match self.signer.sign(sign_req).await {
+                Ok(resp) => {
+                    self.metrics.record_signer_call("sign", "ok");
+                    resp
+                }
+                Err(e) => {
+                    self.metrics.record_signer_call("sign", "error");
+                    return Err(e);
+                }
+            };
+
+            let sign_expiry = OffsetDateTime::from_unix_timestamp(
+                i64::try_from(sign_resp.valid_before).unwrap_or(i64::MAX),
+            )
+            .unwrap_or(parent.expires_at);
+            parent.serials.push(sign_resp.serial);
+            parent.updated_at = now;
+
+            let event = NewGrantEvent {
+                grant_id: parent.id.clone(),
+                event_type: "delegate_sign".to_owned(),
+                actor: peer.pod_uid.clone(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "serial": sign_resp.serial,
+                    "nodes": req.nodes,
+                }),
+                created_at: now,
+            };
+            let audit = NewAuditRecord {
+                kind: GrantKind::Ssh.as_str().to_owned(),
+                action: "delegate_sign".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session.clone()),
+                issuer: Some(parent.issuer.clone()),
+                approver: Some(parent.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "serial": sign_resp.serial,
+                    "nodes": req.nodes,
+                }),
+                created_at: now,
+            };
+            if let Err(err) = self
+                .store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: parent.clone(),
+                    event: Some(event),
+                    audit: Some(audit),
+                })
+                .await
+            {
+                self.record_grant_write_error(&err, "update_grant");
+                if matches!(err, BrokerError::GrantConflict(_)) {
+                    let _ = self
+                        .store
+                        .record_revocation(&NewRevocation {
+                            tombstone_id: Some(format!("grant:{}:{}", parent.id, sign_resp.serial)),
+                            serial: Some(sign_resp.serial),
+                            grant_id: parent.id.clone(),
+                            pod: peer.pod_uid.clone(),
+                            nodes: req.nodes.clone(),
+                            reason: "parent grant revoked during delegated sign".to_owned(),
+                            created_at: now,
+                        })
+                        .await;
+                }
+                return Err(err);
+            }
+
+            self.remember_grant(
+                &parent.pod,
+                &parent.id,
+                &parent.session,
+                sign_resp.serial,
+                sign_expiry,
+            );
+            self.remember_child_pod(&parent.pod, &parent.id, &peer.pod_uid);
+            self.metrics
+                .record_grant(GrantKind::Ssh.as_str(), "delegate_sign");
+            Ok(SshAccessResponse {
+                grant_id: parent.id,
                 sign: sign_resp,
             })
         }
@@ -1481,6 +1802,138 @@ impl BrokerService {
         }
 
         let now = self.now();
+        // Scoped-grant inheritance: when the caller carries a verified lineage matching an
+        // active scoped metrics-scrape grant for the exact target, inherit its remaining window.
+        if let Some(caller_lineage) = self.resolve_peer_lineage(peer).await? {
+            if let Some((mut parent, scoped_meta)) = self
+                .find_scoped_grant(GrantKind::MetricsScrape, &caller_lineage, now, |g| {
+                    g.nodes.iter().any(|t| t == &req.target)
+                        || g.metadata.get("target").and_then(serde_json::Value::as_str)
+                            == Some(req.target.as_str())
+                })
+                .await?
+            {
+                let expires_at =
+                    (now + Duration::minutes(i64::from(minutes))).min(parent.expires_at);
+                let label_key = self.metrics_label_key(&req.target);
+                let namespace = peer.namespace.as_deref().unwrap_or("default");
+                let child_entry = ChildPodEntry {
+                    pod: peer.pod_uid.clone(),
+                    principal: derive_principal(&peer.pod_uid),
+                    thread_id: caller_lineage.thread_id.clone(),
+                    namespace: Some(namespace.to_owned()),
+                    pod_name: peer.pod_name.clone(),
+                };
+                record_child_pod(&mut parent.metadata, &child_entry)?;
+                parent.updated_at = now;
+                // Confirm the parent grant is still active and record the child pod BEFORE
+                // applying the pod label so a concurrently revoked parent never labels a child pod.
+                self.store
+                    .write_grant_change(&GrantChange {
+                        write: GrantWrite::Update,
+                        grant: parent.clone(),
+                        event: None,
+                        audit: None,
+                    })
+                    .await
+                    .inspect_err(|e| {
+                        self.record_grant_write_error_for(
+                            GrantKind::MetricsScrape,
+                            e,
+                            "update_grant",
+                        );
+                    })?;
+                self.cfg
+                    .pod_labeler
+                    .apply_access_label(
+                        namespace,
+                        &peer.pod_uid,
+                        peer.pod_name.as_deref(),
+                        &label_key,
+                        "granted",
+                    )
+                    .await?;
+                let event = NewGrantEvent {
+                    grant_id: parent.id.clone(),
+                    event_type: "delegate_issue".to_owned(),
+                    actor: peer.pod_uid.clone(),
+                    details: json!({
+                        "delegated_from_grant_id": parent.id,
+                        "grant_scope": scoped_meta.scope.as_str(),
+                        "owner_thread_id": scoped_meta.owner_thread_id,
+                        "caller_thread_id": caller_lineage.thread_id,
+                        "caller_pod": peer.pod_uid,
+                        "target": req.target,
+                        "label_key": label_key,
+                    }),
+                    created_at: now,
+                };
+                let audit = NewAuditRecord {
+                    kind: GrantKind::MetricsScrape.as_str().to_owned(),
+                    action: "delegate_issue".to_owned(),
+                    pod: Some(peer.pod_uid.clone()),
+                    session: Some(req.target.clone()),
+                    issuer: Some(parent.issuer.clone()),
+                    approver: Some(parent.approver.clone()),
+                    result: "ok".to_owned(),
+                    details: json!({
+                        "delegated_from_grant_id": parent.id,
+                        "grant_scope": scoped_meta.scope.as_str(),
+                        "owner_thread_id": scoped_meta.owner_thread_id,
+                        "caller_thread_id": caller_lineage.thread_id,
+                        "caller_pod": peer.pod_uid,
+                        "target": req.target,
+                        "ports": ports,
+                        "label_key": label_key,
+                    }),
+                    created_at: now,
+                };
+                if let Err(err) = self
+                    .store
+                    .write_grant_change(&GrantChange {
+                        write: GrantWrite::Update,
+                        grant: parent.clone(),
+                        event: Some(event),
+                        audit: Some(audit),
+                    })
+                    .await
+                {
+                    let keep_label = self
+                        .active_label_keys(&peer.pod_uid, now)
+                        .await
+                        .map_or(true, |keys| keys.contains(&label_key));
+                    if !keep_label {
+                        if let Err(rm_err) = self
+                            .cfg
+                            .pod_labeler
+                            .remove_access_label(
+                                namespace,
+                                &peer.pod_uid,
+                                peer.pod_name.as_deref(),
+                                &label_key,
+                            )
+                            .await
+                        {
+                            eprintln!(
+                                "warning: rollback label removal failed for child pod '{}': {rm_err}",
+                                peer.pod_uid
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+                self.metrics
+                    .record_grant(GrantKind::MetricsScrape.as_str(), "delegate_issue");
+                return Ok(MetricsScrapeResponse {
+                    grant_id: parent.id,
+                    target: req.target,
+                    ports,
+                    expires_at: keywarden_token::format_utc_rfc3339(expires_at).unwrap_or_default(),
+                    label_key,
+                });
+            }
+        }
+
         let active_grants = self
             .store
             .list_active_grants_for_pod(&peer.pod_uid, now)
@@ -1670,6 +2123,124 @@ impl BrokerService {
         }
 
         let now = self.now();
+        if req.token.is_empty() {
+            let caller_lineage = self.require_verified_lineage(peer).await?;
+            let Some((mut parent, scoped_meta)) = self
+                .find_scoped_grant(GrantKind::DbRead, &caller_lineage, now, |g| {
+                    g.nodes.iter().any(|t| t == &req.tenant)
+                })
+                .await?
+            else {
+                return Err(BrokerError::GrantError(format!(
+                    "no active scoped db-read grant authorizes this thread for tenant '{}'",
+                    req.tenant
+                )));
+            };
+            let child_entry = ChildPodEntry {
+                pod: peer.pod_uid.clone(),
+                principal: derive_principal(&peer.pod_uid),
+                thread_id: caller_lineage.thread_id.clone(),
+                namespace: peer.namespace.clone(),
+                pod_name: peer.pod_name.clone(),
+            };
+            record_child_pod(&mut parent.metadata, &child_entry)?;
+            parent.updated_at = now;
+            // Confirm the parent grant is still active and record the child pod BEFORE minting
+            // so a concurrently revoked parent never mints a database role.
+            self.store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: parent.clone(),
+                    event: None,
+                    audit: None,
+                })
+                .await
+                .inspect_err(|e| {
+                    self.record_grant_write_error_for(GrantKind::DbRead, e, "update_grant");
+                })?;
+            let pod_hash = derive_pod_hash(&peer.pod_uid);
+            let mint = db_gate
+                .mint(&pod_hash, &req.tenant, parent.expires_at)
+                .await?;
+            let event = NewGrantEvent {
+                grant_id: parent.id.clone(),
+                event_type: "delegate_issue".to_owned(),
+                actor: peer.pod_uid.clone(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "tenant": req.tenant,
+                    "role": mint.role,
+                    "group": mint.group,
+                }),
+                created_at: now,
+            };
+            let audit = NewAuditRecord {
+                kind: GrantKind::DbRead.as_str().to_owned(),
+                action: "delegate_issue".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session),
+                issuer: Some(parent.issuer.clone()),
+                approver: Some(parent.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "tenant": req.tenant,
+                    "role": mint.role,
+                    "group": mint.group,
+                }),
+                created_at: now,
+            };
+            if let Err(err) = self
+                .store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: parent.clone(),
+                    event: Some(event),
+                    audit: Some(audit),
+                })
+                .await
+            {
+                self.record_grant_write_error_for(GrantKind::DbRead, &err, "update_grant");
+                // Roll back the freshly minted role unless the child pod holds its own active
+                // db-read grant.
+                let child_owns_db_grant = self
+                    .store
+                    .list_active_grants_for_pod(&peer.pod_uid, now)
+                    .await
+                    .is_ok_and(|grants| {
+                        grants
+                            .iter()
+                            .any(|g| g.kind == GrantKind::DbRead && g.expires_at > now)
+                    });
+                if !child_owns_db_grant {
+                    if let Err(drop_err) = db_gate.drop_pod(&pod_hash).await {
+                        eprintln!(
+                            "warning: rollback db_gate.drop_pod failed for child pod '{}': {drop_err}",
+                            peer.pod_uid
+                        );
+                    }
+                }
+                return Err(err);
+            }
+            self.metrics
+                .record_grant(GrantKind::DbRead.as_str(), "delegate_issue");
+            return Ok(DbReadResponse {
+                grant_id: parent.id,
+                tenant: req.tenant,
+                role: mint.role,
+                group: mint.group,
+                expires_at: keywarden_token::format_utc_rfc3339(mint.not_after).unwrap_or_default(),
+            });
+        }
+
         let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
         opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
         opts.max_grant_minutes = self.cfg.max_grant_minutes;
@@ -1725,6 +2296,7 @@ impl BrokerService {
                 self.cfg.max_grant_minutes
             )));
         }
+        let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
 
         let grant_id = generate_grant_id();
         let spend = self
@@ -1752,6 +2324,15 @@ impl BrokerService {
         let expires_at = now + Duration::minutes(i64::from(claims.minutes));
         let mint = db_gate.mint(&pod_hash, &req.tenant, expires_at).await?;
 
+        let mut metadata = json!({
+            "tenant": req.tenant,
+            "role": mint.role,
+            "group": mint.group,
+            "jti": claims.jti,
+        });
+        if let Some(ref scoped) = scoped_meta {
+            apply_scope_metadata(&mut metadata, scoped);
+        }
         let record = GrantRecord {
             id: grant_id.clone(),
             kind: GrantKind::DbRead,
@@ -1766,12 +2347,7 @@ impl BrokerService {
             approver: claims.approver.clone(),
             issuer: claims.iss.clone(),
             serials: Vec::new(),
-            metadata: json!({
-                "tenant": req.tenant,
-                "role": mint.role,
-                "group": mint.group,
-                "jti": claims.jti,
-            }),
+            metadata,
             created_at: now,
             updated_at: now,
         };
@@ -1877,7 +2453,7 @@ impl BrokerService {
                 self.metrics.record_store_error("list_active_grants");
             })?;
 
-        let grant = active_grants
+        let own_grant = active_grants
             .into_iter()
             .filter(|g| {
                 g.kind == GrantKind::DbRead
@@ -1885,13 +2461,27 @@ impl BrokerService {
                     && g.expires_at > now
                     && g.nodes.iter().any(|t| t == &req.tenant)
             })
-            .max_by_key(|g| g.expires_at)
-            .ok_or_else(|| {
-                BrokerError::GrantError(format!(
-                    "no active db-read grant for tenant '{}'",
-                    req.tenant
-                ))
-            })?;
+            .max_by_key(|g| g.expires_at);
+        let grant = match own_grant {
+            Some(g) => g,
+            None => {
+                let scoped = match self.resolve_peer_lineage(peer).await? {
+                    Some(lineage) => self
+                        .find_scoped_grant(GrantKind::DbRead, &lineage, now, |g| {
+                            g.nodes.iter().any(|t| t == &req.tenant)
+                        })
+                        .await?
+                        .map(|(g, _)| g),
+                    None => None,
+                };
+                scoped.ok_or_else(|| {
+                    BrokerError::GrantError(format!(
+                        "no active db-read grant for tenant '{}'",
+                        req.tenant
+                    ))
+                })?
+            }
+        };
 
         let pod_hash = derive_pod_hash(&peer.pod_uid);
         let result = db_gate
@@ -1964,6 +2554,119 @@ impl BrokerService {
         }
 
         let now = self.now();
+        if req.token.is_empty() {
+            let caller_lineage = self.require_verified_lineage(peer).await?;
+            let Some((mut parent, scoped_meta)) = self
+                .find_scoped_grant(GrantKind::CloudwardenSecret, &caller_lineage, now, |g| {
+                    g.metadata
+                        .get("secret_claim")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|claim| {
+                            verify_cloudwarden_secret_claim(
+                                claim,
+                                req.action,
+                                &req.project,
+                                &req.keys,
+                            )
+                            .is_ok()
+                        })
+                })
+                .await?
+            else {
+                return Err(BrokerError::GrantError(
+                    "no active scoped cloudwarden-secret grant authorizes this thread for the requested secret"
+                        .to_owned(),
+                ));
+            };
+            let child_entry = ChildPodEntry {
+                pod: peer.pod_uid.clone(),
+                principal: derive_principal(&peer.pod_uid),
+                thread_id: caller_lineage.thread_id.clone(),
+                namespace: peer.namespace.clone(),
+                pod_name: peer.pod_name.clone(),
+            };
+            record_child_pod(&mut parent.metadata, &child_entry)?;
+            parent.updated_at = now;
+            // Confirm the parent grant is still active BEFORE executing any secret read or write.
+            self.store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: parent.clone(),
+                    event: None,
+                    audit: None,
+                })
+                .await
+                .inspect_err(|e| {
+                    self.record_grant_write_error_for(
+                        GrantKind::CloudwardenSecret,
+                        e,
+                        "update_grant",
+                    );
+                })?;
+            let relay_req = SecretRelayRequest {
+                action: req.action,
+                project: req.project.clone(),
+                keys: req.keys.clone(),
+                pod_token: req.pod_token,
+                values: req.values,
+            };
+            let relay = secrets_gate.relay(&relay_req).await?;
+            let action_label = match req.action {
+                SecretAction::Read => "read",
+                SecretAction::Write => "write",
+            };
+            let event = NewGrantEvent {
+                grant_id: parent.id.clone(),
+                event_type: format!("delegate_{action_label}"),
+                actor: peer.pod_uid.clone(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "project": req.project,
+                    "keys": req.keys,
+                    "written": relay.written,
+                }),
+                created_at: now,
+            };
+            let audit = NewAuditRecord {
+                kind: GrantKind::CloudwardenSecret.as_str().to_owned(),
+                action: format!("delegate_{action_label}"),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session),
+                issuer: Some(parent.issuer.clone()),
+                approver: Some(parent.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "project": req.project,
+                    "keys": req.keys,
+                    "written": relay.written,
+                }),
+                created_at: now,
+            };
+            if self.store.append_grant_event(&event).await.is_err() {
+                self.metrics.record_audit_write_failure("grant_event");
+            }
+            if self.store.append_audit(&audit).await.is_err() {
+                self.metrics.record_audit_write_failure("audit");
+            }
+            self.metrics
+                .record_grant(GrantKind::CloudwardenSecret.as_str(), action_label);
+            return Ok(CloudwardenSecretResponse {
+                action: relay.action,
+                project: relay.project,
+                secrets: relay.secrets,
+                written: relay.written,
+            });
+        }
+
         let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
         opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
         opts.max_grant_minutes = self.cfg.max_grant_minutes;
@@ -2025,6 +2728,7 @@ impl BrokerService {
                 .record_approval_token(&claims.iss, "secret_mismatch");
             return Err(err);
         }
+        let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
 
         let grant_id = generate_grant_id();
         let spend = self
@@ -2061,6 +2765,38 @@ impl BrokerService {
             SecretAction::Read => "read",
             SecretAction::Write => "write",
         };
+        if let Some(ref scoped) = scoped_meta {
+            let expires_at = now + Duration::minutes(i64::from(claims.minutes));
+            let mut metadata = json!({
+                "secret_claim": secret_claim,
+                "action": action_label,
+                "project": req.project,
+                "keys": req.keys,
+                "jti": claims.jti,
+            });
+            apply_scope_metadata(&mut metadata, scoped);
+            let record = GrantRecord {
+                id: grant_id.clone(),
+                kind: GrantKind::CloudwardenSecret,
+                pod: peer.pod_uid.clone(),
+                session: req.session.clone(),
+                principal: None,
+                key_fingerprint: None,
+                nodes: vec![secret_claim.to_owned()],
+                first_grant_at: now,
+                expires_at,
+                state: GrantState::Active,
+                approver: claims.approver.clone(),
+                issuer: claims.iss.clone(),
+                serials: Vec::new(),
+                metadata,
+                created_at: now,
+                updated_at: now,
+            };
+            self.store.insert_grant(&record).await.inspect_err(|_| {
+                self.metrics.record_store_error("insert_grant");
+            })?;
+        }
         let _ = self
             .store
             .append_audit(&NewAuditRecord {
@@ -2138,6 +2874,106 @@ impl BrokerService {
         }
 
         let now = self.now();
+        if req.token.is_empty() {
+            let caller_lineage = self.require_verified_lineage(peer).await?;
+            let Some((mut parent, scoped_meta)) = self
+                .find_scoped_grant(GrantKind::GwsToken, &caller_lineage, now, |g| {
+                    g.metadata
+                        .get("account")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(req.account.as_str())
+                        && g.metadata.get("access").and_then(serde_json::Value::as_str)
+                            == Some(req.access.as_str())
+                })
+                .await?
+            else {
+                return Err(BrokerError::GrantError(format!(
+                    "no active scoped gws-token grant authorizes this thread for account '{}' with access '{}'",
+                    req.account,
+                    req.access.as_str()
+                )));
+            };
+            let child_entry = ChildPodEntry {
+                pod: peer.pod_uid.clone(),
+                principal: derive_principal(&peer.pod_uid),
+                thread_id: caller_lineage.thread_id.clone(),
+                namespace: peer.namespace.clone(),
+                pod_name: peer.pod_name.clone(),
+            };
+            record_child_pod(&mut parent.metadata, &child_entry)?;
+            parent.updated_at = now;
+            // Confirm the parent grant is still active BEFORE minting a GWS token.
+            self.store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: parent.clone(),
+                    event: None,
+                    audit: None,
+                })
+                .await
+                .inspect_err(|e| {
+                    self.record_grant_write_error_for(GrantKind::GwsToken, e, "update_grant");
+                })?;
+            let mint_req = MintTokenRequest {
+                account: req.account.clone(),
+                access: req.access,
+            };
+            let minted = gws_gate.mint_token(&mint_req).await?;
+            let expires_at =
+                keywarden_token::format_utc_rfc3339(minted.expires_at).unwrap_or_default();
+            let event = NewGrantEvent {
+                grant_id: parent.id.clone(),
+                event_type: "delegate_mint".to_owned(),
+                actor: peer.pod_uid.clone(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "account": req.account,
+                    "access": req.access.as_str(),
+                }),
+                created_at: now,
+            };
+            let audit = NewAuditRecord {
+                kind: GrantKind::GwsToken.as_str().to_owned(),
+                action: "delegate_mint".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session),
+                issuer: Some(parent.issuer.clone()),
+                approver: Some(parent.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "account": req.account,
+                    "access": req.access.as_str(),
+                    "scopes": minted.scopes,
+                    "expires_at": expires_at,
+                }),
+                created_at: now,
+            };
+            if self.store.append_grant_event(&event).await.is_err() {
+                self.metrics.record_audit_write_failure("grant_event");
+            }
+            if self.store.append_audit(&audit).await.is_err() {
+                self.metrics.record_audit_write_failure("audit");
+            }
+            self.metrics
+                .record_grant(GrantKind::GwsToken.as_str(), "delegate_mint");
+            return Ok(GwsTokenResponse {
+                account: req.account,
+                access: req.access,
+                access_token: minted.access_token,
+                expires_at,
+                scopes: minted.scopes,
+            });
+        }
+
         let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
         opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
         opts.max_grant_minutes = self.cfg.max_grant_minutes;
@@ -2205,6 +3041,7 @@ impl BrokerService {
                 self.cfg.max_grant_minutes
             )));
         }
+        let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
 
         let grant_id = generate_grant_id();
         let spend = self
@@ -2234,6 +3071,37 @@ impl BrokerService {
         };
         let minted = gws_gate.mint_token(&mint_req).await?;
         let expires_at = keywarden_token::format_utc_rfc3339(minted.expires_at).unwrap_or_default();
+
+        if let Some(ref scoped) = scoped_meta {
+            let grant_expires_at = now + Duration::minutes(i64::from(claims.minutes));
+            let mut metadata = json!({
+                "account": req.account,
+                "access": req.access.as_str(),
+                "jti": claims.jti,
+            });
+            apply_scope_metadata(&mut metadata, scoped);
+            let record = GrantRecord {
+                id: grant_id.clone(),
+                kind: GrantKind::GwsToken,
+                pod: peer.pod_uid.clone(),
+                session: req.session.clone(),
+                principal: None,
+                key_fingerprint: None,
+                nodes: vec![req.account.clone()],
+                first_grant_at: now,
+                expires_at: grant_expires_at,
+                state: GrantState::Active,
+                approver: claims.approver.clone(),
+                issuer: claims.iss.clone(),
+                serials: Vec::new(),
+                metadata,
+                created_at: now,
+                updated_at: now,
+            };
+            self.store.insert_grant(&record).await.inspect_err(|_| {
+                self.metrics.record_store_error("insert_grant");
+            })?;
+        }
 
         let _ = self
             .store
@@ -2322,6 +3190,129 @@ impl BrokerService {
         }
 
         let now = self.now();
+        if req.token.is_empty() {
+            let caller_lineage = self.require_verified_lineage(peer).await?;
+            let Some((mut parent, scoped_meta)) = self
+                .find_scoped_grant(GrantKind::AwsSsoRead, &caller_lineage, now, |g| {
+                    let acct_ok = g
+                        .metadata
+                        .get("account_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(req.account_id.as_str());
+                    let role_ok = g
+                        .metadata
+                        .get("role_name")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(req.role_name.as_str());
+                    let region_ok = match (
+                        g.metadata.get("region").and_then(serde_json::Value::as_str),
+                        req.region.as_deref(),
+                    ) {
+                        (Some(grant_region), Some(req_region)) => grant_region == req_region,
+                        _ => true,
+                    };
+                    acct_ok && role_ok && region_ok
+                })
+                .await?
+            else {
+                return Err(BrokerError::GrantError(format!(
+                    "no active scoped aws-sso-read grant authorizes this thread for account '{}' role '{}'",
+                    req.account_id, req.role_name
+                )));
+            };
+            let child_entry = ChildPodEntry {
+                pod: peer.pod_uid.clone(),
+                principal: derive_principal(&peer.pod_uid),
+                thread_id: caller_lineage.thread_id.clone(),
+                namespace: peer.namespace.clone(),
+                pod_name: peer.pod_name.clone(),
+            };
+            record_child_pod(&mut parent.metadata, &child_entry)?;
+            parent.updated_at = now;
+            // Confirm the parent grant is still active BEFORE minting AWS credentials.
+            self.store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::Update,
+                    grant: parent.clone(),
+                    event: None,
+                    audit: None,
+                })
+                .await
+                .inspect_err(|e| {
+                    self.record_grant_write_error_for(GrantKind::AwsSsoRead, e, "update_grant");
+                })?;
+            let effective_region = req.region.clone().or_else(|| {
+                parent
+                    .metadata
+                    .get("region")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+            let cred_req = GetCredentialsRequest {
+                account_id: req.account_id.clone(),
+                role_name: req.role_name.clone(),
+                region: effective_region,
+            };
+            let creds = aws_gate.get_credentials(&cred_req).await?;
+            let expires_at =
+                keywarden_token::format_utc_rfc3339(creds.expires_at).unwrap_or_default();
+            let event = NewGrantEvent {
+                grant_id: parent.id.clone(),
+                event_type: "delegate_mint".to_owned(),
+                actor: peer.pod_uid.clone(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "account_id": req.account_id,
+                    "role_name": req.role_name,
+                    "region": creds.region,
+                }),
+                created_at: now,
+            };
+            let audit = NewAuditRecord {
+                kind: GrantKind::AwsSsoRead.as_str().to_owned(),
+                action: "delegate_mint".to_owned(),
+                pod: Some(peer.pod_uid.clone()),
+                session: Some(req.session),
+                issuer: Some(parent.issuer.clone()),
+                approver: Some(parent.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "delegated_from_grant_id": parent.id,
+                    "grant_scope": scoped_meta.scope.as_str(),
+                    "owner_thread_id": scoped_meta.owner_thread_id,
+                    "caller_thread_id": caller_lineage.thread_id,
+                    "caller_pod": peer.pod_uid,
+                    "account_id": req.account_id,
+                    "role_name": req.role_name,
+                    "region": creds.region,
+                    "access_key_id": creds.access_key_id,
+                    "expires_at": expires_at,
+                }),
+                created_at: now,
+            };
+            if self.store.append_grant_event(&event).await.is_err() {
+                self.metrics.record_audit_write_failure("grant_event");
+            }
+            if self.store.append_audit(&audit).await.is_err() {
+                self.metrics.record_audit_write_failure("audit");
+            }
+            self.metrics
+                .record_grant(GrantKind::AwsSsoRead.as_str(), "delegate_mint");
+            return Ok(AwsSsoReadResponse {
+                access_key_id: creds.access_key_id,
+                secret_access_key: creds.secret_access_key,
+                session_token: creds.session_token,
+                expires_at,
+                region: creds.region,
+                account_id: req.account_id,
+                role_name: req.role_name,
+            });
+        }
+
         let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
         opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
         opts.max_grant_minutes = self.cfg.max_grant_minutes;
@@ -2395,6 +3386,7 @@ impl BrokerService {
                 self.cfg.max_grant_minutes
             )));
         }
+        let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
 
         let grant_id = generate_grant_id();
         let spend = self
@@ -2426,6 +3418,40 @@ impl BrokerService {
         };
         let creds = aws_gate.get_credentials(&cred_req).await?;
         let expires_at = keywarden_token::format_utc_rfc3339(creds.expires_at).unwrap_or_default();
+
+        if let Some(ref scoped) = scoped_meta {
+            let grant_expires_at = now + Duration::minutes(i64::from(claims.minutes));
+            let mut metadata = json!({
+                "account_id": req.account_id,
+                "role_name": req.role_name,
+                "jti": claims.jti,
+            });
+            if let Some(ref reg) = claims.aws_region {
+                metadata["region"] = json!(reg);
+            }
+            apply_scope_metadata(&mut metadata, scoped);
+            let record = GrantRecord {
+                id: grant_id.clone(),
+                kind: GrantKind::AwsSsoRead,
+                pod: peer.pod_uid.clone(),
+                session: req.session.clone(),
+                principal: None,
+                key_fingerprint: None,
+                nodes: vec![format!("{}:{}", req.account_id, req.role_name)],
+                first_grant_at: now,
+                expires_at: grant_expires_at,
+                state: GrantState::Active,
+                approver: claims.approver.clone(),
+                issuer: claims.iss.clone(),
+                serials: Vec::new(),
+                metadata,
+                created_at: now,
+                updated_at: now,
+            };
+            self.store.insert_grant(&record).await.inspect_err(|_| {
+                self.metrics.record_store_error("insert_grant");
+            })?;
+        }
 
         let _ = self
             .store
@@ -2519,6 +3545,7 @@ impl BrokerService {
 
         let namespace = peer.namespace.as_deref().unwrap_or("default");
         let mut labels_to_remove = BTreeSet::new();
+        let mut child_pods_revoked: Vec<(ChildPodEntry, Vec<String>)> = Vec::new();
         let mut revoked_count = 0usize;
         let mut started = 0usize;
 
@@ -2593,14 +3620,26 @@ impl BrokerService {
                 let Some(grant) = revoked else {
                     // Another path revoked this grant first and wrote its tombstones, or a retry
                     // repeated a committed statement. That path never removes labels, so remove
-                    // them here. Do not count the grant and write no event or audit.
-                    for key in self.label_keys_for_grant(listed) {
-                        labels_to_remove.insert(key);
+                    // them here (for both the owning pod and any recorded child pods). Do not
+                    // count the grant and write no event or audit.
+                    let listed_labels = self.label_keys_for_grant(listed);
+                    for key in &listed_labels {
+                        labels_to_remove.insert(key.clone());
+                    }
+                    for child in extract_child_pods(&listed.metadata) {
+                        child_pods_revoked.push((child, listed_labels.clone()));
                     }
                     continue;
                 };
-                for key in self.label_keys_for_grant(&grant) {
-                    labels_to_remove.insert(key);
+                let grant_labels = self.label_keys_for_grant(&grant);
+                for key in &grant_labels {
+                    labels_to_remove.insert(key.clone());
+                }
+                // `Store::revoke_grant` atomically emits `grant:<id>:child-pod:<child_pod>`
+                // tombstones for SSH grants under the row lock; collect children here for
+                // label removal and DB role drop cleanup.
+                for child in extract_child_pods(&grant.metadata) {
+                    child_pods_revoked.push((child, grant_labels.clone()));
                 }
                 self.metrics.record_grant(kind.as_str(), "revoke");
                 revoked_count += 1;
@@ -2640,12 +3679,22 @@ impl BrokerService {
                     }
                 }
             }
+            if let Err(child_err) = self
+                .remove_revoked_child_labels(&child_pods_revoked, namespace, now)
+                .await
+            {
+                eprintln!(
+                    "warning: child label removal failed after a failed revoke_access: {child_err}"
+                );
+            }
             return Err(err);
         }
 
+        let mut first_cleanup_err: Option<BrokerError> = None;
         for label_key in labels_to_remove {
             if !still_needed_labels.contains(&label_key) {
-                self.cfg
+                if let Err(err) = self
+                    .cfg
                     .pod_labeler
                     .remove_access_label(
                         namespace,
@@ -2653,18 +3702,152 @@ impl BrokerService {
                         peer.pod_name.as_deref(),
                         &label_key,
                     )
-                    .await?;
+                    .await
+                {
+                    if first_cleanup_err.is_none() {
+                        first_cleanup_err = Some(err);
+                    } else {
+                        eprintln!(
+                            "warning: additional parent label removal failed (label {label_key}): {err}"
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Err(err) = self
+            .remove_revoked_child_labels(&child_pods_revoked, namespace, now)
+            .await
+        {
+            if first_cleanup_err.is_none() {
+                first_cleanup_err = Some(err);
+            } else {
+                eprintln!("warning: additional child label removal failed: {err}");
             }
         }
 
         if kind == GrantKind::DbRead {
             if let Some(ref db_gate) = self.cfg.db_gate {
                 let pod_hash = derive_pod_hash(&peer.pod_uid);
-                db_gate.drop_pod(&pod_hash).await?;
+                if let Err(err) = db_gate.drop_pod(&pod_hash).await {
+                    if first_cleanup_err.is_none() {
+                        first_cleanup_err = Some(err);
+                    } else {
+                        eprintln!("warning: additional db_gate.drop_pod failed for parent: {err}");
+                    }
+                }
+                let mut seen_children = BTreeSet::new();
+                for (child, _) in &child_pods_revoked {
+                    if !seen_children.insert(child.pod.clone()) {
+                        continue;
+                    }
+                    match self.store.list_active_grants_for_pod(&child.pod, now).await {
+                        Ok(active) => {
+                            let child_owns_db_grant = active
+                                .iter()
+                                .any(|g| g.kind == GrantKind::DbRead && g.expires_at > now);
+                            if !child_owns_db_grant {
+                                let child_hash = derive_pod_hash(&child.pod);
+                                if let Err(err) = db_gate.drop_pod(&child_hash).await {
+                                    if first_cleanup_err.is_none() {
+                                        first_cleanup_err = Some(err);
+                                    } else {
+                                        eprintln!(
+                                            "warning: additional db_gate.drop_pod failed for child '{}': {err}",
+                                            child.pod
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.metrics.record_store_error("list_active_grants");
+                            if first_cleanup_err.is_none() {
+                                first_cleanup_err = Some(err);
+                            } else {
+                                eprintln!(
+                                    "warning: failed to check active grants for child '{}': {err}",
+                                    child.pod
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
+        if let Some(err) = first_cleanup_err {
+            return Err(err);
+        }
+
         Ok(RevokeAccessResponse { revoked_count })
+    }
+
+    /// Removes access labels from child pods of revoked grants after verifying each child pod
+    /// does not hold its own active grant requiring the same label key.
+    async fn remove_revoked_child_labels(
+        &self,
+        child_pods_revoked: &[(ChildPodEntry, Vec<String>)],
+        default_namespace: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), BrokerError> {
+        let mut by_child: BTreeMap<&str, (&ChildPodEntry, BTreeSet<&str>)> = BTreeMap::new();
+        for (child, labels) in child_pods_revoked {
+            if labels.is_empty() {
+                continue;
+            }
+            let entry = by_child
+                .entry(child.pod.as_str())
+                .or_insert_with(|| (child, BTreeSet::new()));
+            for label in labels {
+                entry.1.insert(label.as_str());
+            }
+        }
+
+        let mut first_err: Option<BrokerError> = None;
+        for (child_pod, (child, labels)) in by_child {
+            let child_needed = match self.active_label_keys(child_pod, now).await {
+                Ok(keys) => keys,
+                Err(err) => {
+                    self.metrics.record_store_error("list_active_grants");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    } else {
+                        eprintln!(
+                            "warning: failed to check active labels for child pod '{child_pod}': {err}"
+                        );
+                    }
+                    continue;
+                }
+            };
+            let child_ns = child.namespace.as_deref().unwrap_or(default_namespace);
+            for label_key in labels {
+                if child_needed.contains(label_key) {
+                    continue;
+                }
+                match self
+                    .cfg
+                    .pod_labeler
+                    .remove_access_label(child_ns, child_pod, child.pod_name.as_deref(), label_key)
+                    .await
+                {
+                    Ok(()) | Err(BrokerError::ClaimMismatch(_)) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        } else {
+                            eprintln!(
+                                "warning: failed to remove label '{label_key}' from child pod '{child_pod}': {err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Removes pod access labels that no active grant of the pod needs any more.
@@ -2727,11 +3910,14 @@ impl BrokerService {
             }
         };
 
+        type LabelTarget = (String, String, String, String);
+        type PodSweepGroup = (String, Vec<(GrantRecord, Vec<LabelTarget>)>);
+
         let batch_ids: Vec<String> = batch.iter().map(|g| g.id.clone()).collect();
         let batch_full = batch.len() >= LABEL_SWEEP_BATCH;
         let mut completed: BTreeSet<String> = BTreeSet::new();
         let mut pod_index: BTreeMap<String, usize> = BTreeMap::new();
-        let mut pods: Vec<(String, Vec<GrantRecord>)> = Vec::new();
+        let mut pods: Vec<PodSweepGroup> = Vec::new();
         {
             let mut state = self.label_sweep.lock().unwrap_or_else(|e| e.into_inner());
             for grant in batch {
@@ -2739,81 +3925,73 @@ impl BrokerService {
                     completed.insert(grant.id);
                     continue;
                 }
-                let has_ref = grant
-                    .metadata
-                    .get("namespace")
-                    .and_then(|v| v.as_str())
-                    .is_some()
-                    && grant
-                        .metadata
-                        .get("pod_name")
-                        .and_then(|v| v.as_str())
-                        .is_some();
-                if !has_ref {
-                    // An older grant has no pod reference. The sweep cannot act on it.
+                let grant_ns = grant.metadata.get("namespace").and_then(|v| v.as_str());
+                let grant_pod_name = grant.metadata.get("pod_name").and_then(|v| v.as_str());
+                let keys = self.label_keys_for_grant(&grant);
+                let mut targets: Vec<(String, String, String, String)> = Vec::new();
+                if let (Some(ns), Some(pod_name)) = (grant_ns, grant_pod_name) {
+                    for key in &keys {
+                        targets.push((
+                            grant.pod.clone(),
+                            ns.to_owned(),
+                            pod_name.to_owned(),
+                            key.clone(),
+                        ));
+                    }
+                }
+                for child in extract_child_pods(&grant.metadata) {
+                    let child_ns = child.namespace.as_deref().or(grant_ns);
+                    if let (Some(ns), Some(pod_name)) = (child_ns, child.pod_name.as_deref()) {
+                        for key in &keys {
+                            targets.push((
+                                child.pod.clone(),
+                                ns.to_owned(),
+                                pod_name.to_owned(),
+                                key.clone(),
+                            ));
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    // An older grant has no pod reference (nor any child pod reference).
                     state.done.insert(grant.id.clone());
                     state.attempts.remove(&grant.id);
                     completed.insert(grant.id);
                     continue;
                 }
                 if let Some(&idx) = pod_index.get(&grant.pod) {
-                    pods[idx].1.push(grant);
+                    pods[idx].1.push((grant, targets));
                 } else {
                     let idx = pods.len();
                     pod_index.insert(grant.pod.clone(), idx);
-                    pods.push((grant.pod.clone(), vec![grant]));
+                    pods.push((grant.pod.clone(), vec![(grant, targets)]));
                 }
             }
         }
 
         let mut removed = 0usize;
         let mut first_error: Option<String> = None;
+        // Cache `active_label_keys` per target pod across this run; `None` records a store error
+        // so labels on that pod are skipped rather than removed on doubt.
+        let mut pod_needed: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+        // Deduplicate `(pod, namespace, pod_name, key)` across this run so each label key on a
+        // pod is acted on at most once per run.
+        let mut target_outcomes: BTreeMap<(String, String, String, String), bool> = BTreeMap::new();
 
-        'pods: for (pod, grants) in pods {
+        'pods: for (_owner_pod, grants) in pods {
             if *shutdown.borrow() {
                 break;
             }
-            let mut needed = tokio::select! {
-                biased;
-                () = wait_for_shutdown(&mut shutdown) => break,
-                res = self.active_label_keys(&pod, now) => {
-                    match res {
-                        Ok(keys) => keys,
-                        Err(err) => {
-                            // Never remove on doubt.
-                            self.metrics.record_label_sweep_error("store");
-                            first_error.get_or_insert_with(|| format!("store read failed: {err}"));
-                            continue;
-                        }
-                    }
-                }
-            };
 
-            // Deduplicate `(namespace, pod_name, key)` per pod in this batch so each label key
-            // is acted on at most once per run.
-            let mut key_outcomes: BTreeMap<(String, String, String), bool> = BTreeMap::new();
-
-            for grant in grants {
+            for (grant, targets) in grants {
                 if *shutdown.borrow() {
                     break 'pods;
                 }
-                let Some(namespace) = grant.metadata.get("namespace").and_then(|v| v.as_str())
-                else {
-                    self.mark_sweep_done(&grant.id);
-                    completed.insert(grant.id);
-                    continue;
-                };
-                let Some(pod_name) = grant.metadata.get("pod_name").and_then(|v| v.as_str()) else {
-                    self.mark_sweep_done(&grant.id);
-                    completed.insert(grant.id);
-                    continue;
-                };
 
                 let mut grant_ok = true;
                 let mut grant_interrupted = false;
-                for key in self.label_keys_for_grant(&grant) {
-                    let target = (namespace.to_owned(), pod_name.to_owned(), key.clone());
-                    if let Some(&prev_ok) = key_outcomes.get(&target) {
+                for target in targets {
+                    if let Some(&prev_ok) = target_outcomes.get(&target) {
                         if !prev_ok {
                             grant_ok = false;
                         }
@@ -2824,12 +4002,36 @@ impl BrokerService {
                         break;
                     }
 
-                    let restore_key = (
-                        pod.clone(),
-                        namespace.to_owned(),
-                        pod_name.to_owned(),
-                        key.clone(),
-                    );
+                    let (target_pod, namespace, pod_name, key) = &target;
+                    if !pod_needed.contains_key(target_pod) {
+                        let fetched = tokio::select! {
+                            biased;
+                            () = wait_for_shutdown(&mut shutdown) => {
+                                grant_interrupted = true;
+                                break;
+                            }
+                            res = self.active_label_keys(target_pod, now) => res,
+                        };
+                        match fetched {
+                            Ok(keys) => {
+                                pod_needed.insert(target_pod.clone(), Some(keys));
+                            }
+                            Err(err) => {
+                                // Never remove on doubt.
+                                self.metrics.record_label_sweep_error("store");
+                                first_error
+                                    .get_or_insert_with(|| format!("store read failed: {err}"));
+                                pod_needed.insert(target_pod.clone(), None);
+                            }
+                        }
+                    }
+
+                    let Some(needed) = pod_needed.get(target_pod).and_then(Option::as_ref) else {
+                        grant_ok = false;
+                        continue;
+                    };
+
+                    let restore_key = target.clone();
                     let was_pending_restore = self
                         .label_sweep
                         .lock()
@@ -2837,16 +4039,16 @@ impl BrokerService {
                         .pending_restore
                         .contains(&restore_key);
 
-                    let key_ok = if needed.contains(&key) {
+                    let key_ok = if needed.contains(key) {
                         if was_pending_restore {
                             match self
                                 .cfg
                                 .pod_labeler
                                 .apply_access_label(
                                     namespace,
-                                    &pod,
-                                    Some(pod_name),
-                                    &key,
+                                    target_pod,
+                                    Some(pod_name.as_str()),
+                                    key,
                                     "granted",
                                 )
                                 .await
@@ -2883,26 +4085,32 @@ impl BrokerService {
                         let result = self
                             .cfg
                             .pod_labeler
-                            .remove_access_label(namespace, &pod, Some(pod_name), &key)
+                            .remove_access_label(
+                                namespace,
+                                target_pod,
+                                Some(pod_name.as_str()),
+                                key,
+                            )
                             .await;
                         match result {
                             Ok(()) => {
                                 removed += 1;
                                 self.metrics.record_label_sweep_removed(1);
                                 // A grant can start between the read and the removal. Read again,
-                                // refresh `needed`, and put the label back when a grant needs it.
-                                match self.active_label_keys(&pod, self.now()).await {
+                                // refresh `pod_needed`, and put the label back when a grant needs it.
+                                match self.active_label_keys(target_pod, self.now()).await {
                                     Ok(now_needed) => {
-                                        needed = now_needed;
-                                        if needed.contains(&key) {
+                                        let needs_restore = now_needed.contains(key);
+                                        pod_needed.insert(target_pod.clone(), Some(now_needed));
+                                        if needs_restore {
                                             match self
                                                 .cfg
                                                 .pod_labeler
                                                 .apply_access_label(
                                                     namespace,
-                                                    &pod,
-                                                    Some(pod_name),
-                                                    &key,
+                                                    target_pod,
+                                                    Some(pod_name.as_str()),
+                                                    key,
                                                     "granted",
                                                 )
                                                 .await
@@ -2955,7 +4163,7 @@ impl BrokerService {
                             }
                         }
                     };
-                    key_outcomes.insert(target, key_ok);
+                    target_outcomes.insert(target, key_ok);
                     if !key_ok {
                         grant_ok = false;
                     }
@@ -3069,7 +4277,9 @@ impl BrokerService {
         self.metrics
             .set_spool_quarantined(self.spool.quarantined_total());
         Ok(pending?.iter().any(|(_, item)| {
-            item.pod == pod && item.session.as_deref().is_none_or(|s| s == session)
+            !item.record_only
+                && item.pod == pod
+                && item.session.as_deref().is_none_or(|s| s == session)
         }))
     }
 
@@ -3140,10 +4350,36 @@ impl BrokerService {
                 nodes: req.nodes.clone(),
                 reason: reason.clone(),
                 created_at: now,
+                record_only: false,
             };
             self.spool.enqueue(&item)?;
             let _ = self.revoke_tx.send(item);
             first_id.get_or_insert(tombstone_id);
+        }
+        // Emit pod-wide tombstones for any recorded child pods of the revoked grants so active
+        // child SSH sessions terminate immediately even while the store is unreachable.
+        // `record_only: true` guarantees flushing never revokes unrelated grants owned directly
+        // by `child_pod`.
+        let mut seen_child_pods = BTreeSet::new();
+        for g in &selected {
+            for child_pod in &g.child_pods {
+                if !seen_child_pods.insert((g.grant_id.clone(), child_pod.clone())) {
+                    continue;
+                }
+                let item = SpooledRevocation {
+                    tombstone_id: format!("grant:{}:child-pod:{child_pod}", g.grant_id),
+                    serial: None,
+                    grant_id: g.grant_id.clone(),
+                    pod: child_pod.clone(),
+                    session: None,
+                    nodes: req.nodes.clone(),
+                    reason: reason.clone(),
+                    created_at: now,
+                    record_only: true,
+                };
+                self.spool.enqueue(&item)?;
+                let _ = self.revoke_tx.send(item);
+            }
         }
         let tombstone_id = first_id.unwrap_or_else(RevokeSpool::new_tombstone_id);
         let revoked_ids: BTreeSet<String> = selected.iter().map(|g| g.grant_id.clone()).collect();
@@ -3470,6 +4706,20 @@ impl BrokerService {
                 Vec::new()
             }
         };
+        // Populate the derived SSH principal for stored child-pod tombstones so nodes
+        // terminate active child SSH sessions immediately.
+        for rec in &mut records {
+            if rec.serial.is_none()
+                && rec.user.is_none()
+                && !rec.pod.is_empty()
+                && rec
+                    .tombstone_id
+                    .as_deref()
+                    .is_some_and(|tid| tid.starts_with("grant:") && tid.contains(":child-pod:"))
+            {
+                rec.user = Some(derive_principal(&rec.pod));
+            }
+        }
 
         // Include any locally spooled tombstones not yet flushed to PostgreSQL
         // so the local node applies revocations even while PostgreSQL is down.
@@ -3611,6 +4861,211 @@ fn generate_grant_id() -> String {
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     format!("grt-{}", hex::encode(bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopedGrantMeta {
+    scope: GrantScope,
+    owner_thread_id: String,
+    target_threads: Vec<String>,
+}
+
+impl ScopedGrantMeta {
+    fn authorizes(&self, lineage: &ThreadLineage) -> bool {
+        match self.scope {
+            GrantScope::Thread => lineage.thread_id == self.owner_thread_id,
+            GrantScope::ThreadAndChildren => lineage.matches_ancestor(&self.owner_thread_id),
+            GrantScope::ThreadToThread => self
+                .target_threads
+                .iter()
+                .any(|target| target == &lineage.thread_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildPodEntry {
+    pod: String,
+    principal: String,
+    thread_id: String,
+    namespace: Option<String>,
+    pod_name: Option<String>,
+}
+
+fn apply_scope_metadata(meta: &mut serde_json::Value, scoped: &ScopedGrantMeta) {
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    obj.insert("grant_scope".to_owned(), json!(scoped.scope.as_str()));
+    obj.insert(
+        "owner_thread_id".to_owned(),
+        json!(scoped.owner_thread_id.as_str()),
+    );
+    if scoped.scope == GrantScope::ThreadToThread {
+        obj.insert("target_threads".to_owned(), json!(scoped.target_threads));
+    }
+}
+
+fn parse_scope_metadata(meta: &serde_json::Value) -> Option<ScopedGrantMeta> {
+    let scope_raw = meta.get("grant_scope")?.as_str()?;
+    let scope = match scope_raw {
+        "thread" => GrantScope::Thread,
+        "thread_and_children" => GrantScope::ThreadAndChildren,
+        "thread_to_thread" => GrantScope::ThreadToThread,
+        _ => return None,
+    };
+    let owner_thread_id = meta
+        .get("owner_thread_id")
+        .and_then(serde_json::Value::as_str)?
+        .to_owned();
+    if owner_thread_id.is_empty() {
+        return None;
+    }
+    let target_threads = match scope {
+        GrantScope::ThreadToThread => {
+            let arr = meta
+                .get("target_threads")
+                .and_then(serde_json::Value::as_array)?;
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                out.push(s.to_owned());
+            }
+            if out.is_empty() {
+                return None;
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
+    Some(ScopedGrantMeta {
+        scope,
+        owner_thread_id,
+        target_threads,
+    })
+}
+
+fn record_child_pod(
+    meta: &mut serde_json::Value,
+    entry: &ChildPodEntry,
+) -> Result<(), BrokerError> {
+    let obj = meta
+        .as_object_mut()
+        .ok_or_else(|| BrokerError::Store("grant metadata is not a JSON object".to_owned()))?;
+    let list = obj
+        .entry("child_pods".to_owned())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let arr = list.as_array_mut().ok_or_else(|| {
+        BrokerError::Store("grant metadata child_pods is not an array".to_owned())
+    })?;
+    let already_present = arr.iter().any(|item| {
+        item.as_str() == Some(entry.pod.as_str())
+            || item
+                .get("pod")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|p| p == entry.pod)
+    });
+    if already_present {
+        return Ok(());
+    }
+    if arr.len() >= MAX_CHILD_PODS_PER_GRANT {
+        return Err(BrokerError::GrantError(format!(
+            "scoped grant child pod limit ({MAX_CHILD_PODS_PER_GRANT}) reached"
+        )));
+    }
+    let mut item = json!({
+        "pod": entry.pod,
+        "principal": entry.principal,
+        "thread_id": entry.thread_id,
+    });
+    if let Some(ref ns) = entry.namespace {
+        item["namespace"] = json!(ns);
+    }
+    if let Some(ref name) = entry.pod_name {
+        item["pod_name"] = json!(name);
+    }
+    arr.push(item);
+    Ok(())
+}
+
+fn record_approval_token(meta: &mut serde_json::Value, raw_token: &str) {
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    let list = obj
+        .entry("approval_tokens".to_owned())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(arr) = list.as_array_mut() else {
+        return;
+    };
+    if !arr.iter().any(|v| v.as_str() == Some(raw_token)) {
+        arr.push(serde_json::Value::String(raw_token.to_owned()));
+    }
+}
+
+fn extract_approval_tokens(meta: &serde_json::Value) -> Vec<String> {
+    let Some(arr) = meta
+        .get("approval_tokens")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect()
+}
+
+fn extract_child_pods(meta: &serde_json::Value) -> Vec<ChildPodEntry> {
+    let Some(arr) = meta.get("child_pods").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(pod) = item.as_str().filter(|s| !s.is_empty()) {
+            out.push(ChildPodEntry {
+                pod: pod.to_owned(),
+                principal: derive_principal(pod),
+                thread_id: String::new(),
+                namespace: None,
+                pod_name: None,
+            });
+            continue;
+        }
+        if let Some(pod) = item
+            .get("pod")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let principal = item
+                .get("principal")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| derive_principal(pod), str::to_owned);
+            let thread_id = item
+                .get("thread_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let namespace = item
+                .get("namespace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let pod_name = item
+                .get("pod_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            out.push(ChildPodEntry {
+                pod: pod.to_owned(),
+                principal,
+                thread_id,
+                namespace,
+                pod_name,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]

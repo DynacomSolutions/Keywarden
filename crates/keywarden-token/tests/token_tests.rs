@@ -1,6 +1,6 @@
 use keywarden_token::{
     format_utc_rfc3339, parse_utc_rfc3339, sign_raw_for_vectors, sign_token, signing_key_from_hex,
-    spend_or_err, verify_token, GwsScope, InMemoryNonceStore, NonceStore, SpendOutcome,
+    spend_or_err, verify_token, GrantScope, GwsScope, InMemoryNonceStore, NonceStore, SpendOutcome,
     TokenClaims, TokenError, TokenKind, TrustedKey, TrustedKeyRing, VerifyOptions,
     SUPPORTED_VERSION,
 };
@@ -53,6 +53,9 @@ fn valid_ssh_claims() -> TokenClaims {
         aws_account_id: None,
         aws_role: None,
         aws_region: None,
+        grant_scope: None,
+        thread_id: None,
+        target_threads: None,
     }
 }
 
@@ -459,5 +462,212 @@ fn single_use_nonce_spend_and_cancel_semantics() {
         spend_or_err(&mut store, "jti-00000000000000000002", "grant-3", now)
             .expect_err("cancelled rejected"),
         TokenError::Cancelled
+    );
+}
+
+#[test]
+fn grant_scope_claim_validation_and_backwards_compatibility() {
+    let (sk, ring) = keyring_with_primary();
+    let opts = VerifyOptions::new("prod-cluster", base_time() + Duration::seconds(5));
+
+    // Backwards compatibility: default claims omit grant_scope, thread_id, and target_threads.
+    let legacy = valid_ssh_claims();
+    let legacy_json = serde_json::to_value(&legacy).expect("serialize legacy");
+    assert!(legacy_json.get("grant_scope").is_none());
+    assert!(legacy_json.get("thread_id").is_none());
+    assert!(legacy_json.get("target_threads").is_none());
+    let decoded_legacy: TokenClaims = serde_json::from_value(legacy_json).expect("decode legacy");
+    assert_eq!(decoded_legacy.grant_scope, None);
+    assert_eq!(decoded_legacy.thread_id, None);
+    assert_eq!(decoded_legacy.target_threads, None);
+
+    // Valid: explicit thread scope without thread_id.
+    let mut thread_no_id = valid_ssh_claims();
+    thread_no_id.grant_scope = Some(GrantScope::Thread);
+    let tok = sign_token(&sk, "approval-2026-12", &thread_no_id).expect("sign thread no id");
+    let verified = verify_token(&tok, &ring, &opts).expect("verify thread no id");
+    assert_eq!(verified.claims.grant_scope, Some(GrantScope::Thread));
+    assert_eq!(verified.claims.thread_id, None);
+
+    // Valid: explicit thread scope with valid thread_id.
+    let mut thread_with_id = valid_ssh_claims();
+    thread_with_id.grant_scope = Some(GrantScope::Thread);
+    thread_with_id.thread_id = Some("thread-alpha-01".to_owned());
+    let tok = sign_token(&sk, "approval-2026-12", &thread_with_id).expect("sign thread with id");
+    let verified = verify_token(&tok, &ring, &opts).expect("verify thread with id");
+    assert_eq!(
+        verified.claims.thread_id.as_deref(),
+        Some("thread-alpha-01")
+    );
+
+    // Valid: None scope with valid thread_id.
+    let mut none_with_id = valid_ssh_claims();
+    none_with_id.thread_id = Some("t".repeat(128));
+    let tok = sign_token(&sk, "approval-2026-12", &none_with_id).expect("sign 128-char thread_id");
+    verify_token(&tok, &ring, &opts).expect("verify 128-char thread_id");
+
+    // Valid: thread_and_children with thread_id.
+    let mut children = valid_ssh_claims();
+    children.grant_scope = Some(GrantScope::ThreadAndChildren);
+    children.thread_id = Some("thread-parent-1".to_owned());
+    let tok = sign_token(&sk, "approval-2026-12", &children).expect("sign thread_and_children");
+    let verified = verify_token(&tok, &ring, &opts).expect("verify thread_and_children");
+    assert_eq!(
+        verified.claims.grant_scope,
+        Some(GrantScope::ThreadAndChildren)
+    );
+    assert_eq!(
+        verified.claims.thread_id.as_deref(),
+        Some("thread-parent-1")
+    );
+
+    // Valid: thread_to_thread with 1..=16 unique target_threads.
+    let mut t2t = valid_ssh_claims();
+    t2t.grant_scope = Some(GrantScope::ThreadToThread);
+    t2t.thread_id = Some("thread-source-1".to_owned());
+    t2t.target_threads = Some((1..=16).map(|i| format!("thread-target-{i}")).collect());
+    let tok = sign_token(&sk, "approval-2026-12", &t2t).expect("sign thread_to_thread");
+    let verified = verify_token(&tok, &ring, &opts).expect("verify thread_to_thread");
+    assert_eq!(
+        verified.claims.grant_scope,
+        Some(GrantScope::ThreadToThread)
+    );
+    assert_eq!(
+        verified.claims.target_threads.as_ref().map(Vec::len),
+        Some(16)
+    );
+
+    // Invalid: target_threads on None or Thread scope.
+    for scope in [None, Some(GrantScope::Thread)] {
+        let mut bad = valid_ssh_claims();
+        bad.grant_scope = scope;
+        bad.thread_id = Some("thread-1".to_owned());
+        bad.target_threads = Some(vec!["thread-2".to_owned()]);
+        assert_eq!(
+            sign_token(&sk, "approval-2026-12", &bad)
+                .expect_err("target_threads rejected on thread scope")
+                .code(),
+            "invalid_claim"
+        );
+    }
+
+    // Invalid: bad thread_id values (empty, whitespace, untrimmed, >128, non-ASCII).
+    let too_long = "a".repeat(129);
+    for bad_tid in [
+        "",
+        " ",
+        " leading",
+        "trailing ",
+        "has space",
+        "has\ttab",
+        "non-ascii-\u{00e9}",
+        too_long.as_str(),
+    ] {
+        let mut bad = valid_ssh_claims();
+        bad.grant_scope = Some(GrantScope::Thread);
+        bad.thread_id = Some(bad_tid.to_owned());
+        assert_eq!(
+            sign_token(&sk, "approval-2026-12", &bad)
+                .expect_err("invalid thread_id")
+                .code(),
+            "invalid_claim"
+        );
+    }
+
+    // Invalid: thread_and_children missing thread_id or carrying target_threads.
+    let mut missing_tid = valid_ssh_claims();
+    missing_tid.grant_scope = Some(GrantScope::ThreadAndChildren);
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &missing_tid)
+            .expect_err("missing thread_id")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut children_with_targets = valid_ssh_claims();
+    children_with_targets.grant_scope = Some(GrantScope::ThreadAndChildren);
+    children_with_targets.thread_id = Some("thread-parent".to_owned());
+    children_with_targets.target_threads = Some(vec!["thread-child".to_owned()]);
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &children_with_targets)
+            .expect_err("target_threads on thread_and_children")
+            .code(),
+        "invalid_claim"
+    );
+
+    // Invalid: thread_to_thread missing thread_id, missing/empty/over-limit/duplicate/wildcard target_threads.
+    let mut t2t_no_tid = valid_ssh_claims();
+    t2t_no_tid.grant_scope = Some(GrantScope::ThreadToThread);
+    t2t_no_tid.target_threads = Some(vec!["thread-b".to_owned()]);
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &t2t_no_tid)
+            .expect_err("t2t missing thread_id")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut t2t_no_targets = valid_ssh_claims();
+    t2t_no_targets.grant_scope = Some(GrantScope::ThreadToThread);
+    t2t_no_targets.thread_id = Some("thread-a".to_owned());
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &t2t_no_targets)
+            .expect_err("t2t missing target_threads")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut t2t_empty = t2t_no_targets.clone();
+    t2t_empty.target_threads = Some(Vec::new());
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &t2t_empty)
+            .expect_err("t2t empty target_threads")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut t2t_too_many = t2t_no_targets.clone();
+    t2t_too_many.target_threads = Some((1..=17).map(|i| format!("thread-{i}")).collect());
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &t2t_too_many)
+            .expect_err("t2t >16 target_threads")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut t2t_dup = t2t_no_targets.clone();
+    t2t_dup.target_threads = Some(vec!["thread-b".to_owned(), "thread-b".to_owned()]);
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &t2t_dup)
+            .expect_err("t2t duplicate target_threads")
+            .code(),
+        "invalid_claim"
+    );
+
+    for wildcard in ["*", "thread-*", "thread-?", "?"] {
+        let mut t2t_wild = t2t_no_targets.clone();
+        t2t_wild.target_threads = Some(vec![wildcard.to_owned()]);
+        assert_eq!(
+            sign_token(&sk, "approval-2026-12", &t2t_wild)
+                .expect_err("wildcard target rejected")
+                .code(),
+            "invalid_claim"
+        );
+    }
+
+    // Verify wire rejection when an invalid scope payload is raw-signed.
+    let mut raw_bad = valid_ssh_claims();
+    raw_bad.grant_scope = Some(GrantScope::ThreadToThread);
+    raw_bad.thread_id = Some("thread-a".to_owned());
+    raw_bad.target_threads = Some(vec!["thread-*".to_owned()]);
+    let raw_tok = sign_raw_for_vectors(
+        &sk,
+        &serde_json::to_vec(&raw_bad).expect("json"),
+        br#"{"kid":"approval-2026-12"}"#,
+    );
+    assert_eq!(
+        verify_token(&raw_tok, &ring, &opts)
+            .expect_err("raw signed wildcard rejected on verify")
+            .code(),
+        "invalid_claim"
     );
 }
