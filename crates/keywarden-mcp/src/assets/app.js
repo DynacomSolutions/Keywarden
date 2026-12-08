@@ -195,12 +195,16 @@
                   .map(function (item) { return item.trim(); })
                   .filter(function (item) { return item.length > 0; })
               : [];
-            await postJson("/api/requests/" + encodeURIComponent(card.request_id) + "/approve", {
+            const payload = {
               approver: "owner",
               minutes: Number.isFinite(mins) ? mins : card.duration_cap_minutes,
               grant_scope: selectedScope,
               target_threads: targetThreads
-            });
+            };
+            if (card.thread_id) {
+              payload.thread_id = card.thread_id;
+            }
+            await postJson("/api/requests/" + encodeURIComponent(card.request_id) + "/approve", payload);
             showBanner("Approved " + card.request_id + ".");
             await loadCards();
           } catch (err) {

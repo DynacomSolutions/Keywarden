@@ -1023,7 +1023,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_THREAD_ID_LEN,
-                        "description": "Optional owning thread identifier (required for thread_and_children)."
+                        "description": "Optional owning thread identifier (required for thread_and_children and thread_to_thread)."
                     },
                     "target_threads": {
                         "type": "array",

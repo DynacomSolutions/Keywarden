@@ -416,9 +416,39 @@ fn handle_post_action(
                 );
             }
         };
+        let pending = match broker.get_pending(&id) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                metrics.record_web_card_action("approve", "error");
+                return (
+                    route_label,
+                    broker_error_response(&BrokerError::NotFound(format!(
+                        "request '{id}' not found"
+                    ))),
+                );
+            }
+            Err(err) => {
+                metrics.record_web_card_action("approve", "error");
+                return (route_label, broker_error_response(&err));
+            }
+        };
+        if let (Some(existing), Some(supplied)) =
+            (pending.thread_id.as_deref(), body.thread_id.as_deref())
+        {
+            if existing != supplied {
+                metrics.record_web_card_action("approve", "error");
+                return (
+                    route_label,
+                    broker_error_response(&BrokerError::InvalidRequest(
+                        "approval thread_id does not match pending request thread_id".to_owned(),
+                    )),
+                );
+            }
+        }
+        let effective_thread_id = body.thread_id.or(pending.thread_id);
         if let Err(err) = validate_grant_scope(
             body.grant_scope,
-            body.thread_id.as_deref(),
+            effective_thread_id.as_deref(),
             &body.target_threads,
         ) {
             metrics.record_web_card_action("approve", "error");
@@ -429,7 +459,7 @@ fn handle_post_action(
             approver: body.approver.unwrap_or_else(|| "owner".to_owned()),
             minutes: body.minutes,
             grant_scope: body.grant_scope,
-            thread_id: body.thread_id,
+            thread_id: effective_thread_id,
             target_threads: body.target_threads,
         };
         return match broker.approve_pending(&approve_req) {

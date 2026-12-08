@@ -1616,13 +1616,35 @@ fn web_approval_grant_scope_selection_and_validation() {
     );
     assert_eq!(status, 400);
 
-    // 5. Reject thread_and_children when thread_id is missing on both pending request and approval.
+    // 5. Reject thread_and_children and thread_to_thread when thread_id is missing on both pending request and approval.
     let (status, _, _) = send_http(
         addr,
         "POST",
         "/api/approvals/req-0003/approve",
         &[("Origin", &same_origin)],
         Some(r#"{"approver":"owner","grant_scope":"thread_and_children"}"#),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/approvals/req-0003/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#,
+        ),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0003/approve",
+        &[("Origin", &same_origin)],
+        Some(
+            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#,
+        ),
     );
     assert_eq!(status, 400);
 
@@ -1829,7 +1851,23 @@ fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
                     "minutes": 10,
                     "reason": "Wildcard rejected",
                     "grant_scope": "thread_to_thread",
+                    "thread_id": "thread-root-3",
                     "target_threads": ["thread-*"]
+                }
+            }
+        }),
+        // Invalid: thread_to_thread without thread_id
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "keywarden_request",
+                "arguments": {
+                    "kind": "ssh",
+                    "nodes": ["node-a"],
+                    "minutes": 10,
+                    "reason": "Missing thread_id for thread_to_thread",
+                    "grant_scope": "thread_to_thread",
+                    "target_threads": ["thread-worker-a"]
                 }
             }
         }),
@@ -1850,7 +1888,7 @@ fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid JSON"))
         .collect();
-    assert_eq!(responses.len(), 6);
+    assert_eq!(responses.len(), 7);
 
     // 1. keywarden_request schema advertises grant_scope, thread_id, and target_threads.
     let req_tool = responses[0]["result"]["tools"]
@@ -1905,9 +1943,10 @@ fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
         json!(["thread-worker-a"])
     );
 
-    // 5 & 6. Invalid scope inputs return tool errors.
+    // 5, 6 & 7. Invalid scope inputs return tool errors.
     assert_eq!(responses[4]["result"]["isError"], true);
     assert_eq!(responses[5]["result"]["isError"], true);
+    assert_eq!(responses[6]["result"]["isError"], true);
 
     // Backwards compatibility: legacy JSON payloads without scope fields deserialize cleanly.
     let legacy_pending: PendingRequest = serde_json::from_value(json!({
