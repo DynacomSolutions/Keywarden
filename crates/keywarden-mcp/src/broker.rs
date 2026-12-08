@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use keywarden_token::{format_utc_rfc3339, parse_utc_rfc3339, GwsScope, DEFAULT_MAX_GRANT_MINUTES};
+pub use keywarden_token::GrantScope;
+use keywarden_token::{
+    format_utc_rfc3339, is_valid_thread_id, parse_utc_rfc3339, GwsScope, DEFAULT_MAX_GRANT_MINUTES,
+    MAX_TARGET_THREADS,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -170,6 +174,15 @@ pub struct AccessRequest {
     /// Optional OpenSSH Ed25519 public key for `ssh` requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_public_key: Option<String>,
+    /// Requested grant reuse scope across threads (defaults to `thread`).
+    #[serde(default)]
+    pub grant_scope: GrantScope,
+    /// Optional owning thread identifier (required for `thread_and_children`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Explicit target thread IDs for `thread_to_thread` grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_threads: Vec<String>,
 }
 
 impl AccessRequest {
@@ -217,6 +230,16 @@ impl AccessRequest {
                     "ssh_public_key must be non-empty and trimmed when set".to_owned(),
                 ));
             }
+        }
+        validate_grant_scope(
+            self.grant_scope,
+            self.thread_id.as_deref(),
+            &self.target_threads,
+        )?;
+        if self.grant_scope == GrantScope::ThreadAndChildren && self.thread_id.is_none() {
+            return Err(BrokerError::InvalidRequest(
+                "thread_and_children grant_scope requires thread_id".to_owned(),
+            ));
         }
 
         match self.kind {
@@ -376,6 +399,12 @@ pub struct ActiveGrant {
     pub remaining_seconds: u64,
     pub issuer: String,
     pub approver: String,
+    #[serde(default)]
+    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_threads: Vec<String>,
 }
 
 /// Broker status snapshot for a calling pod or session.
@@ -404,6 +433,12 @@ pub struct PendingRequest {
     pub approver: Option<String>,
     pub created_at: String,
     pub expires_at: String,
+    #[serde(default)]
+    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_threads: Vec<String>,
 }
 
 /// Outcome of calling `request_access` on the broker.
@@ -475,6 +510,12 @@ pub struct ApprovePendingRequest {
     pub approver: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minutes: Option<u32>,
+    #[serde(default)]
+    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_threads: Vec<String>,
 }
 
 /// Owner denial decision sent to the broker bridge.
@@ -1288,6 +1329,9 @@ impl InMemoryBrokerClient {
             remaining_seconds,
             issuer: params.issuer,
             approver: params.approver,
+            grant_scope: params.grant_scope,
+            thread_id: params.thread_id,
+            target_threads: params.target_threads,
         };
         state.grants.push(grant.clone());
         Ok(grant)
@@ -1302,6 +1346,9 @@ struct MintGrantParams {
     minutes: u32,
     issuer: String,
     approver: String,
+    grant_scope: GrantScope,
+    thread_id: Option<String>,
+    target_threads: Vec<String>,
 }
 
 impl BrokerClient for InMemoryBrokerClient {
@@ -1347,6 +1394,9 @@ impl BrokerClient for InMemoryBrokerClient {
                     minutes: req.minutes,
                     issuer,
                     approver,
+                    grant_scope: req.grant_scope,
+                    thread_id: req.thread_id.clone(),
+                    target_threads: req.target_threads.clone(),
                 },
             )?;
             let status = Self::build_status(&guard, Some(&session));
@@ -1374,6 +1424,9 @@ impl BrokerClient for InMemoryBrokerClient {
             approver: None,
             created_at,
             expires_at,
+            grant_scope: req.grant_scope,
+            thread_id: req.thread_id.clone(),
+            target_threads: req.target_threads.clone(),
         };
         guard.pending.push(pending.clone());
         Ok(AccessRequestOutcome::Pending { request: pending })
@@ -1484,6 +1537,26 @@ impl BrokerClient for InMemoryBrokerClient {
             )));
         }
 
+        if let (Some(existing), Some(supplied)) = (
+            guard.pending[pos].thread_id.as_deref(),
+            req.thread_id.as_deref(),
+        ) {
+            if existing != supplied {
+                return Err(BrokerError::InvalidRequest(
+                    "approval thread_id does not match pending request thread_id".to_owned(),
+                ));
+            }
+        }
+        let effective_thread_id = req
+            .thread_id
+            .clone()
+            .or_else(|| guard.pending[pos].thread_id.clone());
+        if req.grant_scope == GrantScope::ThreadAndChildren && effective_thread_id.is_none() {
+            return Err(BrokerError::InvalidRequest(
+                "thread_and_children grant_scope requires thread_id".to_owned(),
+            ));
+        }
+
         let minutes = req
             .minutes
             .unwrap_or(guard.pending[pos].duration_cap_minutes)
@@ -1491,6 +1564,9 @@ impl BrokerClient for InMemoryBrokerClient {
         guard.pending[pos].duration_cap_minutes = minutes;
         guard.pending[pos].status = ApprovalStatus::Approved;
         guard.pending[pos].approver = Some(req.approver.clone());
+        guard.pending[pos].grant_scope = req.grant_scope;
+        guard.pending[pos].thread_id = effective_thread_id.clone();
+        guard.pending[pos].target_threads = req.target_threads.clone();
         let updated = guard.pending[pos].clone();
 
         let grant = Self::mint_grant(
@@ -1503,6 +1579,9 @@ impl BrokerClient for InMemoryBrokerClient {
                 minutes,
                 issuer: "approval-card".to_owned(),
                 approver: req.approver.clone(),
+                grant_scope: req.grant_scope,
+                thread_id: effective_thread_id,
+                target_threads: req.target_threads.clone(),
             },
         )?;
 
@@ -1585,6 +1664,9 @@ impl BrokerClient for InMemoryBrokerClient {
                 minutes,
                 issuer: "broker".to_owned(),
                 approver: "auto".to_owned(),
+                grant_scope: GrantScope::Thread,
+                thread_id: None,
+                target_threads: Vec::new(),
             },
         )?;
         Ok(MetricsScrapeResult {
@@ -1633,6 +1715,9 @@ impl BrokerClient for InMemoryBrokerClient {
                 minutes: 15,
                 issuer: "approval-service".to_owned(),
                 approver: "owner".to_owned(),
+                grant_scope: GrantScope::Thread,
+                thread_id: None,
+                target_threads: Vec::new(),
             },
         )?;
         Ok(DbReadResult {
@@ -1916,6 +2001,57 @@ fn validate_nodes(nodes: &[String]) -> Result<(), BrokerError> {
     Ok(())
 }
 
+/// Validates `grant_scope`, optional `thread_id`, and `target_threads`.
+pub fn validate_grant_scope(
+    grant_scope: GrantScope,
+    thread_id: Option<&str>,
+    target_threads: &[String],
+) -> Result<(), BrokerError> {
+    if let Some(tid) = thread_id {
+        if !is_valid_thread_id(tid) {
+            return Err(BrokerError::InvalidRequest(
+                "thread_id must be 1..=128 printable ASCII characters without whitespace"
+                    .to_owned(),
+            ));
+        }
+    }
+    match grant_scope {
+        GrantScope::Thread | GrantScope::ThreadAndChildren => {
+            if !target_threads.is_empty() {
+                return Err(BrokerError::InvalidRequest(
+                    "target_threads is only allowed with grant_scope thread_to_thread".to_owned(),
+                ));
+            }
+        }
+        GrantScope::ThreadToThread => {
+            if target_threads.is_empty() || target_threads.len() > MAX_TARGET_THREADS {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "target_threads must contain between 1 and {MAX_TARGET_THREADS} thread IDs"
+                )));
+            }
+            let mut seen = BTreeSet::new();
+            for target in target_threads {
+                if target.contains('*') || target.contains('?') {
+                    return Err(BrokerError::InvalidRequest(
+                        "target_threads must not contain wildcards (* or ?)".to_owned(),
+                    ));
+                }
+                if !is_valid_thread_id(target) {
+                    return Err(BrokerError::InvalidRequest(
+                        "each target thread ID must be 1..=128 printable ASCII characters without whitespace".to_owned(),
+                    ));
+                }
+                if !seen.insert(target.as_str()) {
+                    return Err(BrokerError::InvalidRequest(
+                        "target_threads must contain unique thread IDs".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_approve_request(req: &ApprovePendingRequest) -> Result<(), BrokerError> {
     if !is_non_empty_trimmed(&req.request_id) {
         return Err(BrokerError::InvalidRequest(
@@ -1934,6 +2070,11 @@ fn validate_approve_request(req: &ApprovePendingRequest) -> Result<(), BrokerErr
             )));
         }
     }
+    validate_grant_scope(
+        req.grant_scope,
+        req.thread_id.as_deref(),
+        &req.target_threads,
+    )?;
     Ok(())
 }
 
@@ -1977,5 +2118,68 @@ fn read_bounded_line<R: BufRead>(
         if newline_pos.is_some() {
             return Ok(total);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_grant_scope_enforces_thread_and_target_rules() {
+        assert!(validate_grant_scope(GrantScope::Thread, None, &[]).is_ok());
+        assert!(validate_grant_scope(GrantScope::Thread, Some("thread-1"), &[]).is_ok());
+        assert!(
+            validate_grant_scope(GrantScope::Thread, Some("bad thread"), &[]).is_err(),
+            "whitespace in thread_id must fail"
+        );
+        assert!(
+            validate_grant_scope(GrantScope::Thread, None, &["t-1".to_owned()]).is_err(),
+            "target_threads must be empty for thread scope"
+        );
+        assert!(
+            validate_grant_scope(
+                GrantScope::ThreadAndChildren,
+                Some("thread-root"),
+                &["t-1".to_owned()]
+            )
+            .is_err(),
+            "target_threads must be empty for thread_and_children scope"
+        );
+        assert!(
+            validate_grant_scope(GrantScope::ThreadAndChildren, Some("thread-root"), &[]).is_ok()
+        );
+
+        let max_valid: Vec<String> = (0..MAX_TARGET_THREADS)
+            .map(|i| format!("thread-{i}"))
+            .collect();
+        assert!(validate_grant_scope(GrantScope::ThreadToThread, None, &max_valid).is_ok());
+
+        let too_many: Vec<String> = (0..=MAX_TARGET_THREADS)
+            .map(|i| format!("thread-{i}"))
+            .collect();
+        assert!(validate_grant_scope(GrantScope::ThreadToThread, None, &too_many).is_err());
+
+        assert!(validate_grant_scope(GrantScope::ThreadToThread, None, &[]).is_err());
+        assert!(
+            validate_grant_scope(GrantScope::ThreadToThread, None, &["thread-*".to_owned()])
+                .is_err()
+        );
+        assert!(
+            validate_grant_scope(GrantScope::ThreadToThread, None, &["thread-?".to_owned()])
+                .is_err()
+        );
+        assert!(validate_grant_scope(
+            GrantScope::ThreadToThread,
+            None,
+            &["thread-1".to_owned(), "thread-1".to_owned()]
+        )
+        .is_err());
+        let too_long = "a".repeat(129);
+        assert!(validate_grant_scope(GrantScope::ThreadToThread, None, &[too_long]).is_err());
+        assert!(
+            validate_grant_scope(GrantScope::ThreadToThread, None, &["has space".to_owned()])
+                .is_err()
+        );
     }
 }

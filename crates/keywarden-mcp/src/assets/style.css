@@ -148,13 +148,27 @@ body {
   margin-top: 4px;
 }
 
-.duration-input {
-  width: 78px;
+.duration-input,
+.scope-select,
+.target-threads-input {
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
+  font-size: 0.88rem;
+}
+
+.duration-input {
+  width: 78px;
+}
+
+.scope-select {
+  min-width: 190px;
+}
+
+.target-threads-input {
+  min-width: 210px;
 }
 
 .btn {

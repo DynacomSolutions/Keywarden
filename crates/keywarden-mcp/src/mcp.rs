@@ -4,7 +4,9 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
-use keywarden_token::{GwsScope, DEFAULT_MAX_GRANT_MINUTES};
+use keywarden_token::{
+    GrantScope, GwsScope, DEFAULT_MAX_GRANT_MINUTES, MAX_TARGET_THREADS, MAX_THREAD_ID_LEN,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -96,6 +98,12 @@ struct KeywardenRequestArgs {
     approval_token: Option<String>,
     #[serde(default)]
     ssh_public_key: Option<String>,
+    #[serde(default)]
+    grant_scope: GrantScope,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    target_threads: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -369,6 +377,9 @@ impl McpServer {
             reason: parsed.reason,
             approval_token: parsed.approval_token,
             ssh_public_key: parsed.ssh_public_key,
+            grant_scope: parsed.grant_scope,
+            thread_id: parsed.thread_id,
+            target_threads: parsed.target_threads,
         };
 
         match self.broker.request_access(&request) {
@@ -1001,6 +1012,29 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Optional OpenSSH Ed25519 public key for ssh requests."
+                    },
+                    "grant_scope": {
+                        "type": "string",
+                        "enum": ["thread", "thread_and_children", "thread_to_thread"],
+                        "default": "thread",
+                        "description": "Requested grant reuse scope across threads (defaults to thread)."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_THREAD_ID_LEN,
+                        "description": "Optional owning thread identifier (required for thread_and_children)."
+                    },
+                    "target_threads": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_THREAD_ID_LEN
+                        },
+                        "maxItems": MAX_TARGET_THREADS,
+                        "uniqueItems": true,
+                        "description": "Explicit target thread IDs (1..=16 non-wildcard IDs required for thread_to_thread; must be empty otherwise)."
                     }
                 }
             }
