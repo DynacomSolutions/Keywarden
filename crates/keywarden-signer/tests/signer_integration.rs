@@ -201,6 +201,9 @@ impl TestHarness {
             aws_account_id: None,
             aws_role: None,
             aws_region: None,
+            grant_scope: None,
+            thread_id: None,
+            target_threads: None,
         };
         sign_token(sk, kid, &claims).expect("sign token")
     }
@@ -219,6 +222,9 @@ impl TestHarness {
             minutes,
             token,
             attestations,
+            delegated_from_pod: None,
+            delegated_from_session: None,
+            delegated_thread_id: None,
         }
     }
 }
@@ -516,6 +522,9 @@ fn rollout_state_persistence_and_concurrent_flock_race() {
                 aws_account_id: None,
                 aws_role: None,
                 aws_region: None,
+                grant_scope: None,
+                thread_id: None,
+                target_threads: None,
             },
         )
         .expect("race token")

@@ -39,6 +39,7 @@ fn test_peer(pod_uid: &str, namespace: &str) -> PeerIdentity {
         pod_uid: pod_uid.to_owned(),
         namespace: Some(namespace.to_owned()),
         pod_name: Some("worker-0".to_owned()),
+        lineage: None,
     }
 }
 
@@ -73,6 +74,9 @@ fn make_secret_token(
         aws_account_id: None,
         aws_role: None,
         aws_region: None,
+        grant_scope: None,
+        thread_id: None,
+        target_threads: None,
     };
     sign_token(signing_key, "k1", &claims).expect("sign cloudwarden-secret token")
 }

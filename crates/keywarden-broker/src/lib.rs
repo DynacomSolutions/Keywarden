@@ -8,6 +8,7 @@ pub mod http;
 pub mod identity;
 pub mod metrics;
 pub mod pod_labeler;
+pub mod pod_lineage;
 pub mod rpc;
 pub mod sa_verifier;
 pub mod secrets_gate_client;
@@ -23,13 +24,19 @@ pub use error::BrokerError;
 pub use gws_gate_client::{GwsGateClient, GwsGateTransport};
 pub use http::MetricsHttpServer;
 pub use identity::{
-    parse_pod_uid_from_cgroup, LinuxPeerIdentityResolver, PeerCredentials, PeerIdentity,
-    PeerIdentityResolver, ServiceAccountClaims, ServiceAccountVerifier, StaticPeerIdentityResolver,
+    parse_pod_uid_from_cgroup, LinuxPeerIdentityResolver, NoopThreadLineageResolver,
+    PeerCredentials, PeerIdentity, PeerIdentityResolver, ServiceAccountClaims,
+    ServiceAccountVerifier, StaticPeerIdentityResolver, StaticThreadLineageResolver, ThreadLineage,
+    ThreadLineageResolver,
 };
 pub use metrics::BrokerMetrics;
 pub use pod_labeler::{
     KubePodLabeler, KubePodLabelerConfig, LabelOp, NoopPodLabeler, PodLabeler, RecordingPodLabeler,
     DEFAULT_KUBE_LABELER_TIMEOUT,
+};
+pub use pod_lineage::{
+    KubePodLineageConfig, KubePodLineageResolver, ANNOTATION_ANCESTOR_THREAD_IDS,
+    ANNOTATION_PARENT_THREAD_ID, ANNOTATION_ROOT_THREAD_ID, ANNOTATION_THREAD_ID,
 };
 pub use rpc::{
     publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
@@ -58,6 +65,7 @@ pub use store::{
     write_grant_change_stepwise, AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord,
     GrantState, GrantWrite, NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord,
     RevocationRecord, Store, INIT_MIGRATION_SQL, LABEL_SWEEP_INDEX_MIGRATION_SQL, MIGRATIONS_SQL,
+    THREAD_SCOPE_INDEX_MIGRATION_SQL,
 };
 
 pub(crate) mod rfc3339_utc {

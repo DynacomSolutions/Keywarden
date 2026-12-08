@@ -814,6 +814,132 @@ where
         .expect("list_ended_label_grants page 2");
     assert_eq!(page2.len(), 1);
     assert_eq!(page2[0].id, g_at_now.id);
+
+    // 11. `list_active_scoped_grants` returns only active, unexpired grants of the requested kind
+    // carrying `grant_scope` metadata, and concurrent updates preserve both `serials` and `child_pods`.
+    let scope_now = now + Duration::hours(24);
+    let mk_scoped_grant = |suffix: &str,
+                           kind: GrantKind,
+                           state: GrantState,
+                           expires_at: OffsetDateTime,
+                           metadata: serde_json::Value| GrantRecord {
+        id: format!("{prefix}-scoped-{suffix}"),
+        kind,
+        pod: format!("{prefix}-scoped-pod-{suffix}"),
+        session: format!("{prefix}-scoped-sess-{suffix}"),
+        principal: Some("agent-0123456789".to_owned()),
+        key_fingerprint: Some("SHA256:testfp".to_owned()),
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: scope_now - Duration::minutes(1),
+        expires_at,
+        state,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![300],
+        metadata,
+        created_at: scope_now - Duration::minutes(1),
+        updated_at: scope_now - Duration::minutes(1),
+    };
+    let s_active_ssh = mk_scoped_grant(
+        "01-active-ssh",
+        GrantKind::Ssh,
+        GrantState::Active,
+        scope_now + Duration::minutes(30),
+        json!({"grant_scope": "thread_and_children", "owner_thread_id": "t-root"}),
+    );
+    let s_unscoped_ssh = mk_scoped_grant(
+        "02-unscoped-ssh",
+        GrantKind::Ssh,
+        GrantState::Active,
+        scope_now + Duration::minutes(30),
+        json!({"user": "agent-1"}),
+    );
+    let s_expired_ssh = mk_scoped_grant(
+        "03-expired-ssh",
+        GrantKind::Ssh,
+        GrantState::Active,
+        scope_now - Duration::seconds(1),
+        json!({"grant_scope": "thread_and_children", "owner_thread_id": "t-root"}),
+    );
+    let s_revoked_ssh = mk_scoped_grant(
+        "04-revoked-ssh",
+        GrantKind::Ssh,
+        GrantState::Revoked,
+        scope_now + Duration::minutes(30),
+        json!({"grant_scope": "thread_and_children", "owner_thread_id": "t-root"}),
+    );
+    let s_active_db = mk_scoped_grant(
+        "05-active-db",
+        GrantKind::DbRead,
+        GrantState::Active,
+        scope_now + Duration::minutes(30),
+        json!({"grant_scope": "thread_to_thread", "owner_thread_id": "t-root", "target_threads": ["t-peer"]}),
+    );
+    for rec in [
+        &s_active_ssh,
+        &s_unscoped_ssh,
+        &s_expired_ssh,
+        &s_revoked_ssh,
+        &s_active_db,
+    ] {
+        store
+            .insert_grant(rec)
+            .await
+            .expect("insert scoped contract grant");
+    }
+    let scoped_ssh = store
+        .list_active_scoped_grants(GrantKind::Ssh, scope_now)
+        .await
+        .expect("list_active_scoped_grants ssh");
+    let own_ssh: Vec<&str> = scoped_ssh
+        .iter()
+        .filter(|g| g.id.starts_with(&format!("{prefix}-scoped-")))
+        .map(|g| g.id.as_str())
+        .collect();
+    assert_eq!(own_ssh, vec![s_active_ssh.id.as_str()]);
+
+    let scoped_db = store
+        .list_active_scoped_grants(GrantKind::DbRead, scope_now)
+        .await
+        .expect("list_active_scoped_grants db");
+    let own_db: Vec<&str> = scoped_db
+        .iter()
+        .filter(|g| g.id.starts_with(&format!("{prefix}-scoped-")))
+        .map(|g| g.id.as_str())
+        .collect();
+    assert_eq!(own_db, vec![s_active_db.id.as_str()]);
+
+    // Updating the active scoped grant from two copies preserves both serials and child_pods.
+    let mut upd_a = s_active_ssh.clone();
+    upd_a.serials.push(301);
+    upd_a.metadata["child_pods"] = json!([{"pod": "child-pod-1", "principal": "agent-c1"}]);
+    upd_a.updated_at = scope_now;
+    store.update_grant(&upd_a).await.expect("update child 1");
+
+    let mut upd_b = s_active_ssh.clone();
+    upd_b.serials.push(302);
+    upd_b.metadata["child_pods"] = json!([{"pod": "child-pod-2", "principal": "agent-c2"}]);
+    upd_b.updated_at = scope_now + Duration::seconds(1);
+    store.update_grant(&upd_b).await.expect("update child 2");
+
+    let merged = store
+        .list_active_scoped_grants(GrantKind::Ssh, scope_now)
+        .await
+        .expect("list merged scoped grant")
+        .into_iter()
+        .find(|g| g.id == s_active_ssh.id)
+        .expect("merged scoped grant exists");
+    assert_eq!(merged.serials, vec![300, 301, 302]);
+    let child_pods = merged
+        .metadata
+        .get("child_pods")
+        .and_then(serde_json::Value::as_array)
+        .expect("child_pods array");
+    assert_eq!(
+        child_pods.len(),
+        2,
+        "both child pods preserved: {child_pods:?}"
+    );
 }
 
 async fn resign<S: Store + ?Sized>(

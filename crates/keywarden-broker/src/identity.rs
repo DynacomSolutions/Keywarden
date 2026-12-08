@@ -5,10 +5,13 @@
 //! and matches the socket peer after reading the cgroup file to eliminate
 //! PID-reuse TOCTOU races.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 
 use crate::error::BrokerError;
@@ -21,6 +24,30 @@ pub struct PeerCredentials {
     pub gid: u32,
 }
 
+/// Verified thread lineage for a caller pod.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadLineage {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_thread_ids: Vec<String>,
+}
+
+impl ThreadLineage {
+    /// Returns `true` when `ancestor_id` matches this thread, its parent, its root,
+    /// or any entry in `ancestor_thread_ids`.
+    #[must_use]
+    pub fn matches_ancestor(&self, ancestor_id: &str) -> bool {
+        self.thread_id == ancestor_id
+            || self.parent_thread_id.as_deref() == Some(ancestor_id)
+            || self.root_thread_id.as_deref() == Some(ancestor_id)
+            || self.ancestor_thread_ids.iter().any(|id| id == ancestor_id)
+    }
+}
+
 /// Verified caller identity mapped from a Unix socket peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
@@ -30,6 +57,73 @@ pub struct PeerIdentity {
     pub pod_uid: String,
     pub namespace: Option<String>,
     pub pod_name: Option<String>,
+    pub lineage: Option<ThreadLineage>,
+}
+
+/// Asynchronous resolver that fetches and verifies a caller pod's [`ThreadLineage`].
+#[async_trait]
+pub trait ThreadLineageResolver: Send + Sync + fmt::Debug {
+    /// Resolves the verified thread lineage for `peer`, or `Ok(None)` when absent.
+    async fn resolve_lineage(
+        &self,
+        peer: &PeerIdentity,
+    ) -> Result<Option<ThreadLineage>, BrokerError>;
+}
+
+/// No-op [`ThreadLineageResolver`] that always reports no verified lineage.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopThreadLineageResolver;
+
+#[async_trait]
+impl ThreadLineageResolver for NoopThreadLineageResolver {
+    async fn resolve_lineage(
+        &self,
+        _peer: &PeerIdentity,
+    ) -> Result<Option<ThreadLineage>, BrokerError> {
+        Ok(None)
+    }
+}
+
+/// Deterministic in-memory [`ThreadLineageResolver`] keyed by `pod_uid` for tests.
+#[derive(Debug, Default, Clone)]
+pub struct StaticThreadLineageResolver {
+    by_pod: BTreeMap<String, ThreadLineage>,
+}
+
+impl StaticThreadLineageResolver {
+    /// Creates an empty static thread lineage resolver.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a verified [`ThreadLineage`] for `pod_uid`.
+    #[must_use]
+    pub fn with_pod(mut self, pod_uid: impl Into<String>, lineage: ThreadLineage) -> Self {
+        self.by_pod.insert(pod_uid.into(), lineage);
+        self
+    }
+
+    /// Inserts or replaces a verified [`ThreadLineage`] for `pod_uid`.
+    pub fn insert(&mut self, pod_uid: impl Into<String>, lineage: ThreadLineage) {
+        self.by_pod.insert(pod_uid.into(), lineage);
+    }
+
+    /// Wraps this resolver in an [`Arc`].
+    #[must_use]
+    pub fn into_arc(self) -> Arc<dyn ThreadLineageResolver> {
+        Arc::new(self)
+    }
+}
+
+#[async_trait]
+impl ThreadLineageResolver for StaticThreadLineageResolver {
+    async fn resolve_lineage(
+        &self,
+        peer: &PeerIdentity,
+    ) -> Result<Option<ThreadLineage>, BrokerError> {
+        Ok(self.by_pod.get(&peer.pod_uid).cloned())
+    }
 }
 
 /// Verified claims from an optional projected Kubernetes service-account token.
@@ -196,6 +290,7 @@ where
         pod_uid,
         namespace: None,
         pod_name: None,
+        lineage: None,
     })
 }
 
@@ -274,6 +369,7 @@ where
         pod_uid,
         namespace: None,
         pod_name: None,
+        lineage: None,
     })
 }
 
@@ -373,6 +469,7 @@ pub struct StaticPeerIdentityResolver {
     pod_uid: String,
     namespace: Option<String>,
     pod_name: Option<String>,
+    lineage: Option<ThreadLineage>,
 }
 
 impl StaticPeerIdentityResolver {
@@ -383,6 +480,7 @@ impl StaticPeerIdentityResolver {
             pod_uid: pod_uid.into(),
             namespace: None,
             pod_name: None,
+            lineage: None,
         }
     }
 
@@ -395,6 +493,13 @@ impl StaticPeerIdentityResolver {
     ) -> Self {
         self.namespace = Some(namespace.into());
         self.pod_name = Some(pod_name.into());
+        self
+    }
+
+    /// Sets optional verified thread lineage metadata.
+    #[must_use]
+    pub fn with_lineage(mut self, lineage: ThreadLineage) -> Self {
+        self.lineage = Some(lineage);
         self
     }
 
@@ -415,6 +520,7 @@ impl PeerIdentityResolver for StaticPeerIdentityResolver {
             pod_uid: self.pod_uid.clone(),
             namespace: self.namespace.clone(),
             pod_name: self.pod_name.clone(),
+            lineage: self.lineage.clone(),
         })
     }
 }

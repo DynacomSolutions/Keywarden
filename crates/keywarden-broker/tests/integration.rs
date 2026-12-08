@@ -74,6 +74,9 @@ fn make_token(
         aws_account_id: None,
         aws_role: None,
         aws_region: None,
+        grant_scope: None,
+        thread_id: None,
+        target_threads: None,
     };
     sign_token(issuer_sk, kid, &claims).expect("sign approval token")
 }
@@ -1076,6 +1079,7 @@ async fn shadow_compare_detects_mismatches_without_signing_or_spending_real_nonc
         pod_uid: "real-pod-uid".to_owned(),
         namespace: None,
         pod_name: None,
+        lineage: None,
     };
 
     let resp = service
@@ -1175,6 +1179,7 @@ async fn secondary_sa_token_verifier_rejects_mismatched_pod() {
         pod_uid: "cgroup-pod-uid".to_owned(),
         namespace: None,
         pod_name: None,
+        lineage: None,
     };
 
     let err = service
@@ -1220,6 +1225,7 @@ fn peer_for(pod: &str) -> PeerIdentity {
         pod_uid: pod.to_owned(),
         namespace: None,
         pod_name: None,
+        lineage: None,
     }
 }
 

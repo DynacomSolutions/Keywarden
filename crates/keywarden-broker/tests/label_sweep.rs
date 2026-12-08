@@ -452,6 +452,7 @@ impl Env {
             pod_uid: pod.to_owned(),
             namespace: Some("agents".to_owned()),
             pod_name: Some("worker-0".to_owned()),
+            lineage: None,
         };
         self.service
             .request_metrics_scrape(

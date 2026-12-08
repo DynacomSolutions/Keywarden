@@ -589,7 +589,22 @@ impl Store for PostgresStore {
                              expires_at = $5, state = $6, \
                              serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
                                  WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
-                             metadata = $8, updated_at = $9 \
+                             metadata = CASE \
+                               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                                 AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
+                               THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
+                                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
+                                   SELECT elem, min(ord) AS first_ord FROM ( \
+                                     SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
+                                     UNION ALL \
+                                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
+                                   ) u GROUP BY elem \
+                                 ) d), '[]'::jsonb)) \
+                               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                                 AND NOT jsonb_exists($8::jsonb, 'child_pods') \
+                               THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
+                               ELSE $8::jsonb END, \
+                             updated_at = $9 \
                          WHERE id = $1 AND (state = 'active' OR $6 = 'revoked')",
                         &[
                             &grant.id,
@@ -652,6 +667,28 @@ impl Store for PostgresStore {
                      WHERE pod = $1 AND state = 'active' AND expires_at > $2 \
                      ORDER BY created_at ASC",
                     &[&pod, &now],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+
+    async fn list_active_scoped_grants(
+        &self,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        let kind_str = kind.as_str();
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM \"grant\" \
+                     WHERE kind = $1 AND state = 'active' AND expires_at > $2 \
+                       AND jsonb_exists(metadata, 'grant_scope') \
+                     ORDER BY created_at ASC",
+                    &[&kind_str, &now],
                 )
                 .await
                 .map_err(|e| self.classify_pg_error(e))?;
@@ -1011,7 +1048,22 @@ impl Store for PostgresStore {
                          expires_at = $5, state = $6, \
                          serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
                              WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
-                         metadata = $8, updated_at = $9 \
+                         metadata = CASE \
+                           WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                             AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
+                           THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
+                             (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
+                               SELECT elem, min(ord) AS first_ord FROM ( \
+                                 SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
+                                 UNION ALL \
+                                 SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
+                               ) u GROUP BY elem \
+                             ) d), '[]'::jsonb)) \
+                           WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
+                             AND NOT jsonb_exists($8::jsonb, 'child_pods') \
+                           THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
+                           ELSE $8::jsonb END, \
+                         updated_at = $9 \
                      WHERE id = $1 AND (state = 'active' OR $6 = 'revoked') \
                      RETURNING 1",
                 );

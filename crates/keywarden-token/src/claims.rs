@@ -24,6 +24,37 @@ pub const DEFAULT_MAX_WINDOW_MINUTES: u32 = 240;
 /// Minimum length of `jti` in characters (128 bits in base64url is 22 characters).
 pub const MIN_JTI_LEN: usize = 22;
 
+/// Maximum allowed character length for a thread identifier.
+pub const MAX_THREAD_ID_LEN: usize = 128;
+
+/// Maximum number of explicit target thread IDs in a `thread_to_thread` grant.
+pub const MAX_TARGET_THREADS: usize = 16;
+
+/// Scope controlling which threads may reuse an approved grant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantScope {
+    /// Access stays bound to the owning thread only.
+    #[default]
+    Thread,
+    /// Access covers the owning thread and its verified child/descendant threads.
+    ThreadAndChildren,
+    /// Access covers only the explicitly listed target thread IDs.
+    ThreadToThread,
+}
+
+impl GrantScope {
+    /// Returns the wire string representation of the grant scope.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Thread => "thread",
+            Self::ThreadAndChildren => "thread_and_children",
+            Self::ThreadToThread => "thread_to_thread",
+        }
+    }
+}
+
 /// Access kind authorised by an approval token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TokenKind {
@@ -155,6 +186,15 @@ pub struct TokenClaims {
     /// Optional target AWS region (allowed for `aws-sso-read` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_region: Option<String>,
+    /// Optional grant scope controlling thread reuse (defaults to `thread`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<GrantScope>,
+    /// Owning thread ID (required for `thread_and_children` and `thread_to_thread`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Explicit target thread IDs authorised by a `thread_to_thread` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_threads: Option<Vec<String>>,
 }
 
 /// Verification options for [`crate::verify_token`].
@@ -223,6 +263,91 @@ pub fn format_utc_rfc3339(dt: OffsetDateTime) -> Result<String, TokenError> {
 
 fn is_non_empty_trimmed(s: &str) -> bool {
     !s.is_empty() && s.trim() == s
+}
+
+/// Returns `true` when `value` is a valid thread identifier: non-empty, trimmed,
+/// at most 128 bytes, and composed solely of printable ASCII without whitespace.
+#[must_use]
+pub fn is_valid_thread_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_THREAD_ID_LEN
+        && value.trim() == value
+        && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn validate_grant_scope(claims: &TokenClaims) -> Result<(), TokenError> {
+    let scope = claims.grant_scope.unwrap_or_default();
+    match scope {
+        GrantScope::Thread => {
+            if claims.target_threads.is_some() {
+                return Err(TokenError::InvalidClaim(
+                    "target_threads is only allowed with grant_scope thread_to_thread",
+                ));
+            }
+            if let Some(ref tid) = claims.thread_id {
+                if !is_valid_thread_id(tid) {
+                    return Err(TokenError::InvalidClaim(
+                        "thread_id must be 1..=128 printable ASCII characters without whitespace",
+                    ));
+                }
+            }
+        }
+        GrantScope::ThreadAndChildren => {
+            let tid = claims.thread_id.as_deref().ok_or(TokenError::InvalidClaim(
+                "thread_and_children grant_scope requires thread_id",
+            ))?;
+            if !is_valid_thread_id(tid) {
+                return Err(TokenError::InvalidClaim(
+                    "thread_id must be 1..=128 printable ASCII characters without whitespace",
+                ));
+            }
+            if claims.target_threads.is_some() {
+                return Err(TokenError::InvalidClaim(
+                    "target_threads is only allowed with grant_scope thread_to_thread",
+                ));
+            }
+        }
+        GrantScope::ThreadToThread => {
+            let tid = claims.thread_id.as_deref().ok_or(TokenError::InvalidClaim(
+                "thread_to_thread grant_scope requires thread_id",
+            ))?;
+            if !is_valid_thread_id(tid) {
+                return Err(TokenError::InvalidClaim(
+                    "thread_id must be 1..=128 printable ASCII characters without whitespace",
+                ));
+            }
+            let targets = claims
+                .target_threads
+                .as_ref()
+                .ok_or(TokenError::InvalidClaim(
+                    "thread_to_thread grant_scope requires target_threads",
+                ))?;
+            if targets.is_empty() || targets.len() > MAX_TARGET_THREADS {
+                return Err(TokenError::InvalidClaim(
+                    "target_threads must contain between 1 and 16 thread IDs",
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            for target in targets {
+                if target.contains('*') || target.contains('?') {
+                    return Err(TokenError::InvalidClaim(
+                        "target_threads must not contain wildcards (* or ?)",
+                    ));
+                }
+                if !is_valid_thread_id(target) {
+                    return Err(TokenError::InvalidClaim(
+                        "each target thread ID must be 1..=128 printable ASCII characters without whitespace",
+                    ));
+                }
+                if !seen.insert(target.as_str()) {
+                    return Err(TokenError::InvalidClaim(
+                        "target_threads must contain unique thread IDs",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_jti(jti: &str) -> Result<(), TokenError> {
@@ -304,6 +429,7 @@ pub(crate) fn validate_claims_structure(
             return Err(TokenError::InvalidClaim("key must be non-empty when set"));
         }
     }
+    validate_grant_scope(claims)?;
 
     let iat = parse_utc_rfc3339(&claims.iat, "iat")?;
     let exp = parse_utc_rfc3339(&claims.exp, "exp")?;

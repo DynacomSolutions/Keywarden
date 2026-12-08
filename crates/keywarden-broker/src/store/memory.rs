@@ -131,8 +131,9 @@ fn check_update_allowed(g: &Inner, grant: &GrantRecord) -> Result<(), BrokerErro
     }
 }
 
-/// Returns `grant` with the serials already stored on the row added first, so an update never
-/// drops a serial that a concurrent re-sign wrote (the Postgres store does the same in SQL).
+/// Returns `grant` with the serials and `child_pods` already stored on the row preserved first,
+/// so an update never drops a serial or child pod that a concurrent re-sign or delegated grant
+/// wrote (the Postgres store does the same in SQL).
 fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
     let mut merged = grant.clone();
     if let Some(stored) = g.grants.get(&grant.id) {
@@ -143,6 +144,26 @@ fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
             }
         }
         merged.serials = serials;
+
+        if let Some(stored_children) = stored
+            .metadata
+            .get("child_pods")
+            .and_then(serde_json::Value::as_array)
+        {
+            if let Some(obj) = merged.metadata.as_object_mut() {
+                let mut combined = stored_children.clone();
+                if let Some(new_children) =
+                    obj.get("child_pods").and_then(serde_json::Value::as_array)
+                {
+                    for item in new_children {
+                        if !combined.contains(item) {
+                            combined.push(item.clone());
+                        }
+                    }
+                }
+                obj.insert("child_pods".to_owned(), serde_json::Value::Array(combined));
+            }
+        }
     }
     merged
 }
@@ -318,6 +339,28 @@ impl Store for InMemoryStore {
             .grants
             .values()
             .filter(|rec| rec.pod == pod && rec.state == GrantState::Active && rec.expires_at > now)
+            .cloned()
+            .collect();
+        out.sort_by_key(|rec| rec.created_at);
+        Ok(out)
+    }
+
+    async fn list_active_scoped_grants(
+        &self,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let g = self.lock();
+        let mut out: Vec<GrantRecord> = g
+            .grants
+            .values()
+            .filter(|rec| {
+                rec.kind == kind
+                    && rec.state == GrantState::Active
+                    && rec.expires_at > now
+                    && rec.metadata.get("grant_scope").is_some()
+            })
             .cloned()
             .collect();
         out.sort_by_key(|rec| rec.created_at);

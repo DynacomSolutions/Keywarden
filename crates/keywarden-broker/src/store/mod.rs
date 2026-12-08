@@ -18,8 +18,16 @@ pub const INIT_MIGRATION_SQL: &str = include_str!("../../migrations/001_init.sql
 pub const LABEL_SWEEP_INDEX_MIGRATION_SQL: &str =
     include_str!("../../migrations/002_label_sweep_index.sql");
 
+/// Versioned SQL migration that adds the partial index for active thread-scoped grants.
+pub const THREAD_SCOPE_INDEX_MIGRATION_SQL: &str =
+    include_str!("../../migrations/003_thread_scope_index.sql");
+
 /// All bundled idempotent schema migrations in execution order.
-pub const MIGRATIONS_SQL: &[&str] = &[INIT_MIGRATION_SQL, LABEL_SWEEP_INDEX_MIGRATION_SQL];
+pub const MIGRATIONS_SQL: &[&str] = &[
+    INIT_MIGRATION_SQL,
+    LABEL_SWEEP_INDEX_MIGRATION_SQL,
+    THREAD_SCOPE_INDEX_MIGRATION_SQL,
+];
 
 /// Grant kind stored in the `grant` and `audit` tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -394,6 +402,15 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         pod: &str,
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError>;
+
+    /// Lists all active, non-expired grants of `kind` that carry `grant_scope` metadata.
+    async fn list_active_scoped_grants(
+        &self,
+        _kind: GrantKind,
+        _now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        Ok(Vec::new())
+    }
 
     /// Lists grants that carry a pod access label and are no longer active, for the label sweep.
     ///
