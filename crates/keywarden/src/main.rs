@@ -1045,12 +1045,8 @@ where
                 .map_err(|e| e.to_string())?
                 .with_liveness_sockets(liveness_sockets);
 
-        agent_server
-            .publish_endpoints_after_warm_readiness(
-                cancellation_server
-                    .as_ref()
-                    .map(|(stable, server)| (stable.as_path(), server)),
-            )
+        let (agent_server, cancellation_server) = agent_server
+            .publish_or_drain(cancellation_server)
             .await
             .map_err(|e| format!("publish broker endpoints: {e}"))?;
 
@@ -1125,7 +1121,7 @@ where
             }
         };
         let cancellation_fut = async {
-            if let Some((_, srv)) = cancellation_server {
+            if let Some(srv) = cancellation_server {
                 let result = srv.serve(shutdown_rx.clone()).await;
                 if result.is_err() {
                     ready.store(false, Ordering::Release);

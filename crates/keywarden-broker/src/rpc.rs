@@ -352,16 +352,60 @@ impl AgentServer {
         &self,
         cancellation: Option<(&Path, &NodeServer)>,
     ) -> Result<(), BrokerError> {
+        self.publish_endpoints(cancellation, |link| link.publish())
+            .await
+    }
+
+    /// Starts both endpoints, or drains the candidate listeners before returning a startup error.
+    pub async fn publish_or_drain(
+        self,
+        cancellation: Option<(PathBuf, NodeServer)>,
+    ) -> Result<(Self, Option<NodeServer>), BrokerError> {
+        self.publish_or_drain_with(cancellation, |link| link.publish())
+            .await
+    }
+
+    async fn publish_or_drain_with(
+        self,
+        cancellation: Option<(PathBuf, NodeServer)>,
+        publish: impl FnMut(&StagedLink<'_>) -> Result<(), BrokerError>,
+    ) -> Result<(Self, Option<NodeServer>), BrokerError> {
+        let endpoints = cancellation
+            .as_ref()
+            .map(|(stable, server)| (stable.as_path(), server));
+        let result = self.publish_endpoints(endpoints, publish).await;
+        let cancellation = cancellation.map(|(_, server)| server);
+        if let Err(error) = result {
+            let (_shutdown, rx) = watch::channel(true);
+            let drain_cancel = async {
+                if let Some(server) = cancellation {
+                    let _ = server.serve(rx.clone()).await;
+                }
+            };
+            let _ = tokio::join!(self.serve(rx.clone()), drain_cancel);
+            return Err(error);
+        }
+        Ok((self, cancellation))
+    }
+
+    async fn publish_endpoints(
+        &self,
+        cancellation: Option<(&Path, &NodeServer)>,
+        mut publish: impl FnMut(&StagedLink<'_>) -> Result<(), BrokerError>,
+    ) -> Result<(), BrokerError> {
         self.service.warm_readiness_check().await?;
         if let Some((stable, server)) = cancellation {
             server.validate_cancellation_link(stable)?;
             publish_paired_links(
                 (&self.pod_socket_path, &self.stable_link_path),
                 (server.socket_path(), stable),
+                publish,
             )?;
         } else {
             let _publication_lock = lock_endpoint_directory(&self.stable_link_path)?;
-            publish_symlink_atomically(&self.pod_socket_path, &self.stable_link_path)?;
+            let link =
+                StagedLink::new(socket_name(&self.pod_socket_path)?, &self.stable_link_path)?;
+            publish(&link)?;
         }
         self.ready.store(true, Ordering::Release);
         Ok(())
@@ -498,6 +542,7 @@ fn lock_endpoint_directory(stable: &Path) -> Result<std::os::fd::OwnedFd, Broker
 fn publish_paired_links(
     agent: (&Path, &Path),
     cancellation: (&Path, &Path),
+    mut publish: impl FnMut(&StagedLink<'_>) -> Result<(), BrokerError>,
 ) -> Result<(), BrokerError> {
     let _publication_lock = lock_endpoint_directory(agent.1)?;
 
@@ -513,8 +558,8 @@ fn publish_paired_links(
     let next_agent = StagedLink::new(socket_name(agent.0)?, agent.1)?;
     let next_cancel = StagedLink::new(socket_name(cancellation.0)?, cancellation.1)?;
 
-    next_agent.publish()?;
-    if let Err(failure) = next_cancel.publish() {
+    publish(&next_agent)?;
+    if let Err(failure) = publish(&next_cancel) {
         let restored = match rollback {
             Some(previous) => previous.publish(),
             None => fs::remove_file(agent.1)
@@ -1088,6 +1133,139 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+
+    #[tokio::test]
+    async fn startup_rename_failures_drain_candidates_and_keep_previous_endpoints() {
+        use crate::{
+            BrokerConfig, InMemoryStore, RevokeSpool, SignerClient, StaticPeerIdentityResolver,
+        };
+        use keywarden_signer::{HealthzResponse, NodeKeyRing, RpcResponse};
+        use keywarden_token::TrustedKeyRing;
+
+        for fail_cancellation in [false, true] {
+            let agent_dir = tempfile::TempDir::new().unwrap();
+            let private_dir = tempfile::TempDir::new().unwrap();
+            fs::set_permissions(private_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let uid = rustix::process::geteuid().as_raw();
+            let signer_path = private_dir.path().join("signer.sock");
+            let signer = UnixListener::bind(&signer_path).unwrap();
+            let signer_task = tokio::spawn(async move {
+                let (mut stream, _) = signer.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&line).unwrap(),
+                    keywarden_signer::RpcRequest::Healthz
+                ));
+                let response = RpcResponse::Healthz {
+                    ok: true,
+                    healthz: HealthzResponse {
+                        status: "ok".into(),
+                        ca_fingerprint: "fixture".into(),
+                    },
+                };
+                write_json_line(&mut stream, &response).await.unwrap();
+            });
+            let service = Arc::new(
+                BrokerService::new(
+                    BrokerConfig::new("fixture", TrustedKeyRing::new(), NodeKeyRing::new()),
+                    Arc::new(InMemoryStore::new()),
+                    SignerClient::new(signer_path, uid),
+                    RevokeSpool::open(private_dir.path().join("spool")).unwrap(),
+                )
+                .unwrap(),
+            );
+            let ready = Arc::new(AtomicBool::new(false));
+            let agent = AgentServer::bind(
+                &AgentServerConfig::new(agent_dir.path(), "candidate"),
+                service.clone(),
+                StaticPeerIdentityResolver::new("fixture-pod").into_arc(),
+                ready.clone(),
+            )
+            .unwrap();
+            let stable_agent = agent.stable_link_path().to_path_buf();
+            let next_agent = agent.pod_socket_path().to_path_buf();
+            let stable_cancel = private_dir.path().join("cancel.sock");
+            let next_cancel = private_dir.path().join("c-candidate.sock");
+            let cancel = NodeServer::bind_t3_ssh_cancellation(&next_cancel, uid, service).unwrap();
+            let old_agent = agent_dir.path().join("old.sock");
+            let old_cancel = private_dir.path().join("old.sock");
+            let old_agent_listener = StdUnixListener::bind(&old_agent).unwrap();
+            let old_cancel_listener = StdUnixListener::bind(&old_cancel).unwrap();
+            publish_symlink_atomically(&old_agent, &stable_agent).unwrap();
+            publish_symlink_atomically(&old_cancel, &stable_cancel).unwrap();
+
+            let queue = |path: &Path, request: &[u8]| {
+                let mut client = StdUnixStream::connect(path).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                client.write_all(request).unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                std::io::BufReader::new(client)
+            };
+            let mut agent_client = None;
+            let mut cancel_client = queue(&next_cancel, b"{}\n");
+            let result = agent
+                .publish_or_drain_with(Some((stable_cancel.clone(), cancel)), |link| {
+                    assert!(!ready.load(Ordering::Acquire));
+                    if fail_cancellation && link.destination == stable_agent {
+                        return link.publish();
+                    }
+                    // Queue on the stable link after the first rename. On an agent
+                    // rename failure, clients can only have reached the per-pod path.
+                    let path = if fail_cancellation {
+                        &stable_agent
+                    } else {
+                        &next_agent
+                    };
+                    agent_client = Some(queue(path, b"{\"op\":\"healthz\"}\n"));
+                    fs::remove_file(&link.path).unwrap();
+                    link.publish()
+                })
+                .await;
+            signer_task.await.unwrap();
+            let failed_path = if fail_cancellation {
+                &stable_cancel
+            } else {
+                &stable_agent
+            };
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("publish '{}'", failed_path.display())));
+            assert!(!ready.load(Ordering::Acquire));
+
+            let mut line = String::new();
+            agent_client.unwrap().read_line(&mut line).unwrap();
+            assert!(matches!(serde_json::from_str(&line).unwrap(),
+                AgentResponse::Healthz { ok: true, pod_uid, .. } if pod_uid == "fixture-pod"));
+            line.clear();
+            cancel_client.read_line(&mut line).unwrap();
+            assert!(matches!(serde_json::from_str(&line).unwrap(),
+                CancellationResponse::Error { ok: false, code, .. } if code == "invalid_request"));
+            assert!(!next_agent.exists());
+            assert!(!next_cancel.exists());
+
+            for (stable, old, listener) in [
+                (stable_agent, old_agent, old_agent_listener),
+                (stable_cancel, old_cancel, old_cancel_listener),
+            ] {
+                assert_eq!(
+                    fs::read_link(&stable).unwrap(),
+                    Path::new(old.file_name().unwrap())
+                );
+                let _client = StdUnixStream::connect(&stable).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                listener.accept().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn cancellation_rename_failure_restores_previous_agent_endpoint() {
@@ -1104,6 +1282,7 @@ mod tests {
         let error = publish_paired_links(
             (&next_agent, &stable_agent),
             (&next_cancel, &blocked_cancel),
+            |link| link.publish(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("publish"));
@@ -1117,7 +1296,8 @@ mod tests {
         fs::remove_file(&stable_agent).unwrap();
         assert!(publish_paired_links(
             (&next_agent, &stable_agent),
-            (&next_cancel, &blocked_cancel)
+            (&next_cancel, &blocked_cancel),
+            |link| link.publish(),
         )
         .is_err());
         assert!(
