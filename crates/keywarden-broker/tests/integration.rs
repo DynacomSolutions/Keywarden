@@ -30,6 +30,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::watch;
 
+#[path = "fixtures/t3_ssh.rs"]
+mod t3_ssh;
+
 fn current_uid() -> u32 {
     rustix::process::getuid().as_raw()
 }
@@ -54,6 +57,7 @@ fn make_token(
     now: OffsetDateTime,
 ) -> String {
     let claims = TokenClaims {
+        request_id: None,
         iss: iss.to_owned(),
         aud: format!("keywarden:{deployment_id}"),
         kind,
@@ -136,6 +140,14 @@ struct TestSignerHarness {
 
 impl TestSignerHarness {
     fn start(deployment_id: &str, nodes: &[&str]) -> Self {
+        Self::with_clock(deployment_id, nodes, Arc::new(OffsetDateTime::now_utc))
+    }
+
+    fn with_clock(
+        deployment_id: &str,
+        nodes: &[&str],
+        clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let state_dir = dir.path().join("signer-state");
         std::fs::create_dir_all(&state_dir).expect("create state dir");
@@ -185,7 +197,7 @@ impl TestSignerHarness {
             node_keys.clone(),
         );
         cfg.strict_perms = false;
-        let service = Arc::new(SignerService::new(cfg, ca).expect("signer service"));
+        let service = Arc::new(SignerService::with_clock(cfg, ca, clock).expect("signer service"));
         let server = SignerServer::bind(
             ServerConfig {
                 socket_path: socket_path.clone(),
@@ -479,6 +491,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
     let first_grant = match agent_rpc(
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            request_id: None,
             session: "sess-1".to_owned(),
             user: pod_principal(),
             thread: "thread-1".to_owned(),
@@ -520,6 +533,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
     match agent_rpc(
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            request_id: None,
             session: "sess-1".to_owned(),
             user: pod_principal(),
             thread: "thread-1".to_owned(),
@@ -557,6 +571,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
     match agent_rpc(
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            request_id: None,
             session: "sess-1".to_owned(),
             user: pod_principal(),
             thread: "thread-1".to_owned(),
@@ -580,6 +595,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
     match agent_rpc(
         &stable_sock,
         &AgentRequest::RequestSsh(Box::new(SshAccessRequest {
+            request_id: None,
             session: "sess-1".to_owned(),
             user: pod_principal(),
             thread: "thread-1".to_owned(),
@@ -1494,6 +1510,7 @@ impl Fixture {
             .request_ssh(
                 peer_for(pod),
                 SshAccessRequest {
+                    request_id: None,
                     session: session.to_owned(),
                     user: keywarden_token::derive_principal(pod),
                     thread: "thread".to_owned(),
@@ -1652,6 +1669,7 @@ async fn stale_ssh_update(
         .request_ssh(
             peer_for(pod),
             SshAccessRequest {
+                request_id: None,
                 session: "sess-stale".to_owned(),
                 user: keywarden_token::derive_principal(pod),
                 thread: "thread".to_owned(),
@@ -1939,6 +1957,7 @@ async fn revoke_is_fast_when_store_hangs() {
 
 fn resign_req(pod: &str, session: &str, key: &str) -> SshAccessRequest {
     SshAccessRequest {
+        request_id: None,
         session: session.to_owned(),
         user: keywarden_token::derive_principal(pod),
         thread: "thread".to_owned(),
@@ -2082,6 +2101,7 @@ fn ssh_req_for(
     token: Option<String>,
 ) -> SshAccessRequest {
     SshAccessRequest {
+        request_id: None,
         session: "sess-a".to_owned(),
         user: user.to_owned(),
         thread: "thread".to_owned(),

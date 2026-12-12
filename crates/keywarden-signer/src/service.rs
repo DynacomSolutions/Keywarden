@@ -313,6 +313,13 @@ impl SignerService {
             claims.kind.is_ssh(),
             E::InvalidTokenKind(claims.kind.as_str()),
         )?;
+        if claims.request_id.is_some() {
+            ensure(
+                claims.thread_id.as_deref() == Some(req.thread.as_str())
+                    && req.minutes == Some(claims.minutes),
+                cm("T3 thread/duration"),
+            )?;
+        }
         let exp_min = if claims.kind == TokenKind::SshAmend {
             0
         } else {
@@ -419,6 +426,10 @@ impl SignerService {
                     c.pod == g.pod && c.session == g.session,
                     E::ClaimMismatch("stored".into()),
                 )?;
+                ensure(
+                    c.request_id.is_none() || c.thread_id.as_deref() == Some(req.thread.as_str()),
+                    E::ClaimMismatch("stored T3 thread".into()),
+                )?;
                 if matches!(c.kind, TokenKind::Ssh | TokenKind::SshAmend) {
                     union.extend(c.nodes.unwrap_or_default());
                 }
@@ -495,6 +506,10 @@ impl SignerService {
                     let c = self
                         .verify_approval(stored, Some(&g.key_fingerprint), now, true)?
                         .claims;
+                    ensure(
+                        c.request_id.is_none(),
+                        E::ClaimMismatch("T3 SSH approvals cannot be delegated".into()),
+                    )?;
                     ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                     ensure(
                         c.pod == g.pod && c.session == g.session,
@@ -571,6 +586,10 @@ impl SignerService {
             for (idx, raw_tok) in tokens.iter().enumerate() {
                 let verified = self.verify_approval(raw_tok, None, now, true)?;
                 let c = verified.claims;
+                ensure(
+                    c.request_id.is_none(),
+                    E::ClaimMismatch("T3 SSH approvals cannot be delegated".into()),
+                )?;
                 ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                 ensure(
                     c.pod == parent_pod && c.session == parent_session,

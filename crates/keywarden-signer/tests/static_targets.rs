@@ -145,6 +145,7 @@ impl H {
             (&self.issuer_sk, "issuer-k1", "approval-service")
         };
         let claims = TokenClaims {
+            request_id: None,
             iss: iss.into(),
             aud: "keywarden:test-cluster".into(),
             kind,

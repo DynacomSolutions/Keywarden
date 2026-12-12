@@ -44,6 +44,7 @@ struct TestVector {
 
 fn base_claims() -> TokenClaims {
     TokenClaims {
+        request_id: None,
         iss: "approval-service".to_owned(),
         aud: "keywarden:cluster-test".to_owned(),
         kind: TokenKind::Ssh,

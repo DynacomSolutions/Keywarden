@@ -99,11 +99,21 @@ pub fn verify_token(
         });
     }
 
-    let skew = Duration::seconds(opts.clock_skew_seconds);
+    let request_bound = claims.request_id.is_some();
+    let skew = Duration::seconds(if request_bound {
+        0
+    } else {
+        opts.clock_skew_seconds
+    });
     if iat > opts.now + skew {
         return Err(TokenError::IssuedInFuture);
     }
-    if !opts.ignore_expiry && opts.now > exp + skew {
+    let expired = if request_bound {
+        opts.now >= exp
+    } else {
+        opts.now > exp + skew
+    };
+    if !opts.ignore_expiry && expired {
         return Err(TokenError::Expired);
     }
 

@@ -751,11 +751,13 @@ name = "keywarden-broker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "ed25519-dalek",
  "hex",
  "keywarden-aws-gate",
  "keywarden-db-gate",
  "keywarden-gws-gate",
+ "keywarden-issuer",
  "keywarden-secrets-gate",
  "keywarden-signer",
  "keywarden-token",
@@ -840,6 +842,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "time",

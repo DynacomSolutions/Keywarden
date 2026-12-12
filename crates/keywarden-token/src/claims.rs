@@ -152,11 +152,11 @@ pub struct TokenClaims {
     pub nodes: Option<Vec<String>>,
     /// Requested grant duration in minutes (`0` for `ssh-amend`).
     pub minutes: u32,
-    /// Random single-use nonce (at least 128 bits of entropy).
+    /// Single-use nonce. T3 SSH tokens derive it from the original decision.
     pub jti: String,
-    /// Issued-at timestamp in RFC 3339 UTC format.
+    /// Issued-at timestamp in RFC 3339 UTC format. For T3 SSH, this is the decision time.
     pub iat: String,
-    /// Expiry timestamp in RFC 3339 UTC format (`iat + 10 minutes`).
+    /// Expiry timestamp in RFC 3339 UTC format. T3 SSH tokens can expire sooner than 10 minutes.
     pub exp: String,
     /// ID of the owner who approved the request.
     pub approver: String,
@@ -195,6 +195,9 @@ pub struct TokenClaims {
     /// Explicit target thread IDs authorised by a `thread_to_thread` grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_threads: Option<Vec<String>>,
+    /// Exact SSH request ID when issued from T3 owner evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Verification options for [`crate::verify_token`].
@@ -433,7 +436,23 @@ pub(crate) fn validate_claims_structure(
 
     let iat = parse_utc_rfc3339(&claims.iat, "iat")?;
     let exp = parse_utc_rfc3339(&claims.exp, "exp")?;
-    if exp != iat + Duration::seconds(TOKEN_LIFETIME_SECONDS) {
+    if let Some(id) = &claims.request_id {
+        if !matches!(claims.kind, TokenKind::Ssh | TokenKind::SshExtend)
+            || !is_valid_thread_id(id)
+            || claims.thread_id.is_none()
+            || claims.key.is_none()
+            || claims.grant_scope.unwrap_or_default() != GrantScope::Thread
+        {
+            return Err(TokenError::InvalidClaim("invalid T3 SSH request binding"));
+        }
+        if iat.nanosecond() != 0
+            || exp.nanosecond() != 0
+            || exp <= iat
+            || exp - iat > Duration::seconds(TOKEN_LIFETIME_SECONDS)
+        {
+            return Err(TokenError::InvalidExpiry);
+        }
+    } else if exp - iat != Duration::seconds(TOKEN_LIFETIME_SECONDS) {
         return Err(TokenError::InvalidExpiry);
     }
 

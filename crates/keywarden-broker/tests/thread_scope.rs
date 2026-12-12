@@ -221,6 +221,7 @@ impl ScopedSshHarness {
     ) -> String {
         let now = self.now();
         let claims = TokenClaims {
+            request_id: None,
             iss: "approval-service".to_owned(),
             aud: "keywarden:scope-deploy".to_owned(),
             kind: TokenKind::Ssh,
@@ -259,6 +260,7 @@ impl ScopedSshHarness {
     ) -> SshAccessRequest {
         let principal = derive_principal(pod);
         SshAccessRequest {
+            request_id: None,
             session: session.to_owned(),
             user: principal.clone(),
             thread: thread.to_owned(),
@@ -1091,6 +1093,7 @@ async fn non_ssh_gates_support_scoped_inheritance_and_target_isolation() {
         sign_token(&h.issuer_sk, "issuer-1", &claims).expect("sign gate token")
     };
     let base_claims = |kind: TokenKind, jti: &str| TokenClaims {
+        request_id: None,
         iss: "approval-service".to_owned(),
         aud: "keywarden:scope-deploy".to_owned(),
         kind,
@@ -1556,6 +1559,7 @@ async fn test8_cross_node_delegated_ssh_works_across_two_separate_signers() {
         &issuer_sk,
         "issuer-1",
         &TokenClaims {
+            request_id: None,
             iss: "approval-service".to_owned(),
             aud: "keywarden:cross-deploy".to_owned(),
             kind: TokenKind::Ssh,
@@ -1588,6 +1592,7 @@ async fn test8_cross_node_delegated_ssh_works_across_two_separate_signers() {
         .request_ssh(
             peer_for("pod-parent-a"),
             SshAccessRequest {
+                request_id: None,
                 session: "sess-parent".to_owned(),
                 user: parent_principal.clone(),
                 thread: "thr-parent".to_owned(),
@@ -1631,6 +1636,7 @@ async fn test8_cross_node_delegated_ssh_works_across_two_separate_signers() {
         .request_ssh(
             peer_for("pod-child-b"),
             SshAccessRequest {
+                request_id: None,
                 session: "sess-child-b".to_owned(),
                 user: child_principal.clone(),
                 thread: "thr-child-b".to_owned(),

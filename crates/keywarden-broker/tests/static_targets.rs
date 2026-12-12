@@ -175,6 +175,7 @@ impl Env {
     fn token(&self, kind: TokenKind, nodes: &[&str], minutes: u32, jti: &str) -> String {
         let now = OffsetDateTime::now_utc();
         let claims = TokenClaims {
+            request_id: None,
             iss: "approval-service".into(),
             aud: format!("keywarden:{DEPLOY}"),
             kind,
@@ -231,6 +232,7 @@ fn request(
     token: Option<String>,
 ) -> SshAccessRequest {
     SshAccessRequest {
+        request_id: None,
         session: "sess-1".into(),
         user: pod_principal(),
         thread: "thread-1".into(),

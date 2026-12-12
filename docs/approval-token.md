@@ -25,9 +25,9 @@ An approval token proves that an owner allowed one specific access. The agent ca
 | `session` | string | The agent session that asked for the access. |
 | `nodes` | array of string | Required for SSH kinds only. The nodes that the owner approved. At least one. Each name is unique and not empty. |
 | `minutes` | integer | The life of the grant in minutes. At least 1 for `ssh`, `ssh-extend`, `db-read`, `cloudwarden-secret` and `gws-token`. Must be 0 for `ssh-amend`. The limits are in section 4. |
-| `jti` | string | A random nonce. At least 128 bits (at least 22 URL-safe ASCII characters). The broker spends it once. |
-| `iat` | string | When the issuer made the token. |
-| `exp` | string | Must equal `iat` plus 10 minutes. |
+| `jti` | string | Single-use nonce. At least 22 URL-safe ASCII characters. Issuers generate it at random or derive it from a T3 SSH decision. |
+| `iat` | string | Issuance time or the original T3 SSH decision time. |
+| `exp` | string | Ten minutes after `iat` for standard tokens. T3 SSH tokens can expire sooner. |
 | `approver` | string | The ID of the owner who approved. |
 | `version` | integer | The token specification version. Version 1 for this specification. |
 | `key` | string | Optional. The SHA-256 fingerprint of the agent public key. Use it when the agent makes the key before it asks. A verifier that finds `key` rejects a request with another key. |
@@ -35,12 +35,14 @@ An approval token proves that an owner allowed one specific access. The agent ca
 | `secret` | string | Required for `cloudwarden-secret` only. The approved secret reference. |
 | `account` | string | Required for `gws-token` only. The target Google Workspace account. |
 | `scope` | string | Required for `gws-token` only. Either `readonly` or `readwrite`. |
+| `request_id` | string | Exact request ID for a verified [T3 SSH approval](t3-ssh-approval.md). Requires `thread_id` and `key`. |
 
 Rules for the values:
 
 - `iat` and `exp` are RFC 3339 strings in UTC (the PASETO registered claim format).
 - A verifier rejects a token if a claim is missing, has the wrong type, or is unknown for the stated `version`.
 - Clock skew is 30 seconds. A verifier rejects a token when `iat` is more than 30 seconds in the future. It also rejects a token when now is more than 30 seconds after `exp`.
+- A token with `request_id` is valid only for `ssh` or `ssh-extend`. Its redemption interval starts at `iat` and ends before `exp`, with no clock skew. The grant remains bound to the approved pod and does not support delegation.
 
 ## 4. Kinds and limits
 

@@ -9,6 +9,7 @@
 //! - Token minting with self-verification through `keywarden-token`, monotonic
 //!   JSONL audit logging, offline verification, and cancel-record generation.
 
+pub mod agent_resource;
 pub mod audit;
 pub mod backend;
 pub mod error;

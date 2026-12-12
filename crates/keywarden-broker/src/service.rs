@@ -256,6 +256,8 @@ pub struct SshAccessRequest {
     pub minutes: Option<u32>,
     #[serde(default)]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     #[serde(default)]
     pub sa_token: Option<String>,
 }
@@ -1203,6 +1205,11 @@ impl BrokerService {
                 "nodes must not be empty".to_owned(),
             ));
         }
+        if req.request_id.is_some() && req.token.as_deref().is_none_or(str::is_empty) {
+            return Err(BrokerError::InvalidRequest(
+                "a request ID requires its signed SSH approval token".to_owned(),
+            ));
+        }
         // A revoke that waits in the spool has not reached the store yet, so the store still
         // shows the grant as active. Refuse to sign until the spool flushes, or the new serial
         // would sit outside the tombstone for as long as the store stays slow.
@@ -1296,11 +1303,45 @@ impl BrokerService {
                 ));
             }
             let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
+            if req.request_id != claims.request_id {
+                return Err(BrokerError::ClaimMismatch(
+                    "SSH request ID does not match the approval token".to_owned(),
+                ));
+            }
+            if claims.request_id.is_some()
+                && (claims.thread_id.as_deref() != Some(req.thread.as_str())
+                    || req.minutes != Some(claims.minutes)
+                    || req.nodes.len() != req_set.len()
+                    || !claims.nodes.as_ref().is_some_and(|nodes| {
+                        nodes.len() == req_set.len()
+                            && nodes.iter().all(|node| req_set.contains(node))
+                    }))
+            {
+                return Err(BrokerError::ClaimMismatch(
+                    "SSH thread, duration or nodes do not match the T3 approval".to_owned(),
+                ));
+            }
 
             // Look up existing active grant when extending or amending.
             let existing = existing_read.inspect_err(|_| {
                 self.metrics.record_store_error("get_active_grant");
             })?;
+            if claims.request_id.is_some()
+                && claims.kind == TokenKind::SshExtend
+                && existing.as_ref().is_none_or(|grant| {
+                    parse_scope_metadata(&grant.metadata).is_some()
+                        || grant
+                            .metadata
+                            .get("thread")
+                            .and_then(serde_json::Value::as_str)
+                            != Some(req.thread.as_str())
+                })
+            {
+                return Err(BrokerError::GrantError(
+                    "T3 approval can only extend a grant in the same pod and thread with no delegation"
+                        .to_owned(),
+                ));
+            }
 
             let approved_set: BTreeSet<String> = match (&existing, claims.kind) {
                 (Some(g), TokenKind::SshAmend) => {
@@ -1406,7 +1447,7 @@ impl BrokerService {
                         "jti": claims.jti,
                         "approval_tokens": [raw_token],
                     });
-                    if let Some(ref scoped) = scoped_meta {
+                    if let Some(ref scoped) = scoped_meta.filter(|_| claims.request_id.is_none()) {
                         apply_scope_metadata(&mut metadata, scoped);
                     }
                     let record = GrantRecord {

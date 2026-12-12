@@ -181,6 +181,7 @@ impl TestHarness {
             (&self.issuer_sk, "issuer-k1", "approval-service")
         };
         let claims = TokenClaims {
+            request_id: None,
             iss: iss.into(),
             aud: "keywarden:test-cluster".into(),
             kind,
@@ -247,6 +248,7 @@ impl TestHarness {
     ) -> String {
         let now = self.now();
         let claims = TokenClaims {
+            request_id: None,
             iss: "approval-service".into(),
             aud: "keywarden:test-cluster".into(),
             kind,
@@ -548,6 +550,7 @@ fn rollout_state_persistence_and_concurrent_flock_race() {
             &h.issuer_sk,
             "issuer-k1",
             &TokenClaims {
+                request_id: None,
                 iss: "approval-service".into(),
                 aud: "keywarden:test-cluster".into(),
                 kind: TokenKind::Ssh,
@@ -1379,6 +1382,7 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
                          grant_scope: Option<GrantScope>,
                          thread_id: Option<&str>| {
         let claims = TokenClaims {
+            request_id: None,
             iss: "approval-service".into(),
             aud: "keywarden:test-cluster".into(),
             kind,

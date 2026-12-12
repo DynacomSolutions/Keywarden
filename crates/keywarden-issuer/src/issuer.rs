@@ -155,13 +155,31 @@ pub fn issue_token(
     req: &IssueRequest,
     audit_path: Option<&Path>,
 ) -> Result<IssuedToken, IssuerError> {
-    let deployment_id = parse_deployment_id(&req.aud)?;
     let now = truncate_to_seconds(req.now.unwrap_or_else(OffsetDateTime::now_utc));
-    let exp = now + Duration::seconds(TOKEN_LIFETIME_SECONDS);
-    let iat_str = format_utc_rfc3339(now)?;
-    let exp_str = format_utc_rfc3339(exp)?;
-    let jti = generate_jti()?;
+    let window = IssueWindow {
+        iat: now,
+        exp: now + Duration::seconds(TOKEN_LIFETIME_SECONDS),
+        jti: generate_jti()?,
+        request_id: None,
+    };
+    issue_with_window(backend, req, audit_path, now, window)
+}
 
+pub(crate) struct IssueWindow {
+    pub iat: OffsetDateTime,
+    pub exp: OffsetDateTime,
+    pub jti: String,
+    pub request_id: Option<String>,
+}
+
+pub(crate) fn issue_with_window(
+    backend: &dyn SigningKeyBackend,
+    req: &IssueRequest,
+    audit_path: Option<&Path>,
+    now: OffsetDateTime,
+    window: IssueWindow,
+) -> Result<IssuedToken, IssuerError> {
+    let deployment_id = parse_deployment_id(&req.aud)?;
     let claims = TokenClaims {
         iss: backend.iss().to_owned(),
         aud: req.aud.clone(),
@@ -170,9 +188,9 @@ pub fn issue_token(
         session: req.session.clone(),
         nodes: req.nodes.clone(),
         minutes: req.minutes,
-        jti: jti.clone(),
-        iat: iat_str.clone(),
-        exp: exp_str,
+        jti: window.jti,
+        iat: format_utc_rfc3339(window.iat)?,
+        exp: format_utc_rfc3339(window.exp)?,
         approver: req.approver.clone(),
         version: SUPPORTED_VERSION,
         key: req.key_fp.clone(),
@@ -186,6 +204,7 @@ pub fn issue_token(
         grant_scope: req.grant_scope,
         thread_id: req.thread_id.clone(),
         target_threads: req.target_threads.clone(),
+        request_id: window.request_id,
     };
 
     let token = backend.sign_claims(&claims, req.max_grant_minutes)?;
@@ -199,8 +218,9 @@ pub fn issue_token(
     let verified =
         verify_token(&token, &ring, &verify_opts).map_err(IssuerError::SelfVerifyFailed)?;
 
+    let audit_timestamp = format_utc_rfc3339(truncate_to_seconds(now))?;
     let build_audit = |counter: u64| AuditEvent {
-        timestamp: iat_str,
+        timestamp: audit_timestamp,
         counter,
         kid: verified.kid,
         iss: verified.claims.iss.clone(),
