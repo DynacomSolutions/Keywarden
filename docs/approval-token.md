@@ -1,6 +1,6 @@
 # Approval token specification (draft)
 
-Status: version 1 implemented in `crates/keywarden-token`. The `keywarden-token` crate holds the reference implementation and the shared test vectors (`crates/keywarden-token/vectors/v1-approval-tokens.json`). Every issuer and every verifier must pass them in its own CI.
+The `keywarden-token` crate supports legacy version 1 and request-bound T3 SSH version 2. Each issuer and verifier must pass the applicable shared vectors in CI.
 
 ## 1. Purpose
 
@@ -12,7 +12,7 @@ An approval token proves that an owner allowed one specific access. The agent ca
 - The footer holds a JSON object with the key ID: `{"kid":"<id>"}`. A verifier rejects a footer that has any other field.
 - The payload is a JSON object. The claims are below.
 - A verifier rejects a token with any other PASETO version or purpose.
-- The implicit assertion is empty in version 1. The deployment ID is in `aud` (see section 3).
+- The implicit assertion is empty in both claim versions. The deployment ID is in `aud` (see section 3).
 
 ## 3. Claims
 
@@ -29,20 +29,20 @@ An approval token proves that an owner allowed one specific access. The agent ca
 | `iat` | string | Issuance time or the original T3 SSH decision time. |
 | `exp` | string | Ten minutes after `iat` for standard tokens. T3 SSH tokens can expire sooner. |
 | `approver` | string | The ID of the owner who approved. |
-| `version` | integer | The token specification version. Version 1 for this specification. |
+| `version` | integer | The token specification version. `1` for standard approvals. `2` for request-bound T3 SSH approvals. |
 | `key` | string | Optional. The SHA-256 fingerprint of the agent public key. Use it when the agent makes the key before it asks. A verifier that finds `key` rejects a request with another key. |
 | `tenant` | string | Required for `db-read` only. The target database tenant name. |
 | `secret` | string | Required for `cloudwarden-secret` only. The approved secret reference. |
 | `account` | string | Required for `gws-token` only. The target Google Workspace account. |
 | `scope` | string | Required for `gws-token` only. Either `readonly` or `readwrite`. |
-| `request_id` | string | Exact request ID for a verified [T3 SSH approval](t3-ssh-approval.md). Requires `thread_id` and `key`. |
+| `request_id` | string | Required in v2. Absent in v1. Binds a verified [T3 SSH approval](t3-ssh-approval.md) to one request. Requires `thread_id` and `key`. |
 
 Rules for the values:
 
 - `iat` and `exp` are RFC 3339 strings in UTC (the PASETO registered claim format).
 - A verifier rejects a token if a claim is missing, has the wrong type, or is unknown for the stated `version`.
-- Clock skew is 30 seconds. A verifier rejects a token when `iat` is more than 30 seconds in the future. It also rejects a token when now is more than 30 seconds after `exp`.
-- A token with `request_id` is valid only for `ssh` or `ssh-extend`. Its redemption interval starts at `iat` and ends before `exp`, with no clock skew. The grant remains bound to the approved pod and does not support delegation.
+- Version 1 allows 30 seconds of clock skew. A verifier rejects a token when `iat` is more than 30 seconds in the future. It also rejects a token when now is more than 30 seconds after `exp`.
+- Version 2 supports `ssh` and `ssh-extend`. It uses whole-second timestamps and a positive lifetime of at most 600 seconds. Redemption requires `iat <= now < exp` with zero skew. The grant stays bound to its original pod and thread.
 
 ## 4. Kinds and limits
 
@@ -85,9 +85,11 @@ The signer checks the token itself. It gets the token and the request from the b
 **First sign** (a new grant, or an `ssh-extend` token):
 
 1. The signature is valid for a trusted `kid` and `iss`.
-2. `aud`, `kind`, `version`, the skew rule and `exp` hold. Now is not after `exp` plus 30 seconds.
+2. `aud`, `kind`, `version`, and the applicable time rules in section 3 hold.
 3. `pod`, the requested nodes and the requested life match the claims and the limits in section 4. For `ssh-extend`, the grant must exist in the signer state.
 4. The `jti` is not in the signer state. The signer stores the token, `jti`, pod, session, key fingerprint, nodes, the first grant time and the window end in a state file. The file is readable only by the signer user (mode 0700 folder). A second first sign of the same `jti` is refused.
+
+For v2, the signer requires the RPC `request_id` to equal the signed claim. It also checks the exact worker thread, requested duration and nodes. On an extension, the signer verifies the stored original approval and requires the same thread, pod, session, key and node set.
 
 **Amend sign** (an `ssh-amend` token):
 
@@ -123,15 +125,16 @@ If the state is lost (for example the host folder is removed), the signer refuse
 |---|---|---|
 | `approval_cancel` | The issuer (insert only) | `jti`, the time, the reason. |
 | `approval_spent` | The broker | `jti`, the time, the grant it created. |
+| `t3_ssh_decision_scope` | The broker | Request scope and the latest verified T3 owner Deny timestamp. |
 
-An owner Deny or Cancel after the token was issued inserts the `jti` into `approval_cancel`. A cancel before the token is spent stops it. A cancel after the spend does not stop the grant. The owner then uses revoke.
+Legacy cancellation inserts the `jti` into `approval_cancel`. For v2, the broker checks current owner state before it serialises redemption and signed Deny on the request scope row. A committed Deny blocks unspent approvals with `iat` at or before the Deny timestamp. The owner uses explicit revoke for active grants.
 
 ## 9. Versioning
 
 - A new claim set gets a new `version` number.
-- A verifier accepts the current version and the one before it for one release.
+- Verifiers accept v1 and v2. Standard issuance continues to use v1. Deploy both v2 verifiers and the cancellation store before enabling v2 issuance.
 - The test vectors hold a valid token and an invalid token for each rule in this document.
 
 ## 10. Test vectors
 
-The vectors live in `crates/keywarden-token/vectors/v1-approval-tokens.json`. The file holds the trusted keys, the deployment ID, each token, the verification time and the expected result or error code. Issuers and verifiers in other repositories copy the same file into their CI.
+The files in `crates/keywarden-token/vectors/` hold the trusted keys, deployment ID, signed tokens, verification times and expected results. Version 2 adds `v2-t3-ssh-approval-tokens.json` and keeps the v1 file intact. The v1 unsupported-version vector contains a v2 token without its required binding. A v2 verifier reports an invalid claim for that vector.

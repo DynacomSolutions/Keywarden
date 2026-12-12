@@ -585,6 +585,72 @@ impl Store for PostgresStore {
             .await
     }
 
+    async fn spend_t3_ssh_nonce(
+        &self,
+        scope: &str,
+        decided_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        self.run_with_retry(|client| async move {
+            // The upsert locks the scope row and returns its latest committed value,
+            // even if a denial committed after the snapshot of this statement.
+            let row = client
+                .query_one(
+                    "WITH scope AS (
+                    INSERT INTO t3_ssh_decision_scope AS existing (scope) VALUES ($1)
+                    ON CONFLICT (scope) DO UPDATE SET denied_at = existing.denied_at
+                    RETURNING denied_at
+                 ), validity AS MATERIALIZED (
+                    SELECT denied_at, clock_timestamp() < $6 AS fresh FROM scope
+                 ), cancelled AS (
+                    SELECT 1 FROM validity WHERE denied_at >= $2
+                    UNION ALL SELECT 1 FROM approval_cancel WHERE jti = $3
+                 ), ins AS (
+                    INSERT INTO approval_spent (jti, grant_id, spent_at)
+                    SELECT $3, $4, $5 FROM validity
+                    WHERE fresh AND NOT EXISTS (SELECT 1 FROM cancelled)
+                    ON CONFLICT (jti) DO NOTHING RETURNING 1
+                 )
+                 SELECT EXISTS (SELECT 1 FROM ins) AS spent,
+                        EXISTS (SELECT 1 FROM approval_spent WHERE jti = $3) AS prior,
+                        EXISTS (SELECT 1 FROM cancelled) AS cancelled,
+                        (SELECT fresh FROM validity) AS fresh",
+                    &[&scope, &decided_at, &jti, &grant_id, &at, &expires_at],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            if !row.get::<_, bool>("fresh") {
+                return Err(keywarden_token::TokenError::Expired.into());
+            }
+            Ok(if row.get("spent") {
+                SpendOutcome::Spent
+            } else if row.get::<_, bool>("cancelled") && !row.get::<_, bool>("prior") {
+                SpendOutcome::Cancelled
+            } else {
+                SpendOutcome::AlreadySpent
+            })
+        })
+        .await
+    }
+
+    async fn deny_t3_ssh(
+        &self,
+        scope: &str,
+        decided_at: OffsetDateTime,
+    ) -> Result<(), BrokerError> {
+        self.run_with_retry(|client| async move {
+            client.execute(
+                "INSERT INTO t3_ssh_decision_scope AS existing (scope, denied_at) VALUES ($1, $2)
+                 ON CONFLICT (scope) DO UPDATE SET denied_at = GREATEST(existing.denied_at, EXCLUDED.denied_at)",
+                &[&scope, &decided_at],
+            ).await.map_err(|e| self.classify_pg_error(e))?;
+            Ok(())
+        }).await
+    }
+
     async fn cancel_nonce(
         &self,
         jti: &str,

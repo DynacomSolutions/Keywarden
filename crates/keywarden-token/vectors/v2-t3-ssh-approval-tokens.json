@@ -1,0 +1,74 @@
+{
+  "spec_version": 2,
+  "deployment_id": "cluster-test",
+  "keys": [
+    {
+      "kid": "approval-k1",
+      "iss": "approval-service",
+      "public_key_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    }
+  ],
+  "vectors": [
+    {
+      "name": "v1-compatibility",
+      "description": "Accept v1 within its legacy skew allowance",
+      "token": "v4.public.eyJpc3MiOiJhcHByb3ZhbC1zZXJ2aWNlIiwiYXVkIjoia2V5d2FyZGVuOmNsdXN0ZXItdGVzdCIsImtpbmQiOiJzc2giLCJwb2QiOiJwb2QtdWlkLTAwMTEyMjMzIiwic2Vzc2lvbiI6InNlc3MtYWJjZGVmIiwibm9kZXMiOlsiZXUzIiwiaHExIl0sIm1pbnV0ZXMiOjMwLCJqdGkiOiJ2ZWNfbm9uY2VfMTI4Yml0c18wMDAwMDEiLCJpYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImV4cCI6IjIwMjYtMTItMDFUMTI6MTA6MDBaIiwiYXBwcm92ZXIiOiJvd25lci0xIiwidmVyc2lvbiI6MX2WIzhGgKPYS210A8xX22nHbNp5_JMPyxleZ3B3iYSLnf_IYZXZyZG7eNSjMIGPtb_YrUBrv6w2EmlFT0fF9QoI.eyJraWQiOiJhcHByb3ZhbC1rMSJ9",
+      "verify_at": "2026-12-01T11:59:59Z",
+      "ignore_expiry": false,
+      "expect_ok": true
+    },
+    {
+      "name": "v2-valid",
+      "description": "Accept request-bound SSH approval before expiry",
+      "token": "v4.public.eyJpc3MiOiJhcHByb3ZhbC1zZXJ2aWNlIiwiYXVkIjoia2V5d2FyZGVuOmNsdXN0ZXItdGVzdCIsImtpbmQiOiJzc2giLCJwb2QiOiJwb2QtdWlkLTAwMTEyMjMzIiwic2Vzc2lvbiI6InNlc3MtYWJjZGVmIiwibm9kZXMiOlsiZXUzIiwiaHExIl0sIm1pbnV0ZXMiOjMwLCJqdGkiOiJ2ZWNfbm9uY2VfMTI4Yml0c18wMDAwMDEiLCJpYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImV4cCI6IjIwMjYtMTItMDFUMTI6MDA6MzBaIiwiYXBwcm92ZXIiOiJvd25lci0xIiwidmVyc2lvbiI6Miwia2V5IjoiU0hBMjU2OkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJ0aHJlYWRfaWQiOiJ3b3JrZXItdGhyZWFkIiwicmVxdWVzdF9pZCI6Im9yaWdpbmFsLXNzaC1yZXF1ZXN0In3Bo6J3c-j4KWc7l4JF23Wp5i41NpXbYu3sMWtQE0EHnT86wYiPXG884xHde8uGb-L2vgPTLuYUu0XWlck148oG.eyJraWQiOiJhcHByb3ZhbC1rMSJ9",
+      "verify_at": "2026-12-01T12:00:29Z",
+      "ignore_expiry": false,
+      "expect_ok": true
+    },
+    {
+      "name": "v2-exact-expiry",
+      "description": "Reject request-bound SSH approval at exact expiry",
+      "token": "v4.public.eyJpc3MiOiJhcHByb3ZhbC1zZXJ2aWNlIiwiYXVkIjoia2V5d2FyZGVuOmNsdXN0ZXItdGVzdCIsImtpbmQiOiJzc2giLCJwb2QiOiJwb2QtdWlkLTAwMTEyMjMzIiwic2Vzc2lvbiI6InNlc3MtYWJjZGVmIiwibm9kZXMiOlsiZXUzIiwiaHExIl0sIm1pbnV0ZXMiOjMwLCJqdGkiOiJ2ZWNfbm9uY2VfMTI4Yml0c18wMDAwMDEiLCJpYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImV4cCI6IjIwMjYtMTItMDFUMTI6MDA6MzBaIiwiYXBwcm92ZXIiOiJvd25lci0xIiwidmVyc2lvbiI6Miwia2V5IjoiU0hBMjU2OkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJ0aHJlYWRfaWQiOiJ3b3JrZXItdGhyZWFkIiwicmVxdWVzdF9pZCI6Im9yaWdpbmFsLXNzaC1yZXF1ZXN0In3Bo6J3c-j4KWc7l4JF23Wp5i41NpXbYu3sMWtQE0EHnT86wYiPXG884xHde8uGb-L2vgPTLuYUu0XWlck148oG.eyJraWQiOiJhcHByb3ZhbC1rMSJ9",
+      "verify_at": "2026-12-01T12:00:30Z",
+      "ignore_expiry": false,
+      "expect_ok": false,
+      "expect_error": "expired"
+    },
+    {
+      "name": "v2-no-early-skew",
+      "description": "Reject request-bound SSH approval before iat",
+      "token": "v4.public.eyJpc3MiOiJhcHByb3ZhbC1zZXJ2aWNlIiwiYXVkIjoia2V5d2FyZGVuOmNsdXN0ZXItdGVzdCIsImtpbmQiOiJzc2giLCJwb2QiOiJwb2QtdWlkLTAwMTEyMjMzIiwic2Vzc2lvbiI6InNlc3MtYWJjZGVmIiwibm9kZXMiOlsiZXUzIiwiaHExIl0sIm1pbnV0ZXMiOjMwLCJqdGkiOiJ2ZWNfbm9uY2VfMTI4Yml0c18wMDAwMDEiLCJpYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImV4cCI6IjIwMjYtMTItMDFUMTI6MDA6MzBaIiwiYXBwcm92ZXIiOiJvd25lci0xIiwidmVyc2lvbiI6Miwia2V5IjoiU0hBMjU2OkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJ0aHJlYWRfaWQiOiJ3b3JrZXItdGhyZWFkIiwicmVxdWVzdF9pZCI6Im9yaWdpbmFsLXNzaC1yZXF1ZXN0In3Bo6J3c-j4KWc7l4JF23Wp5i41NpXbYu3sMWtQE0EHnT86wYiPXG884xHde8uGb-L2vgPTLuYUu0XWlck148oG.eyJraWQiOiJhcHByb3ZhbC1rMSJ9",
+      "verify_at": "2026-12-01T11:59:59Z",
+      "ignore_expiry": false,
+      "expect_ok": false,
+      "expect_error": "issued_in_future"
+    },
+    {
+      "name": "v1-with-request-binding",
+      "description": "Reject a request ID in v1",
+      "token": "v4.public.eyJpc3MiOiJhcHByb3ZhbC1zZXJ2aWNlIiwiYXVkIjoia2V5d2FyZGVuOmNsdXN0ZXItdGVzdCIsImtpbmQiOiJzc2giLCJwb2QiOiJwb2QtdWlkLTAwMTEyMjMzIiwic2Vzc2lvbiI6InNlc3MtYWJjZGVmIiwibm9kZXMiOlsiZXUzIiwiaHExIl0sIm1pbnV0ZXMiOjMwLCJqdGkiOiJ2ZWNfbm9uY2VfMTI4Yml0c18wMDAwMDEiLCJpYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImV4cCI6IjIwMjYtMTItMDFUMTI6MTA6MDBaIiwiYXBwcm92ZXIiOiJvd25lci0xIiwidmVyc2lvbiI6MSwia2V5IjoiU0hBMjU2OkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJ0aHJlYWRfaWQiOiJ3b3JrZXItdGhyZWFkIiwicmVxdWVzdF9pZCI6Im9yaWdpbmFsLXNzaC1yZXF1ZXN0In2DZLg5-jalgYWwFpny7wydAqNYaOZrM7SfbWYueVTqWc0G--dyu0vrsFyBZ-01Umuh2fbXAfb87vlPr4sEi3gO.eyJraWQiOiJhcHByb3ZhbC1rMSJ9",
+      "verify_at": "2026-12-01T12:00:00Z",
+      "ignore_expiry": false,
+      "expect_ok": false,
+      "expect_error": "invalid_claim"
+    },
+    {
+      "name": "v2-without-request-binding",
+      "description": "Require a request ID in v2",
+      "token": "v4.public.eyJpc3MiOiJhcHByb3ZhbC1zZXJ2aWNlIiwiYXVkIjoia2V5d2FyZGVuOmNsdXN0ZXItdGVzdCIsImtpbmQiOiJzc2giLCJwb2QiOiJwb2QtdWlkLTAwMTEyMjMzIiwic2Vzc2lvbiI6InNlc3MtYWJjZGVmIiwibm9kZXMiOlsiZXUzIiwiaHExIl0sIm1pbnV0ZXMiOjMwLCJqdGkiOiJ2ZWNfbm9uY2VfMTI4Yml0c18wMDAwMDEiLCJpYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImV4cCI6IjIwMjYtMTItMDFUMTI6MDA6MzBaIiwiYXBwcm92ZXIiOiJvd25lci0xIiwidmVyc2lvbiI6Miwia2V5IjoiU0hBMjU2OkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJ0aHJlYWRfaWQiOiJ3b3JrZXItdGhyZWFkIn02s3O892XMFuvZ-_BuUOpm9Xsq38DN3MFypjRdfUZ_sMyjBVHJieNGSaWyrsKqi8yXUj5P25HHBdg1PuJQ3AwF.eyJraWQiOiJhcHByb3ZhbC1rMSJ9",
+      "verify_at": "2026-12-01T12:00:00Z",
+      "ignore_expiry": false,
+      "expect_ok": false,
+      "expect_error": "invalid_claim"
+    },
+    {
+      "name": "unsupported-future-version",
+      "description": "Reject an unknown claim version",
+      "token": "v4.public.eyJpc3MiOiJhcHByb3ZhbC1zZXJ2aWNlIiwiYXVkIjoia2V5d2FyZGVuOmNsdXN0ZXItdGVzdCIsImtpbmQiOiJzc2giLCJwb2QiOiJwb2QtdWlkLTAwMTEyMjMzIiwic2Vzc2lvbiI6InNlc3MtYWJjZGVmIiwibm9kZXMiOlsiZXUzIiwiaHExIl0sIm1pbnV0ZXMiOjMwLCJqdGkiOiJ2ZWNfbm9uY2VfMTI4Yml0c18wMDAwMDEiLCJpYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImV4cCI6IjIwMjYtMTItMDFUMTI6MDA6MzBaIiwiYXBwcm92ZXIiOiJvd25lci0xIiwidmVyc2lvbiI6Mywia2V5IjoiU0hBMjU2OkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJ0aHJlYWRfaWQiOiJ3b3JrZXItdGhyZWFkIiwicmVxdWVzdF9pZCI6Im9yaWdpbmFsLXNzaC1yZXF1ZXN0In2IwrXY1-qu982gp3sYYIW08DAsUH8XF8S8Ch-b9P2p3F23-2PZ9DpDTEkMrcz4lVzE5K-i-f147GTVjEHrAmME.eyJraWQiOiJhcHByb3ZhbC1rMSJ9",
+      "verify_at": "2026-12-01T12:00:00Z",
+      "ignore_expiry": false,
+      "expect_ok": false,
+      "expect_error": "unsupported_version"
+    }
+  ]
+}

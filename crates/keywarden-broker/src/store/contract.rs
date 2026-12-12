@@ -73,6 +73,66 @@ where
         .expect("spend after cancel returns outcome");
     assert_eq!(outcome, SpendOutcome::Cancelled);
 
+    let t3_scope = format!("{prefix}-t3-request");
+    let t3_grant = format!("{prefix}-t3-grant");
+    let prior = format!("{prefix}-t3-already-spent");
+    let old = format!("{prefix}-t3-unspent");
+    let later = format!("{prefix}-t3-later-allow");
+    let expires = now + Duration::minutes(5);
+    let before_denial = now - Duration::seconds(1);
+    assert_eq!(
+        store
+            .spend_t3_ssh_nonce(&t3_scope, before_denial, expires, &prior, &t3_grant, now)
+            .await
+            .unwrap(),
+        SpendOutcome::Spent
+    );
+    store.deny_t3_ssh(&t3_scope, now).await.unwrap();
+    let reopened = reopen().await;
+    reopened
+        .deny_t3_ssh(&t3_scope, before_denial)
+        .await
+        .unwrap();
+    for timestamp in [before_denial, now] {
+        assert_eq!(
+            reopened
+                .spend_t3_ssh_nonce(&t3_scope, timestamp, expires, &old, &t3_grant, now)
+                .await
+                .unwrap(),
+            SpendOutcome::Cancelled
+        );
+    }
+    assert_eq!(
+        reopened
+            .spend_t3_ssh_nonce(&t3_scope, before_denial, expires, &prior, &t3_grant, now)
+            .await
+            .unwrap(),
+        SpendOutcome::AlreadySpent
+    );
+    assert_eq!(
+        reopened
+            .spend_t3_ssh_nonce(
+                &t3_scope,
+                now + Duration::seconds(1),
+                expires,
+                &later,
+                &t3_grant,
+                now
+            )
+            .await
+            .unwrap(),
+        SpendOutcome::Spent
+    );
+
+    assert!(matches!(
+        reopened
+            .spend_t3_ssh_nonce(&t3_scope, before_denial, now, &old, &t3_grant, now)
+            .await,
+        Err(BrokerError::InvalidToken(
+            keywarden_token::TokenError::Expired
+        ))
+    ));
+
     // 4. Shadow spend does not spend the real nonce, and respects approval_cancel.
     let shadow_jti = format!("{prefix}-shadow-jti-0123456789abc");
     assert_eq!(

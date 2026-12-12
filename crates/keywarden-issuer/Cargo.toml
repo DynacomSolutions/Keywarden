@@ -22,7 +22,6 @@ keywarden-token = { path = "../keywarden-token" }
 rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
 thiserror.workspace = true
 time.workspace = true
 zeroize = { version = "1", features = ["derive"] }

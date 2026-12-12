@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1"
+ed25519-dalek.workspace = true
 hex.workspace = true
 keywarden-aws-gate = { path = "../keywarden-aws-gate" }
 keywarden-db-gate = { path = "../keywarden-db-gate" }
@@ -36,7 +37,6 @@ zeroize = "1"
 
 [dev-dependencies]
 base64.workspace = true
-ed25519-dalek.workspace = true
 keywarden-issuer = { path = "../keywarden-issuer" }
 rand = "0.8"
 rsa = { version = "0.9", features = ["pem"] }

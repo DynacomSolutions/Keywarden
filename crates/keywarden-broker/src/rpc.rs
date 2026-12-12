@@ -8,12 +8,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use keywarden_token::t3_ssh::{SignedT3SshEvidence, MAX_EVIDENCE_BYTES};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -217,6 +218,29 @@ pub enum NodeResponse {
     ListRevocations {
         ok: bool,
         revocations: Vec<RevocationRecord>,
+    },
+    Error {
+        ok: bool,
+        code: String,
+        retryable: bool,
+        error: String,
+    },
+}
+
+/// Request on the private T3 SSH cancellation socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CancellationRequest {
+    CancelT3Ssh { evidence: SignedT3SshEvidence },
+}
+
+/// Response on the private T3 SSH cancellation socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CancellationResponse {
+    Cancelled {
+        ok: bool,
+        cancelled: bool,
     },
     Error {
         ok: bool,
@@ -443,7 +467,11 @@ pub fn publish_symlink_atomically(
         .file_name()
         .ok_or_else(|| BrokerError::Config("target socket has no filename".to_owned()))?;
     let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_link = dir.join(format!(".keywarden-link-{}-{seq}", std::process::id()));
+    let tmp_link = dir.join(format!(
+        ".{}-link-{}-{seq}",
+        target_name.to_string_lossy(),
+        std::process::id()
+    ));
     let _ = fs::remove_file(&tmp_link);
     symlink(target_name, &tmp_link)
         .map_err(|e| BrokerError::Io(format!("create temp symlink: {e}")))?;
@@ -462,6 +490,7 @@ pub struct NodeServer {
     socket_id: (u64, u64),
     allowed_uid: u32,
     service: Arc<BrokerService>,
+    cancellation_only: bool,
 }
 
 impl std::fmt::Debug for NodeServer {
@@ -482,16 +511,100 @@ impl NodeServer {
         allowed_uid: u32,
         service: Arc<BrokerService>,
     ) -> Result<Self, BrokerError> {
-        let socket_path = socket_path.into();
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| BrokerError::Io(format!("create node socket dir: {e}")))?;
+        Self::bind_private(socket_path.into(), allowed_uid, service, false)
+    }
+
+    /// Binds a separate cancellation-only socket, with mode 0660 and an exact peer UID.
+    /// The caller must provision a private parent directory outside agent mounts.
+    pub fn bind_t3_ssh_cancellation(
+        socket_path: impl Into<PathBuf>,
+        allowed_uid: u32,
+        service: Arc<BrokerService>,
+    ) -> Result<Self, BrokerError> {
+        Self::bind_private(socket_path.into(), allowed_uid, service, true)
+    }
+
+    /// Derives the short per-pod endpoint for a stable cancellation socket path.
+    pub fn t3_ssh_pod_socket_path(stable: &Path, pod_uid: &str) -> Result<PathBuf, BrokerError> {
+        if pod_uid.is_empty()
+            || pod_uid.len() > 40
+            || !pod_uid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(BrokerError::Config(
+                "invalid broker pod UID for cancellation socket".into(),
+            ));
         }
-        let _ = fs::remove_file(&socket_path);
+        Ok(stable.with_file_name(format!("c-{pod_uid}.sock")))
+    }
+
+    /// Publishes the stable cancellation link. Call after broker warm readiness.
+    pub fn publish_t3_ssh_cancellation(&self, stable: &Path) -> Result<(), BrokerError> {
+        if !self.cancellation_only
+            || self.socket_path.parent() != stable.parent()
+            || self.socket_path == stable
+        {
+            return Err(BrokerError::Config(
+                "invalid stable cancellation socket path".into(),
+            ));
+        }
+        match fs::symlink_metadata(stable) {
+            Ok(meta) if meta.is_symlink() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(BrokerError::Config(
+                    "stable cancellation path must be a symlink".into(),
+                ))
+            }
+        }
+        publish_symlink_atomically(&self.socket_path, stable)
+    }
+
+    fn bind_private(
+        socket_path: PathBuf,
+        allowed_uid: u32,
+        service: Arc<BrokerService>,
+        cancellation_only: bool,
+    ) -> Result<Self, BrokerError> {
+        if let Some(parent) = socket_path.parent() {
+            if cancellation_only {
+                let info = fs::symlink_metadata(parent).map_err(|e| {
+                    BrokerError::Io(format!("stat cancellation socket directory: {e}"))
+                })?;
+                if !info.is_dir()
+                    || info.mode() & 0o027 != 0
+                    || info.uid() != rustix::process::geteuid().as_raw()
+                {
+                    return Err(BrokerError::Config(
+                        "cancellation socket directory must be private and owner-writable only"
+                            .into(),
+                    ));
+                }
+            } else {
+                fs::create_dir_all(parent)
+                    .map_err(|e| BrokerError::Io(format!("create node socket dir: {e}")))?;
+            }
+        }
+        if cancellation_only {
+            match fs::symlink_metadata(&socket_path) {
+                Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket_path)
+                    .map_err(|e| BrokerError::Io(format!("replace cancellation socket: {e}")))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    return Err(BrokerError::Config(
+                        "cancellation socket path is not a socket".into(),
+                    ))
+                }
+            }
+        } else {
+            let _ = fs::remove_file(&socket_path);
+        }
         let listener = UnixListener::bind(&socket_path).map_err(|e| {
             BrokerError::Io(format!("bind node socket '{}': {e}", socket_path.display()))
         })?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+        let mode = if cancellation_only { 0o660 } else { 0o600 };
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(mode))
             .map_err(|e| BrokerError::Io(format!("chmod node socket: {e}")))?;
         let meta = fs::symlink_metadata(&socket_path)
             .map_err(|e| BrokerError::Io(format!("stat node socket: {e}")))?;
@@ -501,6 +614,7 @@ impl NodeServer {
             socket_id: (meta.dev(), meta.ino()),
             allowed_uid,
             service,
+            cancellation_only,
         })
     }
 
@@ -540,9 +654,14 @@ impl NodeServer {
                             };
                             let svc = Arc::clone(&self.service);
                             let allowed_uid = self.allowed_uid;
+                            let cancellation_only = self.cancellation_only;
                             tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_node_conn(stream, allowed_uid, svc).await;
+                                if cancellation_only {
+                                    handle_cancellation_conn(stream, allowed_uid, svc).await;
+                                } else {
+                                    handle_node_conn(stream, allowed_uid, svc).await;
+                                }
                             });
                         }
                         Err(e) => return Err(BrokerError::Io(format!("node accept error: {e}"))),
@@ -762,6 +881,50 @@ async fn handle_node_conn(mut stream: UnixStream, allowed_uid: u32, service: Arc
             }
         }
     }
+}
+
+async fn handle_cancellation_conn(
+    mut stream: UnixStream,
+    allowed_uid: u32,
+    service: Arc<BrokerService>,
+) {
+    let response = match peer_credentials(&stream) {
+        Ok(peer) if peer.uid == allowed_uid => {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&mut stream).take((MAX_EVIDENCE_BYTES + 128) as u64);
+            match tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line)).await {
+                Ok(Ok(_)) if line.ends_with('\n') => {
+                    match serde_json::from_str::<CancellationRequest>(&line) {
+                        Ok(CancellationRequest::CancelT3Ssh { evidence }) => {
+                            service.cancel_t3_ssh(&evidence).await
+                        }
+                        Err(_) => Err(BrokerError::InvalidRequest(
+                            "invalid T3 SSH cancellation request".into(),
+                        )),
+                    }
+                }
+                _ => Err(BrokerError::InvalidRequest(
+                    "missing or oversized T3 SSH cancellation request".into(),
+                )),
+            }
+        }
+        _ => Err(BrokerError::UnauthorizedPeer(
+            "T3 SSH cancellation requires the configured peer UID".into(),
+        )),
+    };
+    let response = match response {
+        Ok(()) => CancellationResponse::Cancelled {
+            ok: true,
+            cancelled: true,
+        },
+        Err(e) => CancellationResponse::Error {
+            ok: false,
+            code: e.code().to_owned(),
+            retryable: e.is_retryable(),
+            error: e.to_string(),
+        },
+    };
+    let _ = tokio::time::timeout(BUSY_WRITE_TIMEOUT, write_json_line(&mut stream, &response)).await;
 }
 
 async fn dispatch_node(line: &str, service: &BrokerService) -> NodeResponse {

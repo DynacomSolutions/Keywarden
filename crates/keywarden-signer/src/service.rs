@@ -78,6 +78,9 @@ pub struct SignRequest {
     pub minutes: Option<u32>,
     #[serde(default)]
     pub token: Option<String>,
+    /// Request ID from the worker RPC for a request-bound approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     #[serde(default)]
     pub attestations: Vec<String>,
     /// Parent pod UID when signing on behalf of an authorised child or target thread.
@@ -203,6 +206,11 @@ impl SignerService {
                 "delegation fields cannot be combined with an approval token".into(),
             ));
         }
+        if req.request_id.is_some() && req.token.is_none() {
+            return Err(E::InvalidRequest(
+                "request ID requires an approval token".into(),
+            ));
+        }
         match (
             req.token.as_deref(),
             req.delegated_from_pod.as_deref(),
@@ -313,6 +321,7 @@ impl SignerService {
             claims.kind.is_ssh(),
             E::InvalidTokenKind(claims.kind.as_str()),
         )?;
+        ensure(claims.request_id == req.request_id, cm("request_id"))?;
         if claims.request_id.is_some() {
             ensure(
                 claims.thread_id.as_deref() == Some(req.thread.as_str())
@@ -349,6 +358,27 @@ impl SignerService {
                     let cur = parse_utc_rfc3339(&g.window_end, "window_end")?;
                     ensure(now < cur, E::GrantExpired)?;
                     ensure(g.key_fingerprint == key_fp, E::KeyFingerprintMismatch)?;
+                    let original = g.tokens.first().ok_or(E::GrantNotFound)?;
+                    let first = self
+                        .verify_approval(original, Some(key_fp), now, true)?
+                        .claims;
+                    if first.request_id.is_some() || claims.request_id.is_some() {
+                        ensure(
+                            first.kind == TokenKind::Ssh
+                                && first.pod == req.pod
+                                && first.session == req.session
+                                && first.request_id.is_some()
+                                && claims.request_id.is_some()
+                                && first.thread_id == claims.thread_id
+                                && first.grant_scope.unwrap_or_default()
+                                    == claims.grant_scope.unwrap_or_default()
+                                && first.nodes.as_ref().is_some_and(|nodes| {
+                                    nodes.len() == tok_nodes.len()
+                                        && nodes.iter().all(|n| tok_nodes.contains(n))
+                                }),
+                            cm("stored T3 owner or scope"),
+                        )?;
+                    }
                     if claims.kind == TokenKind::SshExtend {
                         let ok = *req_nodes == tok_nodes && tok_nodes == g.approved_nodes;
                         ensure(ok, nm("extend"))?;

@@ -213,6 +213,7 @@ impl TestHarness {
         let now = self.now();
         let attestations = nodes.iter().map(|n| self.attest(n, now)).collect();
         SignRequest {
+            request_id: None,
             pod: "pod-123".into(),
             session: "sess-abc".into(),
             user: pod_principal(),
@@ -275,6 +276,78 @@ impl TestHarness {
         };
         sign_token(&self.issuer_sk, "issuer-k1", &claims).expect("sign scoped token")
     }
+}
+
+#[test]
+fn t3_signer_enforces_request_id_and_original_extension_scope() {
+    let h = TestHarness::new();
+    let signer = h.service();
+    let make_token = |kind, nodes: &[&str], thread: &str, request_id: &str| {
+        let v1 = h.token(kind, nodes, 5, "fixture_t3_nonce_0000000", false);
+        let mut claims = keywarden_token::verify_token(
+            &v1,
+            &h.issuer_ring,
+            &keywarden_token::VerifyOptions::new("test-cluster", h.now()),
+        )
+        .unwrap()
+        .claims;
+        claims.version = keywarden_token::T3_SSH_VERSION;
+        claims.jti = format!("fixture_t3_nonce_{request_id}");
+        claims.request_id = Some(request_id.to_owned());
+        claims.thread_id = Some(thread.to_owned());
+        claims.key = Some(
+            keywarden_signer::parse_ed25519_public_key(&h.user_pub)
+                .unwrap()
+                .1,
+        );
+        sign_token(&h.issuer_sk, "issuer-k1", &claims).unwrap()
+    };
+    let original = make_token(TokenKind::Ssh, &["node-a"], "thr-1", "request-original");
+    let mut req = h.base_req(&["node-a"], Some(5), Some(original));
+    assert!(
+        matches!(signer.sign(&req), Err(SignerError::ClaimMismatch(field)) if field == "request_id")
+    );
+    req.request_id = Some("request-wrong".into());
+    assert!(
+        matches!(signer.sign(&req), Err(SignerError::ClaimMismatch(field)) if field == "request_id")
+    );
+    req.request_id = Some("request-original".into());
+    signer.sign(&req).unwrap();
+
+    let legacy = h.token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        5,
+        "legacy_extension_nonce_0000",
+        false,
+    );
+    assert!(
+        matches!(signer.sign(&h.base_req(&["node-a"], Some(5), Some(legacy))),
+        Err(SignerError::ClaimMismatch(field)) if field == "stored T3 owner or scope")
+    );
+    for (node, thread) in [("node-a", "another-thread"), ("node-b", "thr-1")] {
+        let token = make_token(TokenKind::SshExtend, &[node], thread, "request-extension");
+        let mut extend = h.base_req(&[node], Some(5), Some(token));
+        extend.thread = thread.into();
+        extend.request_id = Some("request-extension".into());
+        assert!(
+            matches!(signer.sign(&extend), Err(SignerError::ClaimMismatch(field))
+            if field == "stored T3 owner or scope")
+        );
+    }
+    let valid = make_token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        "thr-1",
+        "request-extension",
+    );
+    let mut extend = h.base_req(&["node-a"], Some(5), Some(valid));
+    extend.request_id = Some("request-original".into());
+    assert!(
+        matches!(signer.sign(&extend), Err(SignerError::ClaimMismatch(field)) if field == "request_id")
+    );
+    extend.request_id = Some("request-extension".into());
+    signer.sign(&extend).unwrap();
 }
 
 #[test]
@@ -986,6 +1059,7 @@ fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
 
     let child_principal = keywarden_token::derive_principal("pod-child");
     let mut diff_pod = SignRequest {
+        request_id: None,
         pod: "pod-child".into(),
         session: "sess-child".into(),
         user: child_principal.clone(),
@@ -1197,6 +1271,7 @@ fn cross_node_delegated_sign_verifies_signed_tokens_offline_without_local_state(
     .expect("exp str");
 
     let mut req_b = SignRequest {
+        request_id: None,
         pod: "pod-child-b".into(),
         session: "sess-child-b".into(),
         user: child_principal.clone(),
@@ -1324,6 +1399,7 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
 
     // Stale SshExtend from older grant must be rejected.
     let req_stale_extend = SignRequest {
+        request_id: None,
         pod: "pod-child-b".into(),
         session: "sess-child-b".into(),
         user: child_principal.clone(),

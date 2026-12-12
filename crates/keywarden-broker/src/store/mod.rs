@@ -27,6 +27,7 @@ pub const MIGRATIONS_SQL: &[&str] = &[
     INIT_MIGRATION_SQL,
     LABEL_SWEEP_INDEX_MIGRATION_SQL,
     THREAD_SCOPE_INDEX_MIGRATION_SQL,
+    include_str!("../../migrations/004_t3_ssh_denials.sql"),
 ];
 
 /// Grant kind stored in the `grant` and `audit` tables.
@@ -424,6 +425,32 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         grant_id: &str,
         at: OffsetDateTime,
     ) -> Result<SpendOutcome, BrokerError>;
+
+    /// Atomically spends a T3 SSH approval unless an equal or later Deny is recorded.
+    async fn spend_t3_ssh_nonce(
+        &self,
+        _scope: &str,
+        _decided_at: OffsetDateTime,
+        _expires_at: OffsetDateTime,
+        _jti: &str,
+        _grant_id: &str,
+        _at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        Err(BrokerError::Store(
+            "T3 SSH decision persistence is unavailable".into(),
+        ))
+    }
+
+    /// Records a denial and blocks redemption of earlier approvals for the same scope.
+    async fn deny_t3_ssh(
+        &self,
+        _scope: &str,
+        _decided_at: OffsetDateTime,
+    ) -> Result<(), BrokerError> {
+        Err(BrokerError::Store(
+            "T3 SSH decision persistence is unavailable".into(),
+        ))
+    }
 
     /// Atomically spends `jti` into `shadow_approval_spent` and checks `approval_cancel`.
     ///

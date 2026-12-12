@@ -47,7 +47,8 @@ const LIVENESS_MAX_RESPONSE: u64 = 4096;
 async fn probe_socket(path: &PathBuf) -> bool {
     let round_trip = async {
         let mut stream = UnixStream::connect(path).await.ok()?;
-        stream.write_all(b"{\"op\":\"healthz\"}\n").await.ok()?;
+        // A listener can answer and close before a peer with the wrong UID writes.
+        let _ = stream.write_all(b"{\"op\":\"healthz\"}\n").await;
         let mut reader = BufReader::new(stream.take(LIVENESS_MAX_RESPONSE));
         let mut line = String::new();
         loop {

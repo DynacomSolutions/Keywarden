@@ -25,6 +25,9 @@ pub enum BrokerError {
     /// Approval token nonce was cancelled before use.
     #[error("approval token cancelled")]
     TokenCancelled,
+    /// The private T3 owner check failed or returned an invalid response.
+    #[error("T3 SSH owner check unavailable: {0}")]
+    T3SshCheckUnavailable(String),
     /// Token claims do not match the caller identity or request.
     #[error("claim mismatch: {0}")]
     ClaimMismatch(String),
@@ -114,6 +117,7 @@ impl BrokerError {
             Self::InvalidToken(_) => "invalid_token",
             Self::TokenSpent => "token_spent",
             Self::TokenCancelled => "token_cancelled",
+            Self::T3SshCheckUnavailable(_) => "t3_ssh_check_unavailable",
             Self::ClaimMismatch(_) => "claim_mismatch",
             Self::NodeError(_) => "node_error",
             Self::TargetPolicy(_) => "target_policy",
@@ -144,6 +148,7 @@ impl BrokerError {
             self,
             Self::StoreUnavailable(_)
                 | Self::SignerUnavailable(_)
+                | Self::T3SshCheckUnavailable(_)
                 | Self::DbGateUnavailable(_)
                 | Self::DbGateFailed {
                     retryable: true,

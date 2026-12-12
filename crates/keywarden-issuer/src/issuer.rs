@@ -7,7 +7,7 @@ use base64::Engine;
 use keywarden_token::{
     format_utc_rfc3339, verify_token, GrantScope, GwsScope, TokenClaims, TokenKind, TrustedKeyRing,
     VerifiedToken, VerifyOptions, DEFAULT_MAX_GRANT_MINUTES, MIN_JTI_LEN, SUPPORTED_VERSION,
-    TOKEN_LIFETIME_SECONDS,
+    T3_SSH_VERSION, TOKEN_LIFETIME_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset};
@@ -192,7 +192,11 @@ pub(crate) fn issue_with_window(
         iat: format_utc_rfc3339(window.iat)?,
         exp: format_utc_rfc3339(window.exp)?,
         approver: req.approver.clone(),
-        version: SUPPORTED_VERSION,
+        version: if window.request_id.is_some() {
+            T3_SSH_VERSION
+        } else {
+            SUPPORTED_VERSION
+        },
         key: req.key_fp.clone(),
         tenant: req.tenant.clone(),
         secret: req.secret.clone(),

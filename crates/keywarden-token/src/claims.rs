@@ -6,8 +6,10 @@ use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::error::TokenError;
 
-/// Current approval token specification version.
+/// Legacy approval token specification version.
 pub const SUPPORTED_VERSION: u32 = 1;
+/// Request-bound T3 SSH approval token version.
+pub const T3_SSH_VERSION: u32 = 2;
 
 /// Required token lifetime (`exp - iat`): 10 minutes.
 pub const TOKEN_LIFETIME_SECONDS: i64 = 600;
@@ -133,7 +135,7 @@ impl TokenFooter {
     }
 }
 
-/// Approval token payload claims (version 1).
+/// Approval token payload claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenClaims {
@@ -160,7 +162,7 @@ pub struct TokenClaims {
     pub exp: String,
     /// ID of the owner who approved the request.
     pub approver: String,
-    /// Token specification version (`1`).
+    /// Token specification version.
     pub version: u32,
     /// Optional SHA-256 fingerprint of the agent public key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,8 +198,18 @@ pub struct TokenClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_threads: Option<Vec<String>>,
     /// Exact SSH request ID when issued from T3 owner evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_request_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub request_id: Option<String>,
+}
+
+fn deserialize_request_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// Verification options for [`crate::verify_token`].
@@ -405,8 +417,13 @@ pub(crate) fn validate_claims_structure(
     claims: &TokenClaims,
     max_grant_minutes: u32,
 ) -> Result<(OffsetDateTime, OffsetDateTime), TokenError> {
-    if claims.version != SUPPORTED_VERSION {
+    if !matches!(claims.version, SUPPORTED_VERSION | T3_SSH_VERSION) {
         return Err(TokenError::UnsupportedVersion(claims.version));
+    }
+    if (claims.version == T3_SSH_VERSION) != claims.request_id.is_some() {
+        return Err(TokenError::InvalidClaim(
+            "request_id requires a T3 SSH v2 token",
+        ));
     }
     if !is_non_empty_trimmed(&claims.iss) {
         return Err(TokenError::InvalidClaim("iss must be non-empty"));

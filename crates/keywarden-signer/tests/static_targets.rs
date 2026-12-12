@@ -182,6 +182,7 @@ impl H {
         token: Option<String>,
     ) -> SignRequest {
         SignRequest {
+            request_id: None,
             pod: "pod-1".into(),
             session: "sess-1".into(),
             user: pod_principal(),
