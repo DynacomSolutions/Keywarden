@@ -40,17 +40,13 @@ pub struct GrantRecord {
     pub pod: String,
     pub session: String,
     pub key_fingerprint: String,
-    #[serde(default = "legacy_approval_version")]
-    pub approval_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_version: Option<u32>,
     pub approved_nodes: BTreeSet<String>,
     pub first_grant_at: String,
     pub window_end: String,
     pub tokens: Vec<String>,
     pub serials: Vec<u64>,
-}
-
-fn legacy_approval_version() -> u32 {
-    keywarden_token::SUPPORTED_VERSION
 }
 
 #[must_use]

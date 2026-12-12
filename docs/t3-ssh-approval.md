@@ -86,4 +86,6 @@ The broker requires that exact positive result within two seconds, then checks e
 2. Roll out the v2 signer and broker, including pod lineage, the private socket settings and the new issuer public key. Wait for old broker and signer pods to retire.
 3. Enable the producer and isolated `issue-t3-ssh` entry point after all consumers accept v2 and the producer can commit Denies. During rollback, pause v2 issuance and retain compatible verifiers and cancellation through the lifetime of existing v2 approvals and grants.
 
+Older signers can omit the approval version when they rewrite shared state. The new signer verifies the original signed approval to recover a missing version. Keep its issuer public key available for the grant lifetime.
+
 Existing six-hour leases need a durable, revocable entitlement and a renewal protocol. Store the original worker, approved scope and absolute lease deadline. Keep the 60-minute certificate limit. Issue replacements with fresh worker lineage and a lifetime capped by the remaining lease, with explicit revocation covering every live certificate. The default 240-minute Keywarden grant window cannot represent a six-hour lease through ordinary extensions. Keep six-hour leases on the existing Go path until Keywarden supports those renewal semantics.
