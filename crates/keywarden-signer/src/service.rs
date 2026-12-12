@@ -358,17 +358,23 @@ impl SignerService {
                     let cur = parse_utc_rfc3339(&g.window_end, "window_end")?;
                     ensure(now < cur, E::GrantExpired)?;
                     ensure(g.key_fingerprint == key_fp, E::KeyFingerprintMismatch)?;
-                    let original = g.tokens.first().ok_or(E::GrantNotFound)?;
-                    let first = self
-                        .verify_approval(original, Some(key_fp), now, true)?
-                        .claims;
-                    if first.request_id.is_some() || claims.request_id.is_some() {
+                    ensure(
+                        g.approval_version == claims.version,
+                        cm("grant approval version"),
+                    )?;
+                    if claims.version == keywarden_token::T3_SSH_VERSION {
+                        let original = g.tokens.first().ok_or(E::GrantNotFound)?;
+                        let mut original_opts = VerifyOptions::new(&self.cfg.deployment_id, now);
+                        original_opts.ignore_expiry = true;
+                        original_opts.expected_key_fingerprint = Some(key_fp.to_owned());
+                        let first = verify_token(original, &self.cfg.issuer_keys, &original_opts)
+                            .map_err(E::InvalidToken)?
+                            .claims;
                         ensure(
-                            first.kind == TokenKind::Ssh
+                            first.version == g.approval_version
+                                && first.kind == TokenKind::Ssh
                                 && first.pod == req.pod
                                 && first.session == req.session
-                                && first.request_id.is_some()
-                                && claims.request_id.is_some()
                                 && first.thread_id == claims.thread_id
                                 && first.grant_scope.unwrap_or_default()
                                     == claims.grant_scope.unwrap_or_default()
@@ -409,6 +415,7 @@ impl SignerService {
                         pod: req.pod.clone(),
                         session: req.session.clone(),
                         key_fingerprint: key_fp.to_owned(),
+                        approval_version: claims.version,
                         approved_nodes: approved,
                         first_grant_at: now_str,
                         window_end: end_str,
@@ -452,6 +459,10 @@ impl SignerService {
                     .verify_approval(stored, Some(key_fp), now, true)?
                     .claims;
                 ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
+                ensure(
+                    c.version == g.approval_version,
+                    E::ClaimMismatch("grant approval version".into()),
+                )?;
                 ensure(
                     c.pod == g.pod && c.session == g.session,
                     E::ClaimMismatch("stored".into()),

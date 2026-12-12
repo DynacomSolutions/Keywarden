@@ -1045,16 +1045,14 @@ where
                 .map_err(|e| e.to_string())?
                 .with_liveness_sockets(liveness_sockets);
 
-        // Publish keywarden.sock symlink only after warm readiness passes.
         agent_server
-            .publish_after_warm_readiness()
+            .publish_endpoints_after_warm_readiness(
+                cancellation_server
+                    .as_ref()
+                    .map(|(stable, server)| (stable.as_path(), server)),
+            )
             .await
-            .map_err(|e| format!("warm readiness failed: {e}"))?;
-        if let Some((stable, server)) = &cancellation_server {
-            server
-                .publish_t3_ssh_cancellation(stable)
-                .map_err(|e| e.to_string())?;
-        }
+            .map_err(|e| format!("publish broker endpoints: {e}"))?;
 
         // Background spool flush loop.
         let flush_svc = Arc::clone(&service);

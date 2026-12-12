@@ -72,7 +72,10 @@ impl ThreadLineageResolver for FixtureAnnotations {
 }
 
 async fn cancellation_rpc(socket: &std::path::Path, request: Value) -> Value {
-    let mut stream = UnixStream::connect(socket).await.unwrap();
+    cancellation_on_stream(UnixStream::connect(socket).await.unwrap(), request).await
+}
+
+async fn cancellation_on_stream(mut stream: UnixStream, request: Value) -> Value {
     let mut bytes = serde_json::to_vec(&request).unwrap();
     bytes.push(b'\n');
     let _ = stream.write_all(&bytes).await;
@@ -314,32 +317,104 @@ async fn t3_owner_ssh_decision_to_certificate_and_revocation() {
     let old_path = NodeServer::t3_ssh_pod_socket_path(&stable, "old-pod").unwrap();
     let next_path = NodeServer::t3_ssh_pod_socket_path(&stable, "next-pod").unwrap();
     let old =
-        NodeServer::bind_t3_ssh_cancellation(&old_path, current_uid() ^ 1, broker.clone()).unwrap();
+        NodeServer::bind_t3_ssh_cancellation(&old_path, current_uid(), broker.clone()).unwrap();
     let next =
         NodeServer::bind_t3_ssh_cancellation(&next_path, current_uid(), broker.clone()).unwrap();
     let meta = std::fs::metadata(&next_path).unwrap();
     assert_eq!(meta.gid(), gid);
     assert_eq!(meta.mode() & 0o777, 0o660);
-    old.publish_t3_ssh_cancellation(&stable).unwrap();
-    let (stop_old, old_rx) = tokio::sync::watch::channel(false);
-    let old_task = tokio::spawn(old.serve(old_rx));
+    let agent_dir = TempDir::new().unwrap();
+    let old_ready = Arc::new(AtomicBool::new(false));
+    let old_agent = AgentServer::bind(
+        &AgentServerConfig::new(agent_dir.path(), "old"),
+        broker.clone(),
+        StaticPeerIdentityResolver::new(&peer.pod_uid).into_arc(),
+        old_ready.clone(),
+    )
+    .unwrap();
+    let stable_agent = old_agent.stable_link_path().to_path_buf();
+    old_agent
+        .publish_endpoints_after_warm_readiness(Some((&stable, &old)))
+        .await
+        .unwrap();
+    assert!(old_ready.load(AtomicOrdering::Acquire));
+    let (stop_old_agent, old_agent_rx) = tokio::sync::watch::channel(false);
+    let old_agent_task = tokio::spawn(old_agent.serve(old_agent_rx));
+
+    let next_ready = Arc::new(AtomicBool::new(false));
+    let next_agent = AgentServer::bind(
+        &AgentServerConfig::new(agent_dir.path(), "next"),
+        broker.clone(),
+        StaticPeerIdentityResolver::new(&peer.pod_uid).into_arc(),
+        next_ready.clone(),
+    )
+    .unwrap();
+    let blocked = endpoint_dir.path().join("blocked.sock");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(next_agent
+        .publish_endpoints_after_warm_readiness(Some((&blocked, &next)))
+        .await
+        .is_err());
+    assert!(!next_ready.load(AtomicOrdering::Acquire));
+    assert!(matches!(
+        agent_rpc(&stable_agent, &AgentRequest::Healthz).await,
+        AgentResponse::Healthz { ok: true, .. }
+    ));
+    assert_eq!(
+        std::fs::read_link(&stable).unwrap(),
+        std::path::Path::new(old_path.file_name().unwrap())
+    );
 
     let cancel = |value: &Value, key: &SigningKey| json!({"op":"cancel_t3_ssh", "evidence": serde_json::from_slice::<Value>(&envelope(value, key)).unwrap()});
     let deny_rpc = cancel(&deny, &producer);
+    let wrong_path = endpoint_dir.path().join("wrong.sock");
+    let wrong =
+        NodeServer::bind_t3_ssh_cancellation(&wrong_path, current_uid() ^ 1, broker.clone())
+            .unwrap();
+    let (stop_wrong, wrong_rx) = tokio::sync::watch::channel(false);
+    let wrong_task = tokio::spawn(wrong.serve(wrong_rx));
     assert_eq!(
-        cancellation_rpc(&stable, deny_rpc.clone()).await["code"],
+        cancellation_rpc(&wrong_path, deny_rpc.clone()).await["code"],
         "unauthorized_peer"
     );
-    next.publish_t3_ssh_cancellation(&stable).unwrap();
+    stop_wrong.send(true).unwrap();
+    wrong_task.await.unwrap().unwrap();
+
+    // The old listener is bound but has never accepted, so this connection is queued.
+    let queued = UnixStream::connect(&stable).await.unwrap();
+    next_agent
+        .publish_endpoints_after_warm_readiness(Some((&stable, &next)))
+        .await
+        .unwrap();
+    assert!(next_ready.load(AtomicOrdering::Acquire));
+    let (stop_next_agent, next_agent_rx) = tokio::sync::watch::channel(false);
+    let next_agent_task = tokio::spawn(next_agent.serve(next_agent_rx));
     let (stop_next, next_rx) = tokio::sync::watch::channel(false);
     let next_task = tokio::spawn(next.serve(next_rx));
+    let (stop_old, old_rx) = tokio::sync::watch::channel(false);
     stop_old.send(true).unwrap();
+    let old_task = tokio::spawn(old.serve(old_rx));
+
+    let mut queued_deny = deny.clone();
+    queued_deny["request_id"] = json!("queued-before-handover");
+    queued_deny["decision_id"] = json!("queued-original-deny");
+    queued_deny["command_id"] = json!("dbc864b2-595f-4e31-8a77-e9498fc03ac4");
+    assert_eq!(
+        cancellation_on_stream(queued, cancel(&queued_deny, &producer)).await,
+        json!({"ok":true,"cancelled":true})
+    );
     old_task.await.unwrap().unwrap();
+    stop_old_agent.send(true).unwrap();
+    old_agent_task.await.unwrap().unwrap();
     assert!(!old_path.exists());
     assert_eq!(
         std::fs::read_link(&stable).unwrap(),
         std::path::Path::new(next_path.file_name().unwrap())
     );
+    assert!(matches!(
+        agent_rpc(&stable_agent, &AgentRequest::Healthz).await,
+        AgentResponse::Healthz { ok: true, .. }
+    ));
 
     assert_eq!(
         cancellation_rpc(&stable, json!({"op":"list_revocations","since_id":0})).await["ok"],
@@ -500,6 +575,8 @@ async fn t3_owner_ssh_decision_to_certificate_and_revocation() {
     ));
     resign.request_id = None;
     assert!(broker.request_ssh(peer, resign).await.is_err());
+    stop_next_agent.send(true).unwrap();
+    next_agent_task.await.unwrap().unwrap();
     stop_next.send(true).unwrap();
     next_task.await.unwrap().unwrap();
     check_task.abort();

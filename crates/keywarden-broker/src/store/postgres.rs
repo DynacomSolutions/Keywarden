@@ -615,7 +615,6 @@ impl Store for PostgresStore {
                     ON CONFLICT (jti) DO NOTHING RETURNING 1
                  )
                  SELECT EXISTS (SELECT 1 FROM ins) AS spent,
-                        EXISTS (SELECT 1 FROM approval_spent WHERE jti = $3) AS prior,
                         EXISTS (SELECT 1 FROM cancelled) AS cancelled,
                         (SELECT fresh FROM validity) AS fresh",
                     &[&scope, &decided_at, &jti, &grant_id, &at, &expires_at],
@@ -625,13 +624,21 @@ impl Store for PostgresStore {
             if !row.get::<_, bool>("fresh") {
                 return Err(keywarden_token::TokenError::Expired.into());
             }
-            Ok(if row.get("spent") {
-                SpendOutcome::Spent
-            } else if row.get::<_, bool>("cancelled") && !row.get::<_, bool>("prior") {
-                SpendOutcome::Cancelled
-            } else {
-                SpendOutcome::AlreadySpent
-            })
+            if row.get("spent") {
+                return Ok(SpendOutcome::Spent);
+            }
+            if row.get::<_, bool>("cancelled") {
+                // A spend that held the scope lock can commit after our statement
+                // took its snapshot. Use a fresh snapshot to detect that spent nonce.
+                let prior = client
+                    .query_opt("SELECT 1 FROM approval_spent WHERE jti = $1", &[&jti])
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                if prior.is_none() {
+                    return Ok(SpendOutcome::Cancelled);
+                }
+            }
+            Ok(SpendOutcome::AlreadySpent)
         })
         .await
     }
@@ -1557,6 +1564,161 @@ mod tests {
             session_timeouts_sql(5_000, 8_000),
             "SET lock_timeout = 5000; SET statement_timeout = 8000"
         );
+    }
+
+    #[tokio::test]
+    async fn t3_ssh_denial_and_spend_serialize_on_two_connections() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let first = PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn.clone()))
+            .await
+            .unwrap();
+        let mut cfg = PostgresConfig::without_tls(dsn);
+        cfg.max_retries = 1;
+        let second = Arc::new(PostgresStore::new(cfg).unwrap());
+        let lock_conn = first.get_client().await.unwrap();
+        let waiting_conn = second.get_client().await.unwrap();
+        let lock_pid: i32 = lock_conn
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let waiting_pid: i32 = waiting_conn
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_ne!(lock_pid, waiting_pid);
+
+        let now = OffsetDateTime::now_utc();
+        let prefix = format!("t3-lock-{}", now.unix_timestamp_nanos());
+        let deadline = now + time::Duration::minutes(1);
+        let nonce_exists = |jti: String| {
+            let connection = lock_conn.clone();
+            async move {
+                connection
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM approval_spent WHERE jti = $1)",
+                        &[&jti],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+            }
+        };
+        let wait_for_lock = || async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let blocked: bool = lock_conn
+                        .query_one(
+                            "SELECT $1 = ANY(pg_blocking_pids($2))",
+                            &[&lock_pid, &waiting_pid],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if blocked {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("second connection blocked on the first connection");
+        };
+
+        let scope = format!("{prefix}-deny-first");
+        let jti = format!("{scope}-nonce");
+        lock_conn.batch_execute("BEGIN").await.unwrap();
+        first.deny_t3_ssh(&scope, now).await.unwrap();
+        let blocked_spend = {
+            let (second, scope, jti) = (second.clone(), scope.clone(), jti.clone());
+            tokio::spawn(async move {
+                second
+                    .spend_t3_ssh_nonce(&scope, now, deadline, &jti, "grant", now)
+                    .await
+            })
+        };
+        wait_for_lock().await;
+        assert!(!nonce_exists(jti.clone()).await);
+        lock_conn.batch_execute("COMMIT").await.unwrap();
+        assert_eq!(
+            blocked_spend.await.unwrap().unwrap(),
+            SpendOutcome::Cancelled
+        );
+        assert!(!nonce_exists(jti).await);
+
+        let scope = format!("{prefix}-spend-first");
+        let jti = format!("{scope}-nonce");
+        lock_conn.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(
+            first
+                .spend_t3_ssh_nonce(&scope, now, deadline, &jti, "grant", now)
+                .await
+                .unwrap(),
+            SpendOutcome::Spent
+        );
+        let blocked_deny = {
+            let (second, scope) = (second.clone(), scope.clone());
+            tokio::spawn(async move { second.deny_t3_ssh(&scope, now).await })
+        };
+        wait_for_lock().await;
+        lock_conn.batch_execute("COMMIT").await.unwrap();
+        blocked_deny.await.unwrap().unwrap();
+        assert!(nonce_exists(jti.clone()).await);
+        assert_eq!(
+            second
+                .spend_t3_ssh_nonce(&scope, now, deadline, &jti, "grant", now)
+                .await
+                .unwrap(),
+            SpendOutcome::AlreadySpent
+        );
+
+        let scope = format!("{prefix}-expires-in-queue");
+        let jti = format!("{scope}-nonce");
+        lock_conn.batch_execute("BEGIN").await.unwrap();
+        // Start with a Deny older than the Allow, so expiry alone prevents this spend.
+        first
+            .deny_t3_ssh(&scope, now - time::Duration::seconds(1))
+            .await
+            .unwrap();
+        let expiry = lock_conn
+            .query_one("SELECT clock_timestamp() + interval '2 seconds'", &[])
+            .await
+            .unwrap()
+            .get::<_, OffsetDateTime>(0);
+        let blocked_spend = {
+            let (second, scope, jti) = (second.clone(), scope.clone(), jti.clone());
+            tokio::spawn(async move {
+                second
+                    .spend_t3_ssh_nonce(&scope, now, expiry, &jti, "grant", now)
+                    .await
+            })
+        };
+        wait_for_lock().await;
+        let still_fresh: bool = lock_conn
+            .query_one("SELECT clock_timestamp() < $1", &[&expiry])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(still_fresh, "the spender reached the lock before expiry");
+        lock_conn
+            .query_one("SELECT pg_sleep_until($1)", &[&expiry])
+            .await
+            .unwrap();
+        lock_conn.batch_execute("COMMIT").await.unwrap();
+        assert!(matches!(
+            blocked_spend.await.unwrap(),
+            Err(BrokerError::InvalidToken(
+                keywarden_token::TokenError::Expired
+            ))
+        ));
+        assert!(!nonce_exists(jti).await);
     }
 
     /// Needs a real PostgreSQL. A fresh and a reconnected client must both carry the timeouts,
