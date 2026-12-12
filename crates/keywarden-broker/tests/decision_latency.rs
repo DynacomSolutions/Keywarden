@@ -384,6 +384,7 @@ async fn seed(store: &CountingStore, nodes: &[&str], states: &[AttState], now: O
 
 fn ssh_req(nodes: &[&str], pod: &str, key: &str) -> SshAccessRequest {
     SshAccessRequest {
+        request_id: None,
         session: "sess".to_owned(),
         user: keywarden_token::derive_principal(pod),
         thread: "thr".to_owned(),
@@ -1073,6 +1074,7 @@ fn approval_token(
 ) -> String {
     let now = OffsetDateTime::now_utc();
     let claims = TokenClaims {
+        request_id: None,
         iss: "approval-service".to_owned(),
         aud: format!("keywarden:{deployment}"),
         kind,
@@ -1163,6 +1165,7 @@ impl Env {
             .request_ssh(
                 peer_for(pod),
                 SshAccessRequest {
+                    request_id: None,
                     session: session.to_owned(),
                     user: principal.clone(),
                     thread: "thr".to_owned(),

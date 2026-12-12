@@ -54,6 +54,7 @@ fn make_aws_token(
     jti: &str,
 ) -> String {
     let claims = TokenClaims {
+        request_id: None,
         iss: "approval-service".to_owned(),
         aud: "keywarden:test-deploy".to_owned(),
         kind: TokenKind::AwsSsoRead,

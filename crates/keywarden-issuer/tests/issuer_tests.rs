@@ -22,6 +22,92 @@ fn fast_kdf() -> KdfParams {
 }
 
 #[test]
+fn cli_t3_ssh_reads_evidence_after_the_passphrase() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
+    use keywarden_token::format_utc_rfc3339;
+    use serde_json::json;
+    use time::Duration;
+
+    let dir = tempdir().unwrap();
+    let key_path = dir.path().join("issuer.key");
+    let evidence_key_path = dir.path().join("agent-resource.pub");
+    let passphrase = "fixture-only-passphrase";
+    let meta = EncryptedFileKey::generate_and_save(
+        &key_path,
+        "fixture-key",
+        "fixture-issuer",
+        passphrase,
+        fast_kdf(),
+    )
+    .unwrap();
+    let evidence_signer = SigningKey::from_bytes(&[18; 32]);
+    fs::write(
+        &evidence_key_path,
+        hex::encode(evidence_signer.verifying_key().to_bytes()),
+    )
+    .unwrap();
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let mut payload = json!({
+        "aud": "keywarden:cli-fixture",
+        "decision_id": "original-decision-id",
+        "command_id": "8bc864b2-595f-4e31-8a77-e9498fc03ac4",
+        "decision": "allow",
+        "approver": "fixture-owner",
+        "pod": "worker-pod",
+        "session": "worker-session",
+        "thread_id": "worker-thread",
+        "request_id": "ssh-request",
+        "kind": "ssh",
+        "nodes": ["node-a"],
+        "minutes": 5,
+        "key_fp": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "decided_at": format_utc_rfc3339(now).unwrap(),
+        "expires_at": format_utc_rfc3339(now + Duration::minutes(10)).unwrap(),
+    });
+    let invoke = |payload: &serde_json::Value| {
+        let payload = serde_json::to_vec(payload).unwrap();
+        let signature =
+            evidence_signer.sign(&[b"keywarden:t3-ssh-decision:v1\0", &payload[..]].concat());
+        let envelope = json!({
+            "payload": URL_SAFE_NO_PAD.encode(payload),
+            "signature": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_keywarden-issuer"))
+            .arg("issue-t3-ssh")
+            .arg("--key-file")
+            .arg(&key_path)
+            .arg("--evidence-key-file")
+            .arg(&evidence_key_path)
+            .args(["--aud", "keywarden:cli-fixture", "--passphrase-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{passphrase}\n{envelope}").unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let output = invoke(&payload);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let keyring = parse_keyring_json(&format_keyring_snippet(&meta).unwrap()).unwrap();
+    let token = String::from_utf8(output.stdout).unwrap();
+    let verified =
+        verify_with_keyring(token.trim(), &keyring, "keywarden:cli-fixture", now).unwrap();
+    assert_eq!(verified.claims.request_id.as_deref(), Some("ssh-request"));
+
+    payload["decision"] = json!("deny");
+    let denied = invoke(&payload);
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+}
+
+#[test]
 fn encrypted_key_round_trip_and_pubkey_without_passphrase() {
     let dir = tempdir().expect("create temp dir");
     let key_path = dir.path().join("break-glass.key.json");

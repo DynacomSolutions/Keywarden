@@ -6,8 +6,10 @@ use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::error::TokenError;
 
-/// Current approval token specification version.
+/// Legacy approval token specification version.
 pub const SUPPORTED_VERSION: u32 = 1;
+/// Request-bound T3 SSH approval token version.
+pub const T3_SSH_VERSION: u32 = 2;
 
 /// Required token lifetime (`exp - iat`): 10 minutes.
 pub const TOKEN_LIFETIME_SECONDS: i64 = 600;
@@ -133,7 +135,7 @@ impl TokenFooter {
     }
 }
 
-/// Approval token payload claims (version 1).
+/// Approval token payload claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenClaims {
@@ -152,15 +154,15 @@ pub struct TokenClaims {
     pub nodes: Option<Vec<String>>,
     /// Requested grant duration in minutes (`0` for `ssh-amend`).
     pub minutes: u32,
-    /// Random single-use nonce (at least 128 bits of entropy).
+    /// Single-use nonce. T3 SSH tokens derive it from the original decision.
     pub jti: String,
-    /// Issued-at timestamp in RFC 3339 UTC format.
+    /// Issued-at timestamp in RFC 3339 UTC format. For T3 SSH, this is the decision time.
     pub iat: String,
-    /// Expiry timestamp in RFC 3339 UTC format (`iat + 10 minutes`).
+    /// Expiry timestamp in RFC 3339 UTC format. T3 SSH tokens can expire sooner than 10 minutes.
     pub exp: String,
     /// ID of the owner who approved the request.
     pub approver: String,
-    /// Token specification version (`1`).
+    /// Token specification version.
     pub version: u32,
     /// Optional SHA-256 fingerprint of the agent public key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +197,19 @@ pub struct TokenClaims {
     /// Explicit target thread IDs authorised by a `thread_to_thread` grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_threads: Option<Vec<String>>,
+    /// Exact SSH request ID when issued from T3 owner evidence.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_request_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_id: Option<String>,
+}
+
+fn deserialize_request_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// Verification options for [`crate::verify_token`].
@@ -402,8 +417,13 @@ pub(crate) fn validate_claims_structure(
     claims: &TokenClaims,
     max_grant_minutes: u32,
 ) -> Result<(OffsetDateTime, OffsetDateTime), TokenError> {
-    if claims.version != SUPPORTED_VERSION {
+    if !matches!(claims.version, SUPPORTED_VERSION | T3_SSH_VERSION) {
         return Err(TokenError::UnsupportedVersion(claims.version));
+    }
+    if (claims.version == T3_SSH_VERSION) != claims.request_id.is_some() {
+        return Err(TokenError::InvalidClaim(
+            "request_id requires a T3 SSH v2 token",
+        ));
     }
     if !is_non_empty_trimmed(&claims.iss) {
         return Err(TokenError::InvalidClaim("iss must be non-empty"));
@@ -433,7 +453,23 @@ pub(crate) fn validate_claims_structure(
 
     let iat = parse_utc_rfc3339(&claims.iat, "iat")?;
     let exp = parse_utc_rfc3339(&claims.exp, "exp")?;
-    if exp != iat + Duration::seconds(TOKEN_LIFETIME_SECONDS) {
+    if let Some(id) = &claims.request_id {
+        if !matches!(claims.kind, TokenKind::Ssh | TokenKind::SshExtend)
+            || !is_valid_thread_id(id)
+            || claims.thread_id.is_none()
+            || claims.key.is_none()
+            || claims.grant_scope.unwrap_or_default() != GrantScope::Thread
+        {
+            return Err(TokenError::InvalidClaim("invalid T3 SSH request binding"));
+        }
+        if iat.nanosecond() != 0
+            || exp.nanosecond() != 0
+            || exp <= iat
+            || exp - iat > Duration::seconds(TOKEN_LIFETIME_SECONDS)
+        {
+            return Err(TokenError::InvalidExpiry);
+        }
+    } else if exp - iat != Duration::seconds(TOKEN_LIFETIME_SECONDS) {
         return Err(TokenError::InvalidExpiry);
     }
 

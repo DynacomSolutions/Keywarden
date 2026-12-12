@@ -20,8 +20,8 @@ use keywarden_broker::{
     GwsGateClient, InMemoryStore, KubePodLabeler, KubePodLineageResolver,
     LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
     PostgresConfig, PostgresStore, RevokeSpool, SecretsGateClient, ShadowServer, SignerClient,
-    Store, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_ATTESTATION_CACHE_SECONDS,
-    DEFAULT_LINEAGE_ANNOTATION_PREFIX, DEFAULT_SA_DIR,
+    Store, T3SshCheckClient, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX,
+    DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_LINEAGE_ANNOTATION_PREFIX, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
     parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
@@ -153,7 +153,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -410,6 +410,8 @@ struct BrokerCli {
     kube_pod_labeler: bool,
     kube_pod_lineage: bool,
     kube_pod_lineage_prefix: String,
+    t3_ssh_cancellation: Option<(PathBuf, u32, PathBuf)>,
+    t3_ssh_check: Option<(PathBuf, u32)>,
     max_grant_minutes: u32,
     max_window_minutes: u32,
     attestation_cache_seconds: i64,
@@ -482,6 +484,11 @@ where
     let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
     let mut kube_pod_labeler = false;
     let mut kube_pod_lineage = false;
+    let mut cancel_socket = None;
+    let mut cancel_peer_uid = None;
+    let mut evidence_key_file = None;
+    let mut check_socket = None;
+    let mut check_peer_uid = None;
     let mut kube_pod_lineage_prefix = DEFAULT_LINEAGE_ANNOTATION_PREFIX.to_owned();
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
@@ -618,6 +625,29 @@ where
             }
             "--kube-pod-labeler" => kube_pod_labeler = true,
             "--kube-pod-lineage" => kube_pod_lineage = true,
+            "--t3-ssh-cancel-socket" => {
+                cancel_socket = Some(PathBuf::from(next_val("--t3-ssh-cancel-socket")?));
+            }
+            "--t3-ssh-cancel-peer-uid" => {
+                let raw = next_val("--t3-ssh-cancel-peer-uid")?;
+                cancel_peer_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --t3-ssh-cancel-peer-uid '{raw}'"))?,
+                );
+            }
+            "--t3-ssh-evidence-key-file" => {
+                evidence_key_file = Some(PathBuf::from(next_val("--t3-ssh-evidence-key-file")?));
+            }
+            "--t3-ssh-check-socket" => {
+                check_socket = Some(PathBuf::from(next_val("--t3-ssh-check-socket")?));
+            }
+            "--t3-ssh-check-peer-uid" => {
+                let raw = next_val("--t3-ssh-check-peer-uid")?;
+                check_peer_uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --t3-ssh-check-peer-uid '{raw}'"))?,
+                );
+            }
             "--kube-pod-lineage-prefix" => {
                 let val = next_val("--kube-pod-lineage-prefix")?;
                 if val.trim().is_empty() || val.trim() != val || val.contains('/') {
@@ -674,6 +704,29 @@ where
         return Err("--aws-gate-uid requires --aws-gate-socket".to_owned());
     }
 
+    let t3_ssh_cancellation = match (cancel_socket, cancel_peer_uid, evidence_key_file) {
+        (None, None, None) => None,
+        (Some(path), Some(uid), Some(key))
+            if !in_memory_store && kube_pod_lineage && require_sa_token =>
+        {
+            Some((path, uid, key))
+        }
+        (Some(_), Some(_), Some(_)) => {
+            return Err("T3 SSH cancellation requires PostgreSQL, --kube-pod-lineage and --require-sa-token".into());
+        }
+        _ => return Err("configure all three T3 SSH cancellation flags together".into()),
+    };
+
+    let t3_ssh_check = match (check_socket, check_peer_uid, t3_ssh_cancellation.is_some()) {
+        (None, None, false) => None,
+        (Some(path), Some(uid), true) => Some((path, uid)),
+        _ => {
+            return Err(
+                "configure both T3 SSH owner check flags with the cancellation flags".into(),
+            )
+        }
+    };
+
     Ok(BrokerParse::Run(Box::new(BrokerCli {
         socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
         pod_uid: pod_uid.unwrap_or_else(|| format!("pid-{}", std::process::id())),
@@ -707,6 +760,8 @@ where
         kube_pod_labeler,
         kube_pod_lineage,
         kube_pod_lineage_prefix,
+        t3_ssh_cancellation,
+        t3_ssh_check,
         max_grant_minutes,
         max_window_minutes,
         attestation_cache_seconds,
@@ -735,6 +790,26 @@ fn enter_host_cgroup_namespace() -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn enter_host_cgroup_namespace() -> Result<(), String> {
     Err("--enter-host-cgroup-ns is only supported on Linux".to_owned())
+}
+
+fn resolve_socket_path(path: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("invalid socket path: {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match parent.canonicalize() {
+        Ok(dir) => Ok(dir.join(name)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(resolve_socket_path(parent)?.join(name))
+        }
+        Err(e) => Err(format!(
+            "resolve socket directory '{}': {e}",
+            parent.display()
+        )),
+    }
 }
 
 fn run_broker<I, S>(args: I) -> Result<String, String>
@@ -779,6 +854,8 @@ where
         kube_pod_labeler,
         kube_pod_lineage,
         kube_pod_lineage_prefix,
+        t3_ssh_cancellation,
+        t3_ssh_check,
         max_grant_minutes,
         max_window_minutes,
         attestation_cache_seconds,
@@ -795,9 +872,64 @@ where
     let issuer_keys = load_issuer_keys_file(&issuer_keys_path)?;
     let node_keys = load_node_keys_file(&node_keys_path)?;
     let spool = RevokeSpool::open(&spool_dir).map_err(|e| e.to_string())?;
-    let signer = SignerClient::new(signer_socket, signer_uid);
+    let signer = SignerClient::new(&signer_socket, signer_uid);
 
     let mut broker_cfg = BrokerConfig::new(deployment_id, issuer_keys, node_keys);
+    if let Some((ref path, uid)) = t3_ssh_check {
+        broker_cfg.t3_ssh_check = Some(T3SshCheckClient::new(path, uid));
+    }
+    let cancellation_listener = match t3_ssh_cancellation {
+        Some((path, uid, key_file)) => {
+            let path = resolve_socket_path(&path)?;
+            let per_pod =
+                NodeServer::t3_ssh_pod_socket_path(&path, &pod_uid).map_err(|e| e.to_string())?;
+            if path == per_pod {
+                return Err("T3 SSH cancellation requires a separate stable socket path".into());
+            }
+            // The agent server normally creates this directory, so resolve it after creation.
+            fs::create_dir_all(&socket_dir).map_err(|e| format!("create agent socket dir: {e}"))?;
+            let agent_dir = socket_dir
+                .canonicalize()
+                .map_err(|e| format!("resolve agent socket dir: {e}"))?;
+            if path.starts_with(&agent_dir) {
+                return Err(
+                    "T3 SSH cancellation socket must be outside the agent socket directory".into(),
+                );
+            }
+            for other in [
+                Some(&node_socket),
+                Some(&signer_socket),
+                shadow_socket.as_ref(),
+                db_gate_socket.as_ref(),
+                secrets_gate_socket.as_ref(),
+                gws_gate_socket.as_ref(),
+                aws_gate_socket.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let other = resolve_socket_path(other)?;
+                if path == other || per_pod == other {
+                    return Err("T3 SSH cancellation socket must have a dedicated path".into());
+                }
+            }
+            if let Some((ref check_socket, _)) = t3_ssh_check {
+                let check_socket = resolve_socket_path(check_socket)?;
+                if check_socket == path
+                    || check_socket == per_pod
+                    || check_socket.starts_with(&agent_dir)
+                {
+                    return Err("T3 SSH owner check socket must be private and dedicated".into());
+                }
+            }
+            let raw = fs::read_to_string(&key_file)
+                .map_err(|e| format!("read T3 SSH evidence key: {e}"))?;
+            broker_cfg.t3_ssh_evidence_key =
+                Some(keywarden_token::t3_ssh::parse_evidence_key(&raw).map_err(|e| e.to_string())?);
+            Some((path, per_pod, uid))
+        }
+        None => None,
+    };
     broker_cfg.max_grant_minutes = max_grant_minutes;
     broker_cfg.max_window_minutes = max_window_minutes;
     broker_cfg.attestation_cache_seconds = attestation_cache_seconds;
@@ -891,21 +1023,32 @@ where
             }
             None => None,
         };
-        let liveness_sockets = vec![
+        let cancellation_server = match cancellation_listener {
+            Some((stable, per_pod, uid)) => {
+                let server =
+                    NodeServer::bind_t3_ssh_cancellation(per_pod, uid, Arc::clone(&service))
+                        .map_err(|e| e.to_string())?;
+                Some((stable, server))
+            }
+            None => None,
+        };
+        let mut liveness_sockets = vec![
             agent_server.pod_socket_path().to_path_buf(),
             node_server.socket_path().to_path_buf(),
         ];
+        if let Some((_, server)) = &cancellation_server {
+            liveness_sockets.push(server.socket_path().to_path_buf());
+        }
         let http_server =
             MetricsHttpServer::bind(metrics_addr, Arc::clone(&service), Arc::clone(&ready))
                 .await
                 .map_err(|e| e.to_string())?
                 .with_liveness_sockets(liveness_sockets);
 
-        // Publish keywarden.sock symlink only after warm readiness passes.
-        agent_server
-            .publish_after_warm_readiness()
+        let (agent_server, cancellation_server) = agent_server
+            .publish_or_drain(cancellation_server)
             .await
-            .map_err(|e| format!("warm readiness failed: {e}"))?;
+            .map_err(|e| format!("publish broker endpoints: {e}"))?;
 
         // Background spool flush loop.
         let flush_svc = Arc::clone(&service);
@@ -977,11 +1120,24 @@ where
                 Ok(())
             }
         };
-        let (agent_res, node_res, http_res, shadow_res) = tokio::join!(
+        let cancellation_fut = async {
+            if let Some(srv) = cancellation_server {
+                let result = srv.serve(shutdown_rx.clone()).await;
+                if result.is_err() {
+                    ready.store(false, Ordering::Release);
+                    let _ = shutdown_tx.send(true);
+                }
+                result
+            } else {
+                Ok(())
+            }
+        };
+        let (agent_res, node_res, http_res, shadow_res, cancellation_res) = tokio::join!(
             agent_server.serve(shutdown_rx.clone()),
             node_server.serve(shutdown_rx.clone()),
             http_server.serve(shutdown_rx.clone()),
             shadow_fut,
+            cancellation_fut,
         );
         let _ = shutdown_tx.send(true);
         let _ = flush_handle.await;
@@ -997,6 +1153,7 @@ where
         node_res.map_err(|e| e.to_string())?;
         http_res.map_err(|e| e.to_string())?;
         shadow_res.map_err(|e| e.to_string())?;
+        cancellation_res.map_err(|e| e.to_string())?;
         Ok(String::new())
     })
 }
@@ -2523,6 +2680,81 @@ mod tests {
         assert!(run(["keywarden", "broker", "--help"].into_iter())
             .expect("broker help succeeds")
             .contains("--kube-pod-labeler"));
+    }
+
+    #[test]
+    fn broker_t3_ssh_cancellation_requires_complete_private_config() {
+        let base = [
+            "--socket-dir",
+            "/run/kw",
+            "--signer-socket",
+            "/run/signer.sock",
+            "--signer-uid",
+            "1000",
+            "--spool-dir",
+            "/var/spool/kw",
+            "--metrics-addr",
+            "127.0.0.1:9100",
+            "--deployment-id",
+            "dep-1",
+            "--issuer-keys",
+            "/etc/kw/issuer.json",
+            "--node-keys",
+            "/etc/kw/nodes.json",
+        ];
+        let cancellation = [
+            "--t3-ssh-cancel-socket",
+            "/run/keywarden-t3-approval/cancel.sock",
+            "--t3-ssh-cancel-peer-uid",
+            "10902",
+            "--t3-ssh-evidence-key-file",
+            "/etc/keywarden/t3-evidence.pub",
+        ];
+        for flags in [&cancellation[..2], &cancellation[..4], &cancellation[..]] {
+            assert!(
+                parse_broker_args(base.into_iter().chain(flags.iter().copied()), None).is_err()
+            );
+        }
+        let configured = base
+            .into_iter()
+            .chain(cancellation)
+            .chain(["--kube-pod-lineage"]);
+        assert!(parse_broker_args(configured.clone(), None).is_err());
+        let configured = configured.chain([
+            "--require-sa-token",
+            "--sa-audience",
+            "kw",
+            "--allowed-namespace",
+            "agents",
+        ]);
+        assert!(parse_broker_args(configured.clone().chain(["--in-memory-store"]), None).is_err());
+        assert!(parse_broker_args(configured.clone(), None).is_err());
+        let check = [
+            "--t3-ssh-check-socket",
+            "/run/agent-resource-t3-approval/check.sock",
+            "--t3-ssh-check-peer-uid",
+            "10902",
+        ];
+        let BrokerParse::Run(cli) = parse_broker_args(configured.chain(check), None).unwrap()
+        else {
+            panic!("expected broker configuration");
+        };
+        assert_eq!(
+            cli.t3_ssh_cancellation,
+            Some((
+                PathBuf::from("/run/keywarden-t3-approval/cancel.sock"),
+                10902,
+                PathBuf::from("/etc/keywarden/t3-evidence.pub"),
+            ))
+        );
+        assert_eq!(cli.t3_ssh_check, Some((PathBuf::from(check[1]), 10902)));
+        for name in cancellation
+            .into_iter()
+            .step_by(2)
+            .chain(check.into_iter().step_by(2))
+        {
+            assert!(broker_usage().contains(name));
+        }
     }
 
     #[test]

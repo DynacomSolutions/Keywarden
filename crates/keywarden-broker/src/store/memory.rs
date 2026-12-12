@@ -19,6 +19,7 @@ struct Inner {
     approval_spent: BTreeMap<String, (String, OffsetDateTime)>,
     shadow_approval_spent: BTreeMap<String, (String, OffsetDateTime)>,
     approval_cancel: BTreeMap<String, (OffsetDateTime, String)>,
+    t3_ssh_denied_at: BTreeMap<String, OffsetDateTime>,
     grants: BTreeMap<String, GrantRecord>,
     grant_events: Vec<GrantEvent>,
     revocations: Vec<RevocationRecord>,
@@ -269,6 +270,49 @@ impl Store for InMemoryStore {
         g.shadow_approval_spent
             .insert(jti.to_owned(), (grant_id.to_owned(), at));
         Ok(SpendOutcome::Spent)
+    }
+
+    async fn spend_t3_ssh_nonce(
+        &self,
+        scope: &str,
+        decided_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+        jti: &str,
+        grant_id: &str,
+        at: OffsetDateTime,
+    ) -> Result<SpendOutcome, BrokerError> {
+        if at >= expires_at {
+            return Err(keywarden_token::TokenError::Expired.into());
+        }
+        self.check_available()?;
+        let mut g = self.lock();
+        if g.approval_spent.contains_key(jti) {
+            return Ok(SpendOutcome::AlreadySpent);
+        }
+        if g.approval_cancel.contains_key(jti)
+            || g.t3_ssh_denied_at
+                .get(scope)
+                .is_some_and(|denied| *denied >= decided_at)
+        {
+            return Ok(SpendOutcome::Cancelled);
+        }
+        g.approval_spent
+            .insert(jti.to_owned(), (grant_id.to_owned(), at));
+        Ok(SpendOutcome::Spent)
+    }
+
+    async fn deny_t3_ssh(
+        &self,
+        scope: &str,
+        decided_at: OffsetDateTime,
+    ) -> Result<(), BrokerError> {
+        self.check_available()?;
+        self.lock()
+            .t3_ssh_denied_at
+            .entry(scope.to_owned())
+            .and_modify(|denied| *denied = (*denied).max(decided_at))
+            .or_insert(decided_at);
+        Ok(())
     }
 
     async fn cancel_nonce(

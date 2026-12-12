@@ -53,6 +53,7 @@ fn make_db_read_token(
     jti: &str,
 ) -> String {
     let claims = TokenClaims {
+        request_id: None,
         iss: "approval-service".to_owned(),
         aud: "keywarden:test-deploy".to_owned(),
         kind: TokenKind::DbRead,

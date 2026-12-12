@@ -33,6 +33,7 @@ fn valid_ssh_claims() -> TokenClaims {
     let iat = base_time();
     let exp = iat + Duration::seconds(600);
     TokenClaims {
+        request_id: None,
         iss: "approval-service".to_owned(),
         aud: "keywarden:prod-cluster".to_owned(),
         kind: TokenKind::Ssh,

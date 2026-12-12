@@ -145,6 +145,7 @@ impl H {
             (&self.issuer_sk, "issuer-k1", "approval-service")
         };
         let claims = TokenClaims {
+            request_id: None,
             iss: iss.into(),
             aud: "keywarden:test-cluster".into(),
             kind,
@@ -181,6 +182,7 @@ impl H {
         token: Option<String>,
     ) -> SignRequest {
         SignRequest {
+            request_id: None,
             pod: "pod-1".into(),
             session: "sess-1".into(),
             user: pod_principal(),

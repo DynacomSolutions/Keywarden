@@ -78,6 +78,9 @@ pub struct SignRequest {
     pub minutes: Option<u32>,
     #[serde(default)]
     pub token: Option<String>,
+    /// Request ID from the worker RPC for a request-bound approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     #[serde(default)]
     pub attestations: Vec<String>,
     /// Parent pod UID when signing on behalf of an authorised child or target thread.
@@ -118,6 +121,13 @@ pub struct SignResponse {
 }
 
 type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+#[derive(Clone, Copy)]
+enum ApprovalSource {
+    New,
+    LocalHistory,
+    Delegated,
+}
 
 pub struct SignerService {
     cfg: SignerConfig,
@@ -203,6 +213,11 @@ impl SignerService {
                 "delegation fields cannot be combined with an approval token".into(),
             ));
         }
+        if req.request_id.is_some() && req.token.is_none() {
+            return Err(E::InvalidRequest(
+                "request ID requires an approval token".into(),
+            ));
+        }
         match (
             req.token.as_deref(),
             req.delegated_from_pod.as_deref(),
@@ -272,15 +287,20 @@ impl SignerService {
         raw: &str,
         key_fp: Option<&str>,
         now: OffsetDateTime,
-        ignore_expiry: bool,
+        source: ApprovalSource,
     ) -> Result<keywarden_token::VerifiedToken, E> {
         let mut opts = VerifyOptions::new(&self.cfg.deployment_id, now);
         opts.clock_skew_seconds = self.cfg.token_clock_skew_seconds;
-        opts.max_grant_minutes = self.cfg.max_grant_minutes;
+        // A lower cap applies to new approvals. Historical approvals already passed their cap.
+        opts.max_grant_minutes = if matches!(source, ApprovalSource::LocalHistory) {
+            u32::MAX
+        } else {
+            self.cfg.max_grant_minutes
+        };
         opts.expected_key_fingerprint = key_fp.map(str::to_owned);
-        opts.ignore_expiry = ignore_expiry;
+        opts.ignore_expiry = !matches!(source, ApprovalSource::New);
         let res = verify_token(raw, &self.cfg.issuer_keys, &opts);
-        if !ignore_expiry {
+        if matches!(source, ApprovalSource::New) {
             let (iss, valid) = match &res {
                 Ok(v) => (v.claims.iss.as_str(), true),
                 Err(TokenError::IssuerMismatch { actual, .. }) => (actual.as_str(), false),
@@ -301,7 +321,7 @@ impl SignerService {
         now: OffsetDateTime,
     ) -> Result<SignResponse, E> {
         let claims = self
-            .verify_approval(raw_token, Some(key_fp), now, false)?
+            .verify_approval(raw_token, Some(key_fp), now, ApprovalSource::New)?
             .claims;
         let cm = |m: &str| E::ClaimMismatch(m.into());
         let nm = |m: &str| E::NodeSetMismatch(m.into());
@@ -313,6 +333,14 @@ impl SignerService {
             claims.kind.is_ssh(),
             E::InvalidTokenKind(claims.kind.as_str()),
         )?;
+        ensure(claims.request_id == req.request_id, cm("request_id"))?;
+        if claims.request_id.is_some() {
+            ensure(
+                claims.thread_id.as_deref() == Some(req.thread.as_str())
+                    && req.minutes == Some(claims.minutes),
+                cm("T3 thread/duration"),
+            )?;
+        }
         let exp_min = if claims.kind == TokenKind::SshAmend {
             0
         } else {
@@ -342,6 +370,65 @@ impl SignerService {
                     let cur = parse_utc_rfc3339(&g.window_end, "window_end")?;
                     ensure(now < cur, E::GrantExpired)?;
                     ensure(g.key_fingerprint == key_fp, E::KeyFingerprintMismatch)?;
+                    // An older writer can erase the version field during a shared-state rewrite.
+                    // Check the signed original before inferring the version or extending v2.
+                    let original = if g.approval_version.is_none()
+                        || claims.version == keywarden_token::T3_SSH_VERSION
+                    {
+                        let token = g.tokens.first().ok_or(E::GrantNotFound)?;
+                        let first = self
+                            .verify_approval(
+                                token,
+                                Some(key_fp),
+                                now,
+                                ApprovalSource::LocalHistory,
+                            )?
+                            .claims;
+                        ensure(
+                            first.kind == TokenKind::Ssh
+                                && first.pod == req.pod
+                                && first.session == req.session,
+                            cm("stored original approval"),
+                        )?;
+                        Some(first)
+                    } else {
+                        None
+                    };
+                    ensure(
+                        g.approval_version
+                            .is_none_or(|version| version == claims.version)
+                            && original
+                                .as_ref()
+                                .is_none_or(|first| first.version == claims.version),
+                        cm("grant approval version"),
+                    )?;
+                    if claims.version == keywarden_token::T3_SSH_VERSION {
+                        let first = original.as_ref().ok_or(E::GrantNotFound)?;
+                        for token in g.tokens.iter().skip(1) {
+                            let stored = self
+                                .verify_approval(
+                                    token,
+                                    Some(key_fp),
+                                    now,
+                                    ApprovalSource::LocalHistory,
+                                )?
+                                .claims;
+                            ensure(
+                                stored.version == first.version,
+                                cm("grant approval version"),
+                            )?;
+                        }
+                        ensure(
+                            first.thread_id == claims.thread_id
+                                && first.grant_scope.unwrap_or_default()
+                                    == claims.grant_scope.unwrap_or_default()
+                                && first.nodes.as_ref().is_some_and(|nodes| {
+                                    nodes.len() == tok_nodes.len()
+                                        && nodes.iter().all(|n| tok_nodes.contains(n))
+                                }),
+                            cm("stored T3 owner or scope"),
+                        )?;
+                    }
                     if claims.kind == TokenKind::SshExtend {
                         let ok = *req_nodes == tok_nodes && tok_nodes == g.approved_nodes;
                         ensure(ok, nm("extend"))?;
@@ -372,6 +459,7 @@ impl SignerService {
                         pod: req.pod.clone(),
                         session: req.session.clone(),
                         key_fingerprint: key_fp.to_owned(),
+                        approval_version: Some(claims.version),
                         approved_nodes: approved,
                         first_grant_at: now_str,
                         window_end: end_str,
@@ -386,6 +474,7 @@ impl SignerService {
                 } else {
                     g.approved_nodes = approved;
                 }
+                g.approval_version = Some(claims.version);
                 g.tokens.push(raw_token.to_owned());
                 g.serials.push(resp.serial);
             }
@@ -410,14 +499,30 @@ impl SignerService {
             let win_end = parse_utc_rfc3339(&g.window_end, "window_end")?;
             ensure(now < win_end, E::GrantExpired)?;
             let (mut union, mut last_jti) = (BTreeSet::new(), String::new());
-            for stored in &g.tokens {
+            let mut version = g.approval_version;
+            for (index, stored) in g.tokens.iter().enumerate() {
                 let c = self
-                    .verify_approval(stored, Some(key_fp), now, true)?
+                    .verify_approval(stored, Some(key_fp), now, ApprovalSource::LocalHistory)?
                     .claims;
                 ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
+                if index == 0 {
+                    ensure(
+                        c.kind == TokenKind::Ssh,
+                        E::ClaimMismatch("stored original approval".into()),
+                    )?;
+                    version.get_or_insert(c.version);
+                }
+                ensure(
+                    version == Some(c.version),
+                    E::ClaimMismatch("grant approval version".into()),
+                )?;
                 ensure(
                     c.pod == g.pod && c.session == g.session,
                     E::ClaimMismatch("stored".into()),
+                )?;
+                ensure(
+                    c.request_id.is_none() || c.thread_id.as_deref() == Some(req.thread.as_str()),
+                    E::ClaimMismatch("stored T3 thread".into()),
                 )?;
                 if matches!(c.kind, TokenKind::Ssh | TokenKind::SshAmend) {
                     union.extend(c.nodes.unwrap_or_default());
@@ -442,6 +547,7 @@ impl SignerService {
                 valid_before,
                 &g.approved_nodes,
             )?;
+            g.approval_version = version;
             g.serials.push(resp.serial);
             Ok(resp)
         })
@@ -493,8 +599,17 @@ impl SignerService {
                 let mut target_threads: Option<Vec<String>> = None;
                 for stored in &g.tokens {
                     let c = self
-                        .verify_approval(stored, Some(&g.key_fingerprint), now, true)?
+                        .verify_approval(
+                            stored,
+                            Some(&g.key_fingerprint),
+                            now,
+                            ApprovalSource::LocalHistory,
+                        )?
                         .claims;
+                    ensure(
+                        c.request_id.is_none(),
+                        E::ClaimMismatch("T3 SSH approvals cannot be delegated".into()),
+                    )?;
                     ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                     ensure(
                         c.pod == g.pod && c.session == g.session,
@@ -569,8 +684,13 @@ impl SignerService {
             let mut token_key_fp: Option<String> = None;
 
             for (idx, raw_tok) in tokens.iter().enumerate() {
-                let verified = self.verify_approval(raw_tok, None, now, true)?;
+                let verified =
+                    self.verify_approval(raw_tok, None, now, ApprovalSource::Delegated)?;
                 let c = verified.claims;
+                ensure(
+                    c.request_id.is_none(),
+                    E::ClaimMismatch("T3 SSH approvals cannot be delegated".into()),
+                )?;
                 ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                 ensure(
                     c.pod == parent_pod && c.session == parent_session,

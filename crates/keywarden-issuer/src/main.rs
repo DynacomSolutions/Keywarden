@@ -1,14 +1,16 @@
-//! Owner break-glass CLI for minting and verifying Keywarden approval tokens.
+//! CLI for owner break-glass tokens and verified T3 SSH approvals.
 
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use ed25519_dalek::VerifyingKey;
+use keywarden_issuer::agent_resource::{issue_t3_ssh, MAX_EVIDENCE_BYTES};
 use keywarden_issuer::{
     build_cancel_record, issue_token, load_keyring, verify_with_keyring, EncryptedFileKey,
-    IssueRequest, IssuerError, KdfParams, KeyRingDocument, KeyRingEntry, PublicKeyMetadata,
-    DEFAULT_BREAK_GLASS_ISS,
+    IssueRequest, IssuedToken, IssuerError, KdfParams, KeyRingDocument, KeyRingEntry,
+    PublicKeyMetadata, DEFAULT_BREAK_GLASS_ISS,
 };
 use keywarden_token::{GrantScope, GwsScope, TokenKind};
 use serde::Serialize;
@@ -19,7 +21,7 @@ use zeroize::Zeroizing;
 #[command(
     name = "keywarden-issuer",
     version,
-    about = "Owner break-glass CLI issuer for Keywarden approval tokens"
+    about = "Issuer for Keywarden break-glass tokens and verified T3 SSH approvals"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -51,6 +53,21 @@ enum Command {
     },
     /// Mint a signed PASETO v4.public approval token and emit an audit event.
     Issue(Box<IssueArgs>),
+    /// Mint an SSH approval from signed agent-resource evidence on stdin.
+    IssueT3Ssh {
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        aud: String,
+        /// Operator-pinned agent-resource Ed25519 public key, in hex.
+        #[arg(long)]
+        evidence_key_file: PathBuf,
+        #[arg(long)]
+        audit_file: Option<PathBuf>,
+        /// Read the passphrase on the first stdin line, before the evidence.
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
     /// Verify a signed approval token offline against a keyring JSON file.
     Verify {
         /// Signed PASETO v4.public token string (use "-" or --token-stdin to read from stdin).
@@ -292,6 +309,14 @@ fn read_token_from_stdin() -> Result<Zeroizing<String>, IssuerError> {
     Ok(line)
 }
 
+fn print_issued(issued: IssuedToken) -> Result<(), IssuerError> {
+    let audit_json =
+        serde_json::to_string(&issued.audit).map_err(|e| IssuerError::AuditLog(e.to_string()))?;
+    eprintln!("{audit_json}");
+    println!("{}", issued.token);
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), IssuerError> {
     match cli.command {
         Command::Keygen {
@@ -424,11 +449,45 @@ fn run(cli: Cli) -> Result<(), IssuerError> {
                 Some(target_thread)
             };
 
-            let issued = issue_token(&backend, &req, audit_file.as_deref())?;
-            let audit_json = serde_json::to_string(&issued.audit)
-                .map_err(|e| IssuerError::AuditLog(e.to_string()))?;
-            eprintln!("{audit_json}");
-            println!("{}", issued.token);
+            print_issued(issue_token(&backend, &req, audit_file.as_deref())?)?;
+        }
+        Command::IssueT3Ssh {
+            key_file,
+            aud,
+            evidence_key_file,
+            audit_file,
+            passphrase_stdin,
+        } => {
+            let raw =
+                std::fs::read_to_string(&evidence_key_file).map_err(|source| IssuerError::Io {
+                    path: evidence_key_file,
+                    source,
+                })?;
+            let mut key = [0; 32];
+            let invalid_key = || {
+                IssuerError::InvalidInput("invalid agent-resource evidence public key".to_owned())
+            };
+            hex::decode_to_slice(raw.trim(), &mut key).map_err(|_| invalid_key())?;
+            let evidence_key = VerifyingKey::from_bytes(&key).map_err(|_| invalid_key())?;
+            let passphrase = read_passphrase(passphrase_stdin, false)?;
+            let mut evidence = Vec::new();
+            io::stdin()
+                .lock()
+                .take((MAX_EVIDENCE_BYTES + 1) as u64)
+                .read_to_end(&mut evidence)
+                .map_err(|source| IssuerError::Io {
+                    path: PathBuf::from("<stdin>"),
+                    source,
+                })?;
+            let backend = EncryptedFileKey::unlock(&key_file, &passphrase)?;
+            print_issued(issue_t3_ssh(
+                &backend,
+                &evidence_key,
+                &evidence,
+                &aud,
+                OffsetDateTime::now_utc(),
+                audit_file.as_deref(),
+            )?)?;
         }
         Command::Verify {
             token,

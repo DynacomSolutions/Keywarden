@@ -8,12 +8,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use keywarden_token::t3_ssh::{SignedT3SshEvidence, MAX_EVIDENCE_BYTES};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -226,6 +227,29 @@ pub enum NodeResponse {
     },
 }
 
+/// Request on the private T3 SSH cancellation socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CancellationRequest {
+    CancelT3Ssh { evidence: SignedT3SshEvidence },
+}
+
+/// Response on the private T3 SSH cancellation socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CancellationResponse {
+    Cancelled {
+        ok: bool,
+        cancelled: bool,
+    },
+    Error {
+        ok: bool,
+        code: String,
+        retryable: bool,
+        error: String,
+    },
+}
+
 /// Configuration for [`AgentServer`].
 #[derive(Debug, Clone)]
 pub struct AgentServerConfig {
@@ -318,92 +342,109 @@ impl AgentServer {
         &self.stable_link_path
     }
 
-    /// Runs a warm readiness check against both the store and the signer, and
-    /// atomically publishes `keywarden.sock` -> `keywarden-<pod-uid>.sock` only
-    /// when warm readiness passes.
+    /// Warms the store and signer, publishes the agent endpoint, and marks the broker ready.
     pub async fn publish_after_warm_readiness(&self) -> Result<(), BrokerError> {
+        self.publish_endpoints_after_warm_readiness(None).await
+    }
+
+    /// Publishes both stable endpoints before marking the broker ready.
+    pub async fn publish_endpoints_after_warm_readiness(
+        &self,
+        cancellation: Option<(&Path, &NodeServer)>,
+    ) -> Result<(), BrokerError> {
+        self.publish_endpoints(cancellation, |link| link.publish())
+            .await
+    }
+
+    /// Starts both endpoints, or drains the candidate listeners before returning a startup error.
+    pub async fn publish_or_drain(
+        self,
+        cancellation: Option<(PathBuf, NodeServer)>,
+    ) -> Result<(Self, Option<NodeServer>), BrokerError> {
+        self.publish_or_drain_with(cancellation, |link| link.publish())
+            .await
+    }
+
+    async fn publish_or_drain_with(
+        self,
+        cancellation: Option<(PathBuf, NodeServer)>,
+        publish: impl FnMut(&StagedLink<'_>) -> Result<(), BrokerError>,
+    ) -> Result<(Self, Option<NodeServer>), BrokerError> {
+        let endpoints = cancellation
+            .as_ref()
+            .map(|(stable, server)| (stable.as_path(), server));
+        let result = self.publish_endpoints(endpoints, publish).await;
+        let cancellation = cancellation.map(|(_, server)| server);
+        if let Err(error) = result {
+            let (_shutdown, rx) = watch::channel(true);
+            let drain_cancel = async {
+                if let Some(server) = cancellation {
+                    let _ = server.serve(rx.clone()).await;
+                }
+            };
+            let _ = tokio::join!(self.serve(rx.clone()), drain_cancel);
+            return Err(error);
+        }
+        Ok((self, cancellation))
+    }
+
+    async fn publish_endpoints(
+        &self,
+        cancellation: Option<(&Path, &NodeServer)>,
+        mut publish: impl FnMut(&StagedLink<'_>) -> Result<(), BrokerError>,
+    ) -> Result<(), BrokerError> {
         self.service.warm_readiness_check().await?;
-        publish_symlink_atomically(&self.pod_socket_path, &self.stable_link_path)?;
+        if let Some((stable, server)) = cancellation {
+            server.validate_cancellation_link(stable)?;
+            publish_paired_links(
+                (&self.pod_socket_path, &self.stable_link_path),
+                (server.socket_path(), stable),
+                publish,
+            )?;
+        } else {
+            let _publication_lock = lock_endpoint_directory(&self.stable_link_path)?;
+            let link =
+                StagedLink::new(socket_name(&self.pod_socket_path)?, &self.stable_link_path)?;
+            publish(&link)?;
+        }
         self.ready.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// Accepts connections until `shutdown` fires, then finishes in-flight RPCs.
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
-        let mut tasks = JoinSet::new();
+    /// Accepts connections until shutdown, then drains queued and in-flight RPCs.
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
         let pod_limiter = PodConnLimiter::new(MAX_CONNS_PER_POD);
-
-        // After shutdown fires the server keeps accepting until no connection arrives for
-        // `SHUTDOWN_QUIET_PERIOD`, but never longer than `SHUTDOWN_ACCEPT_MAX` in total. A
-        // client can resolve the stable symlink to this socket just before the rollout
-        // renames it. Its `connect(2)` then waits in the kernel accept queue. Dropping the
-        // listener with that connection queued resets it. The hard cap stops a client that
-        // connects without pause from holding the server in this window.
-        let mut quiet_deadline: Option<tokio::time::Instant> = None;
-        let mut hard_deadline = tokio::time::Instant::now();
-
-        loop {
-            tokio::select! {
-                _ = shutdown.changed(), if quiet_deadline.is_none() => {
-                    if *shutdown.borrow() {
-                        self.ready.store(false, Ordering::Release);
-                        let now = tokio::time::Instant::now();
-                        hard_deadline = now + SHUTDOWN_ACCEPT_MAX;
-                        quiet_deadline = Some(now + SHUTDOWN_QUIET_PERIOD);
-                    }
-                }
-                _ = tokio::time::sleep_until(quiet_deadline.unwrap_or_else(tokio::time::Instant::now)),
-                    if quiet_deadline.is_some() => {
-                    break;
-                }
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-                accept_res = self.listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _)) => {
-                            if quiet_deadline.is_some() {
-                                let next = tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD;
-                                quiet_deadline = Some(next.min(hard_deadline));
-                            }
-                            self.dispatch(stream, &sem, &pod_limiter, &mut tasks);
-                        }
-                        // In the shutdown window, drain in-flight RPCs instead of aborting them.
-                        Err(_) if quiet_deadline.is_some() => break,
-                        Err(e) => return Err(BrokerError::Io(format!("agent accept error: {e}"))),
-                    }
-                }
-            }
-        }
-
-        // The quiet timer can win while connections wait in the accept queue (for example
-        // after a long task stall). Accept what is already queued, without waiting, so
-        // that dropping the listener does not reset it. The hard cap bounds this loop.
-        while tokio::time::Instant::now() < hard_deadline {
-            let queued = std::future::poll_fn(|cx| match self.listener.poll_accept(cx) {
-                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
-                std::task::Poll::Pending => std::task::Poll::Ready(None),
-            })
-            .await;
-            match queued {
-                Some(Ok((stream, _))) => self.dispatch(stream, &sem, &pod_limiter, &mut tasks),
-                Some(Err(_)) | None => break,
-            }
-        }
-
-        // Stop accepting new connections and drain in-flight RPCs cleanly.
-        drop(self.listener);
-        while tasks.join_next().await.is_some() {}
+        let result = serve_connections(
+            self.listener,
+            shutdown,
+            true,
+            "agent",
+            || self.ready.store(false, Ordering::Release),
+            |stream, tasks| {
+                Self::dispatch(
+                    stream,
+                    &sem,
+                    &pod_limiter,
+                    tasks,
+                    &self.service,
+                    &self.resolver,
+                );
+            },
+        )
+        .await;
         let _ = fs::remove_file(&self.pod_socket_path);
-        Ok(())
+        result
     }
 
     /// Starts the handler task for one accepted connection, or answers `too_many_connections`.
     fn dispatch(
-        &self,
         stream: UnixStream,
         sem: &Arc<tokio::sync::Semaphore>,
         pod_limiter: &Arc<PodConnLimiter>,
         tasks: &mut JoinSet<()>,
+        service: &Arc<BrokerService>,
+        resolver: &Arc<dyn PeerIdentityResolver>,
     ) {
         let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
             // Bounded write in its own task so a slow peer cannot stall accept.
@@ -420,8 +461,8 @@ impl AgentServer {
             });
             return;
         };
-        let svc = Arc::clone(&self.service);
-        let resolver = Arc::clone(&self.resolver);
+        let svc = Arc::clone(service);
+        let resolver = Arc::clone(resolver);
         let limiter = Arc::clone(pod_limiter);
         tasks.spawn(async move {
             let _permit = permit;
@@ -436,20 +477,100 @@ pub fn publish_symlink_atomically(
     target_socket_path: &Path,
     stable_link_path: &Path,
 ) -> Result<(), BrokerError> {
-    let dir = stable_link_path
+    StagedLink::new(socket_name(target_socket_path)?, stable_link_path)?.publish()
+}
+
+fn socket_name(path: &Path) -> Result<&Path, BrokerError> {
+    path.file_name()
+        .map(Path::new)
+        .ok_or_else(|| BrokerError::Config("target socket has no filename".into()))
+}
+
+struct StagedLink<'a> {
+    path: PathBuf,
+    destination: &'a Path,
+}
+
+impl<'a> StagedLink<'a> {
+    fn new(target: &Path, destination: &'a Path) -> Result<Self, BrokerError> {
+        let dir = destination
+            .parent()
+            .ok_or_else(|| BrokerError::Config("stable link has no parent directory".into()))?;
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        loop {
+            let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".{name}-link-{}-{seq}", std::process::id()));
+            match symlink(target, &path) {
+                Ok(()) => return Ok(Self { path, destination }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(BrokerError::Io(format!("create temp symlink: {e}"))),
+            }
+        }
+    }
+
+    fn publish(&self) -> Result<(), BrokerError> {
+        fs::rename(&self.path, self.destination)
+            .map_err(|e| BrokerError::Io(format!("publish '{}': {e}", self.destination.display())))
+    }
+}
+
+impl Drop for StagedLink<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn lock_endpoint_directory(stable: &Path) -> Result<std::os::fd::OwnedFd, BrokerError> {
+    use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
+
+    let directory = stable
         .parent()
-        .ok_or_else(|| BrokerError::Config("stable link has no parent directory".to_owned()))?;
-    let target_name = target_socket_path
-        .file_name()
-        .ok_or_else(|| BrokerError::Config("target socket has no filename".to_owned()))?;
-    let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_link = dir.join(format!(".keywarden-link-{}-{seq}", std::process::id()));
-    let _ = fs::remove_file(&tmp_link);
-    symlink(target_name, &tmp_link)
-        .map_err(|e| BrokerError::Io(format!("create temp symlink: {e}")))?;
-    if let Err(e) = fs::rename(&tmp_link, stable_link_path) {
-        let _ = fs::remove_file(&tmp_link);
-        return Err(BrokerError::Io(format!("atomic symlink rename: {e}")));
+        .ok_or_else(|| BrokerError::Config("stable agent link has no parent".into()))?;
+    // The agent directory can be mounted read-only into workers. Use a broker-owned
+    // file so workers cannot acquire the same lock through their directory handles.
+    let lock = open(
+        directory.join(".keywarden-publish.lock"),
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|e| BrokerError::Io(format!("open endpoint publication lock: {e}")))?;
+    flock(&lock, FlockOperation::LockExclusive)
+        .map_err(|e| BrokerError::Io(format!("lock endpoint publication: {e}")))?;
+    Ok(lock)
+}
+
+fn publish_paired_links(
+    agent: (&Path, &Path),
+    cancellation: (&Path, &Path),
+    mut publish: impl FnMut(&StagedLink<'_>) -> Result<(), BrokerError>,
+) -> Result<(), BrokerError> {
+    let _publication_lock = lock_endpoint_directory(agent.1)?;
+
+    let rollback = match fs::read_link(agent.1) {
+        Ok(previous) => Some(StagedLink::new(&previous, agent.1)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(BrokerError::Io(format!(
+                "read previous agent endpoint: {e}"
+            )))
+        }
+    };
+    let next_agent = StagedLink::new(socket_name(agent.0)?, agent.1)?;
+    let next_cancel = StagedLink::new(socket_name(cancellation.0)?, cancellation.1)?;
+
+    publish(&next_agent)?;
+    if let Err(failure) = publish(&next_cancel) {
+        let restored = match rollback {
+            Some(previous) => previous.publish(),
+            None => fs::remove_file(agent.1)
+                .map_err(|e| BrokerError::Io(format!("remove new agent endpoint: {e}"))),
+        };
+        return match restored {
+            Ok(()) => Err(failure),
+            Err(rollback) => Err(BrokerError::Io(format!(
+                "{failure}. Agent endpoint rollback failed: {rollback}"
+            ))),
+        };
     }
     Ok(())
 }
@@ -462,6 +583,7 @@ pub struct NodeServer {
     socket_id: (u64, u64),
     allowed_uid: u32,
     service: Arc<BrokerService>,
+    cancellation_only: bool,
 }
 
 impl std::fmt::Debug for NodeServer {
@@ -482,16 +604,99 @@ impl NodeServer {
         allowed_uid: u32,
         service: Arc<BrokerService>,
     ) -> Result<Self, BrokerError> {
-        let socket_path = socket_path.into();
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| BrokerError::Io(format!("create node socket dir: {e}")))?;
+        Self::bind_private(socket_path.into(), allowed_uid, service, false)
+    }
+
+    /// Binds a separate cancellation-only socket, with mode 0660 and an exact peer UID.
+    /// The caller must provision a private parent directory outside agent mounts.
+    pub fn bind_t3_ssh_cancellation(
+        socket_path: impl Into<PathBuf>,
+        allowed_uid: u32,
+        service: Arc<BrokerService>,
+    ) -> Result<Self, BrokerError> {
+        Self::bind_private(socket_path.into(), allowed_uid, service, true)
+    }
+
+    /// Derives the short per-pod endpoint for a stable cancellation socket path.
+    pub fn t3_ssh_pod_socket_path(stable: &Path, pod_uid: &str) -> Result<PathBuf, BrokerError> {
+        if pod_uid.is_empty()
+            || pod_uid.len() > 40
+            || !pod_uid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(BrokerError::Config(
+                "invalid broker pod UID for cancellation socket".into(),
+            ));
         }
-        let _ = fs::remove_file(&socket_path);
+        Ok(stable.with_file_name(format!("c-{pod_uid}.sock")))
+    }
+
+    fn validate_cancellation_link(&self, stable: &Path) -> Result<(), BrokerError> {
+        if !self.cancellation_only
+            || self.socket_path.parent() != stable.parent()
+            || self.socket_path == stable
+        {
+            return Err(BrokerError::Config(
+                "invalid stable cancellation socket path".into(),
+            ));
+        }
+        match fs::symlink_metadata(stable) {
+            Ok(meta) if meta.is_symlink() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(BrokerError::Config(
+                    "stable cancellation path must be a symlink".into(),
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_private(
+        socket_path: PathBuf,
+        allowed_uid: u32,
+        service: Arc<BrokerService>,
+        cancellation_only: bool,
+    ) -> Result<Self, BrokerError> {
+        if let Some(parent) = socket_path.parent() {
+            if cancellation_only {
+                let info = fs::symlink_metadata(parent).map_err(|e| {
+                    BrokerError::Io(format!("stat cancellation socket directory: {e}"))
+                })?;
+                if !info.is_dir()
+                    || info.mode() & 0o027 != 0
+                    || info.uid() != rustix::process::geteuid().as_raw()
+                {
+                    return Err(BrokerError::Config(
+                        "cancellation socket directory must be private and owner-writable only"
+                            .into(),
+                    ));
+                }
+            } else {
+                fs::create_dir_all(parent)
+                    .map_err(|e| BrokerError::Io(format!("create node socket dir: {e}")))?;
+            }
+        }
+        if cancellation_only {
+            match fs::symlink_metadata(&socket_path) {
+                Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket_path)
+                    .map_err(|e| BrokerError::Io(format!("replace cancellation socket: {e}")))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    return Err(BrokerError::Config(
+                        "cancellation socket path is not a socket".into(),
+                    ))
+                }
+            }
+        } else {
+            let _ = fs::remove_file(&socket_path);
+        }
         let listener = UnixListener::bind(&socket_path).map_err(|e| {
             BrokerError::Io(format!("bind node socket '{}': {e}", socket_path.display()))
         })?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+        let mode = if cancellation_only { 0o660 } else { 0o600 };
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(mode))
             .map_err(|e| BrokerError::Io(format!("chmod node socket: {e}")))?;
         let meta = fs::symlink_metadata(&socket_path)
             .map_err(|e| BrokerError::Io(format!("stat node socket: {e}")))?;
@@ -501,6 +706,7 @@ impl NodeServer {
             socket_id: (meta.dev(), meta.ino()),
             allowed_uid,
             service,
+            cancellation_only,
         })
     }
 
@@ -510,58 +716,118 @@ impl NodeServer {
         &self.socket_path
     }
 
-    /// Accepts connections until `shutdown` fires, then finishes in-flight RPCs.
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
-        let mut tasks = JoinSet::new();
+    /// Serves RPCs through shutdown. The cancellation endpoint also drains its accept queue.
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
-
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
+        let result = serve_connections(
+            self.listener,
+            shutdown,
+            self.cancellation_only,
+            "node",
+            || {},
+            |stream, tasks| {
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    tasks.spawn(async move {
+                        let mut stream = stream;
+                        let _ = tokio::time::timeout(
+                            BUSY_WRITE_TIMEOUT,
+                            write_json_line(
+                                &mut stream,
+                                &node_err("too_many_connections", true, "connection limit reached"),
+                            ),
+                        )
+                        .await;
+                    });
+                    return;
+                };
+                let service = Arc::clone(&self.service);
+                let allowed_uid = self.allowed_uid;
+                let cancellation_only = self.cancellation_only;
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    if cancellation_only {
+                        handle_cancellation_conn(stream, allowed_uid, service).await;
+                    } else {
+                        handle_node_conn(stream, allowed_uid, service).await;
                     }
-                }
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-                accept_res = self.listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _)) => {
-                            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                                // Bounded write in its own task so a slow peer cannot stall accept.
-                                tasks.spawn(async move {
-                                    let mut s = stream;
-                                    let _ = tokio::time::timeout(
-                                        BUSY_WRITE_TIMEOUT,
-                                        write_json_line(&mut s, &node_err("too_many_connections", true, "connection limit reached")),
-                                    )
-                                    .await;
-                                });
-                                continue;
-                            };
-                            let svc = Arc::clone(&self.service);
-                            let allowed_uid = self.allowed_uid;
-                            tasks.spawn(async move {
-                                let _permit = permit;
-                                handle_node_conn(stream, allowed_uid, svc).await;
-                            });
-                        }
-                        Err(e) => return Err(BrokerError::Io(format!("node accept error: {e}"))),
-                    }
-                }
-            }
-        }
+                });
+            },
+        )
+        .await;
 
-        drop(self.listener);
-        while tasks.join_next().await.is_some() {}
-        // During a rolling update the new pod may already have replaced this path
-        // with its own socket. Remove the path only when it is still our inode.
+        // A rolling update can replace the node path with another server's socket.
         if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
             if (meta.dev(), meta.ino()) == self.socket_id {
                 let _ = fs::remove_file(&self.socket_path);
             }
         }
-        Ok(())
+        result
     }
+}
+
+async fn serve_connections(
+    listener: UnixListener,
+    mut shutdown: watch::Receiver<bool>,
+    drain_queue: bool,
+    name: &str,
+    on_shutdown: impl FnOnce(),
+    mut dispatch: impl FnMut(UnixStream, &mut JoinSet<()>),
+) -> Result<(), BrokerError> {
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        if *shutdown.borrow_and_update() {
+            break Ok(());
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break Ok(());
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => dispatch(stream, &mut tasks),
+                Err(e) => break Err(BrokerError::Io(format!("{name} accept error: {e}"))),
+            }
+        }
+    };
+    on_shutdown();
+    if drain_queue && result.is_ok() {
+        // A client can resolve the old stable link just before handover. Let that
+        // connection reach accept, with a quiet period and a hard shutdown cap.
+        let hard_deadline = tokio::time::Instant::now() + SHUTDOWN_ACCEPT_MAX;
+        let mut quiet_deadline = tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(quiet_deadline) => break,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        dispatch(stream, &mut tasks);
+                        quiet_deadline = (tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD)
+                            .min(hard_deadline);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        // The quiet timer can win while connections wait in the accept queue.
+        while tokio::time::Instant::now() < hard_deadline {
+            let queued = std::future::poll_fn(|cx| match listener.poll_accept(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            match queued {
+                Some(Ok((stream, _))) => dispatch(stream, &mut tasks),
+                Some(Err(_)) | None => break,
+            }
+        }
+    }
+
+    drop(listener);
+    while tasks.join_next().await.is_some() {}
+    result
 }
 
 async fn handle_agent_conn(
@@ -764,6 +1030,50 @@ async fn handle_node_conn(mut stream: UnixStream, allowed_uid: u32, service: Arc
     }
 }
 
+async fn handle_cancellation_conn(
+    mut stream: UnixStream,
+    allowed_uid: u32,
+    service: Arc<BrokerService>,
+) {
+    let response = match peer_credentials(&stream) {
+        Ok(peer) if peer.uid == allowed_uid => {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&mut stream).take((MAX_EVIDENCE_BYTES + 128) as u64);
+            match tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line)).await {
+                Ok(Ok(_)) if line.ends_with('\n') => {
+                    match serde_json::from_str::<CancellationRequest>(&line) {
+                        Ok(CancellationRequest::CancelT3Ssh { evidence }) => {
+                            service.cancel_t3_ssh(&evidence).await
+                        }
+                        Err(_) => Err(BrokerError::InvalidRequest(
+                            "invalid T3 SSH cancellation request".into(),
+                        )),
+                    }
+                }
+                _ => Err(BrokerError::InvalidRequest(
+                    "missing or oversized T3 SSH cancellation request".into(),
+                )),
+            }
+        }
+        _ => Err(BrokerError::UnauthorizedPeer(
+            "T3 SSH cancellation requires the configured peer UID".into(),
+        )),
+    };
+    let response = match response {
+        Ok(()) => CancellationResponse::Cancelled {
+            ok: true,
+            cancelled: true,
+        },
+        Err(e) => CancellationResponse::Error {
+            ok: false,
+            code: e.code().to_owned(),
+            retryable: e.is_retryable(),
+            error: e.to_string(),
+        },
+    };
+    let _ = tokio::time::timeout(BUSY_WRITE_TIMEOUT, write_json_line(&mut stream, &response)).await;
+}
+
 async fn dispatch_node(line: &str, service: &BrokerService) -> NodeResponse {
     let req: NodeRequest = match serde_json::from_str(line) {
         Ok(r) => r,
@@ -823,6 +1133,178 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+
+    #[tokio::test]
+    async fn startup_rename_failures_drain_candidates_and_keep_previous_endpoints() {
+        use crate::{
+            BrokerConfig, InMemoryStore, RevokeSpool, SignerClient, StaticPeerIdentityResolver,
+        };
+        use keywarden_signer::{HealthzResponse, NodeKeyRing, RpcResponse};
+        use keywarden_token::TrustedKeyRing;
+
+        for fail_cancellation in [false, true] {
+            let agent_dir = tempfile::TempDir::new().unwrap();
+            let private_dir = tempfile::TempDir::new().unwrap();
+            fs::set_permissions(private_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let uid = rustix::process::geteuid().as_raw();
+            let signer_path = private_dir.path().join("signer.sock");
+            let signer = UnixListener::bind(&signer_path).unwrap();
+            let signer_task = tokio::spawn(async move {
+                let (mut stream, _) = signer.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&line).unwrap(),
+                    keywarden_signer::RpcRequest::Healthz
+                ));
+                let response = RpcResponse::Healthz {
+                    ok: true,
+                    healthz: HealthzResponse {
+                        status: "ok".into(),
+                        ca_fingerprint: "fixture".into(),
+                    },
+                };
+                write_json_line(&mut stream, &response).await.unwrap();
+            });
+            let service = Arc::new(
+                BrokerService::new(
+                    BrokerConfig::new("fixture", TrustedKeyRing::new(), NodeKeyRing::new()),
+                    Arc::new(InMemoryStore::new()),
+                    SignerClient::new(signer_path, uid),
+                    RevokeSpool::open(private_dir.path().join("spool")).unwrap(),
+                )
+                .unwrap(),
+            );
+            let ready = Arc::new(AtomicBool::new(false));
+            let agent = AgentServer::bind(
+                &AgentServerConfig::new(agent_dir.path(), "candidate"),
+                service.clone(),
+                StaticPeerIdentityResolver::new("fixture-pod").into_arc(),
+                ready.clone(),
+            )
+            .unwrap();
+            let stable_agent = agent.stable_link_path().to_path_buf();
+            let next_agent = agent.pod_socket_path().to_path_buf();
+            let stable_cancel = private_dir.path().join("cancel.sock");
+            let next_cancel = private_dir.path().join("c-candidate.sock");
+            let cancel = NodeServer::bind_t3_ssh_cancellation(&next_cancel, uid, service).unwrap();
+            let old_agent = agent_dir.path().join("old.sock");
+            let old_cancel = private_dir.path().join("old.sock");
+            let old_agent_listener = StdUnixListener::bind(&old_agent).unwrap();
+            let old_cancel_listener = StdUnixListener::bind(&old_cancel).unwrap();
+            publish_symlink_atomically(&old_agent, &stable_agent).unwrap();
+            publish_symlink_atomically(&old_cancel, &stable_cancel).unwrap();
+
+            let queue = |path: &Path, request: &[u8]| {
+                let mut client = StdUnixStream::connect(path).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                client.write_all(request).unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                std::io::BufReader::new(client)
+            };
+            let mut agent_client = None;
+            let mut cancel_client = queue(&next_cancel, b"{}\n");
+            let result = agent
+                .publish_or_drain_with(Some((stable_cancel.clone(), cancel)), |link| {
+                    assert!(!ready.load(Ordering::Acquire));
+                    if fail_cancellation && link.destination == stable_agent {
+                        return link.publish();
+                    }
+                    // Queue on the stable link after the first rename. On an agent
+                    // rename failure, clients can only have reached the per-pod path.
+                    let path = if fail_cancellation {
+                        &stable_agent
+                    } else {
+                        &next_agent
+                    };
+                    agent_client = Some(queue(path, b"{\"op\":\"healthz\"}\n"));
+                    fs::remove_file(&link.path).unwrap();
+                    link.publish()
+                })
+                .await;
+            signer_task.await.unwrap();
+            let failed_path = if fail_cancellation {
+                &stable_cancel
+            } else {
+                &stable_agent
+            };
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("publish '{}'", failed_path.display())));
+            assert!(!ready.load(Ordering::Acquire));
+
+            let mut line = String::new();
+            agent_client.unwrap().read_line(&mut line).unwrap();
+            assert!(matches!(serde_json::from_str(&line).unwrap(),
+                AgentResponse::Healthz { ok: true, pod_uid, .. } if pod_uid == "fixture-pod"));
+            line.clear();
+            cancel_client.read_line(&mut line).unwrap();
+            assert!(matches!(serde_json::from_str(&line).unwrap(),
+                CancellationResponse::Error { ok: false, code, .. } if code == "invalid_request"));
+            assert!(!next_agent.exists());
+            assert!(!next_cancel.exists());
+
+            for (stable, old, listener) in [
+                (stable_agent, old_agent, old_agent_listener),
+                (stable_cancel, old_cancel, old_cancel_listener),
+            ] {
+                assert_eq!(
+                    fs::read_link(&stable).unwrap(),
+                    Path::new(old.file_name().unwrap())
+                );
+                let _client = StdUnixStream::connect(&stable).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                listener.accept().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_rename_failure_restores_previous_agent_endpoint() {
+        let work = tempfile::TempDir::new().unwrap();
+        let old_agent = work.path().join("old.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&old_agent).unwrap();
+        let stable_agent = work.path().join("agent.sock");
+        publish_symlink_atomically(&old_agent, &stable_agent).unwrap();
+        let next_agent = work.path().join("next.sock");
+        let next_cancel = work.path().join("next-cancel.sock");
+        let blocked_cancel = work.path().join("cancel.sock");
+        fs::create_dir(&blocked_cancel).unwrap();
+
+        let error = publish_paired_links(
+            (&next_agent, &stable_agent),
+            (&next_cancel, &blocked_cancel),
+            |link| link.publish(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("publish"));
+        assert!(!error.to_string().contains("rollback failed"));
+        assert_eq!(fs::read_link(&stable_agent).unwrap(), Path::new("old.sock"));
+        assert!(blocked_cancel.is_dir());
+        let client = std::os::unix::net::UnixStream::connect(&stable_agent).unwrap();
+        let _accepted = listener.accept().unwrap();
+        drop(client);
+
+        fs::remove_file(&stable_agent).unwrap();
+        assert!(publish_paired_links(
+            (&next_agent, &stable_agent),
+            (&next_cancel, &blocked_cancel),
+            |link| link.publish(),
+        )
+        .is_err());
+        assert!(
+            !stable_agent.exists(),
+            "failed first startup must remove the published link"
+        );
+    }
 
     #[test]
     fn per_pod_cap_is_enforced_per_uid_and_released_on_drop() {

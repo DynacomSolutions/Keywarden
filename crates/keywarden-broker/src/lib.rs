@@ -17,6 +17,7 @@ pub mod shadow;
 pub mod signer_client;
 pub mod spool;
 pub mod store;
+pub mod t3_ssh_check;
 
 pub use aws_gate_client::{AwsGateClient, AwsGateTransport};
 pub use db_gate_client::{DbGateClient, DbGateTransport};
@@ -41,7 +42,7 @@ pub use pod_lineage::{
 };
 pub use rpc::{
     publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
-    NodeRequest, NodeResponse, NodeServer,
+    CancellationRequest, CancellationResponse, NodeRequest, NodeResponse, NodeServer,
 };
 pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_SA_DIR};
 pub use secrets_gate_client::{SecretsGateClient, SecretsGateTransport};
@@ -68,6 +69,7 @@ pub use store::{
     RevocationRecord, Store, INIT_MIGRATION_SQL, LABEL_SWEEP_INDEX_MIGRATION_SQL, MIGRATIONS_SQL,
     THREAD_SCOPE_INDEX_MIGRATION_SQL,
 };
+pub use t3_ssh_check::T3SshCheckClient;
 
 pub(crate) mod rfc3339_utc {
     use keywarden_token::{format_utc_rfc3339, parse_utc_rfc3339};

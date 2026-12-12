@@ -3,6 +3,7 @@ use std::path::Path;
 use keywarden_token::{
     parse_utc_rfc3339, sign_raw_for_vectors, sign_token, signing_key_from_hex, verify_token,
     GwsScope, TokenClaims, TokenKind, TrustedKey, TrustedKeyRing, VerifyOptions, SUPPORTED_VERSION,
+    T3_SSH_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -44,6 +45,7 @@ struct TestVector {
 
 fn base_claims() -> TokenClaims {
     TokenClaims {
+        request_id: None,
         iss: "approval-service".to_owned(),
         aud: "keywarden:cluster-test".to_owned(),
         kind: TokenKind::Ssh,
@@ -534,10 +536,131 @@ fn build_canonical_vectors() -> VectorFile {
     }
 }
 
+fn build_t3_ssh_vectors() -> VectorFile {
+    let sk = signing_key_from_hex(SEED_PRIMARY).unwrap();
+    let kid = "approval-k1";
+    let key = VectorKey {
+        kid: kid.to_owned(),
+        iss: "approval-service".to_owned(),
+        public_key_hex: hex::encode(sk.verifying_key().to_bytes()),
+    };
+    let v1 = base_claims();
+    let legacy = sign_token(&sk, kid, &v1).unwrap();
+    let mut v2 = v1.clone();
+    v2.version = T3_SSH_VERSION;
+    v2.request_id = Some("original-ssh-request".into());
+    v2.thread_id = Some("worker-thread".into());
+    v2.key = Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+    let short_exp = parse_utc_rfc3339(&v2.iat, "iat").unwrap() + time::Duration::seconds(30);
+    v2.exp = keywarden_token::format_utc_rfc3339(short_exp).unwrap();
+    let bound = sign_token(&sk, kid, &v2).unwrap();
+    let raw = |claims: &TokenClaims| {
+        sign_raw_for_vectors(
+            &sk,
+            &serde_json::to_vec(claims).unwrap(),
+            br#"{"kid":"approval-k1"}"#,
+        )
+    };
+    let mut v1_with_binding = v2.clone();
+    v1_with_binding.version = SUPPORTED_VERSION;
+    v1_with_binding.exp = v1.exp.clone();
+    let mut v2_without_binding = v2.clone();
+    v2_without_binding.request_id = None;
+    let mut future_version = v2.clone();
+    future_version.version = T3_SSH_VERSION + 1;
+
+    let verify_before_iat = keywarden_token::format_utc_rfc3339(
+        parse_utc_rfc3339(&v1.iat, "iat").unwrap() - time::Duration::seconds(1),
+    )
+    .unwrap();
+    let verify_before_exp =
+        keywarden_token::format_utc_rfc3339(short_exp - time::Duration::seconds(1)).unwrap();
+    let cases = [
+        (
+            "v1-compatibility",
+            "Accept v1 within its legacy skew allowance",
+            legacy,
+            verify_before_iat.clone(),
+            None,
+        ),
+        (
+            "v2-valid",
+            "Accept request-bound SSH approval before expiry",
+            bound.clone(),
+            verify_before_exp,
+            None,
+        ),
+        (
+            "v2-exact-expiry",
+            "Reject request-bound SSH approval at exact expiry",
+            bound.clone(),
+            v2.exp.clone(),
+            Some("expired"),
+        ),
+        (
+            "v2-no-early-skew",
+            "Reject request-bound SSH approval before iat",
+            bound,
+            verify_before_iat,
+            Some("issued_in_future"),
+        ),
+        (
+            "v1-with-request-binding",
+            "Reject a request ID in v1",
+            raw(&v1_with_binding),
+            v1.iat.clone(),
+            Some("invalid_claim"),
+        ),
+        (
+            "v2-without-request-binding",
+            "Require a request ID in v2",
+            raw(&v2_without_binding),
+            v1.iat.clone(),
+            Some("invalid_claim"),
+        ),
+        (
+            "unsupported-future-version",
+            "Reject an unknown claim version",
+            raw(&future_version),
+            v1.iat,
+            Some("unsupported_version"),
+        ),
+    ];
+    let vectors = cases
+        .into_iter()
+        .map(|(name, description, token, verify_at, error)| TestVector {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            token,
+            verify_at,
+            expected_key_fingerprint: None,
+            ignore_expiry: false,
+            expect_ok: error.is_none(),
+            expect_error: error.map(str::to_owned),
+        })
+        .collect();
+    VectorFile {
+        spec_version: T3_SSH_VERSION,
+        deployment_id: "cluster-test".to_owned(),
+        keys: vec![key],
+        vectors,
+    }
+}
+
 #[test]
 fn verify_shared_json_test_vectors() {
-    let vector_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/v1-approval-tokens.json");
-    let canonical = build_canonical_vectors();
+    verify_vector_file("v1-approval-tokens.json", build_canonical_vectors());
+}
+
+#[test]
+fn verify_t3_ssh_json_test_vectors() {
+    verify_vector_file("v2-t3-ssh-approval-tokens.json", build_t3_ssh_vectors());
+}
+
+fn verify_vector_file(filename: &str, canonical: VectorFile) {
+    let vector_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("vectors")
+        .join(filename);
 
     if std::env::var("KEYWARDEN_UPDATE_VECTORS").as_deref() == Ok("1") {
         let json = serde_json::to_string_pretty(&canonical).expect("serialize vectors");
@@ -545,12 +668,11 @@ fn verify_shared_json_test_vectors() {
         std::fs::write(&vector_path, format!("{json}\n")).expect("write vectors");
     }
 
-    let raw = std::fs::read_to_string(&vector_path)
-        .expect("vectors/v1-approval-tokens.json must exist and be readable");
+    let raw = std::fs::read_to_string(&vector_path).expect("read vector file");
     let file: VectorFile = serde_json::from_str(&raw).expect("valid vector JSON");
     assert_eq!(
         file, canonical,
-        "vectors/v1-approval-tokens.json is out of sync; run with KEYWARDEN_UPDATE_VECTORS=1"
+        "{filename} is out of sync. Run with KEYWARDEN_UPDATE_VECTORS=1."
     );
 
     let mut keyring = TrustedKeyRing::new();
@@ -576,10 +698,16 @@ fn verify_shared_json_test_vectors() {
             );
         } else {
             let err = res.expect_err(&format!("vector '{}' expected error, got ok", vec.name));
-            let expected_code = vec
-                .expect_error
-                .as_deref()
-                .expect("invalid vector must set expect_error");
+            let expected_code = if file.spec_version == SUPPORTED_VERSION
+                && vec.name == "invalid-unsupported-version"
+            {
+                // The frozen v1 vector carries version 2 without a request binding.
+                "invalid_claim"
+            } else {
+                vec.expect_error
+                    .as_deref()
+                    .expect("invalid vector must set expect_error")
+            };
             assert_eq!(
                 err.code(),
                 expected_code,

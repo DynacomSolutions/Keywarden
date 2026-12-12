@@ -5,12 +5,16 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
+use ed25519_dalek::VerifyingKey;
 use keywarden_aws_gate::{AwsSecretValue, GetCredentialsRequest};
 use keywarden_gws_gate::{AccessToken, GwsAccessLevel, MintTokenRequest};
 use keywarden_secrets_gate::{PodToken, SecretAction, SecretRelayRequest, SecretValue};
 use keywarden_signer::{
     parse_ed25519_public_key, verify_attestation, NodeKeyRing, SignRequest, SignResponse,
     StaticTargets, DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+};
+use keywarden_token::t3_ssh::{
+    approval_request_scope, verify_evidence, SignedT3SshEvidence, T3SshDecision,
 };
 use keywarden_token::{
     derive_principal, verify_token, GrantScope, GwsScope, SpendOutcome, TokenClaims, TokenError,
@@ -158,6 +162,10 @@ pub struct BrokerConfig {
     pub sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
     /// Optional verifier resolving trusted pod thread lineage annotations.
     pub lineage_resolver: Option<Arc<dyn ThreadLineageResolver>>,
+    /// Pinned agent-resource key for the private T3 SSH denial listener.
+    pub t3_ssh_evidence_key: Option<VerifyingKey>,
+    /// Private producer client for the current T3 owner decision.
+    pub t3_ssh_check: Option<crate::T3SshCheckClient>,
     /// Declared targets without a node daemon. Empty by default: every target needs attestation.
     pub static_targets: StaticTargets,
     /// Allowed `metrics-scrape` targets mapped to their permitted TCP ports.
@@ -226,6 +234,8 @@ impl BrokerConfig {
             attestation_cache_seconds: DEFAULT_ATTESTATION_CACHE_SECONDS,
             sa_verifier: None,
             lineage_resolver: None,
+            t3_ssh_evidence_key: None,
+            t3_ssh_check: None,
             static_targets: StaticTargets::default(),
             metrics_targets: BTreeMap::new(),
             metrics_default_minutes: DEFAULT_METRICS_DEFAULT_MINUTES,
@@ -256,6 +266,8 @@ pub struct SshAccessRequest {
     pub minutes: Option<u32>,
     #[serde(default)]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     #[serde(default)]
     pub sa_token: Option<String>,
 }
@@ -954,6 +966,18 @@ impl BrokerService {
         })
     }
 
+    async fn require_t3_ssh_lineage(
+        &self,
+        peer: &PeerIdentity,
+    ) -> Result<ThreadLineage, BrokerError> {
+        if self.cfg.lineage_resolver.is_none() {
+            return Err(BrokerError::Config(
+                "T3 SSH requires a trusted lineage resolver".into(),
+            ));
+        }
+        self.require_verified_lineage(peer).await
+    }
+
     async fn verify_token_thread_scope(
         &self,
         peer: &PeerIdentity,
@@ -966,11 +990,16 @@ impl BrokerService {
         let Some(ref expected_tid) = claims.thread_id else {
             return Ok(None);
         };
-        let lineage = self.resolve_peer_lineage(peer).await?.ok_or_else(|| {
-            BrokerError::UnauthorizedPeer(
-                "verified thread lineage is required for thread-scoped approval tokens".to_owned(),
-            )
-        })?;
+        let lineage = if claims.request_id.is_some() {
+            self.require_t3_ssh_lineage(peer).await?
+        } else {
+            self.resolve_peer_lineage(peer).await?.ok_or_else(|| {
+                BrokerError::UnauthorizedPeer(
+                    "verified thread lineage is required for thread-scoped approval tokens"
+                        .to_owned(),
+                )
+            })?
+        };
         if lineage.thread_id != *expected_tid {
             return Err(BrokerError::ClaimMismatch(format!(
                 "token thread_id '{expected_tid}' does not match caller verified thread_id '{}'",
@@ -982,6 +1011,25 @@ impl BrokerService {
             owner_thread_id: expected_tid.clone(),
             target_threads: claims.target_threads.clone().unwrap_or_default(),
         }))
+    }
+
+    /// Commits a verified owner Deny before the private RPC acknowledges it.
+    pub async fn cancel_t3_ssh(&self, envelope: &SignedT3SshEvidence) -> Result<(), BrokerError> {
+        let key = self
+            .cfg
+            .t3_ssh_evidence_key
+            .as_ref()
+            .ok_or_else(|| BrokerError::Config("T3 SSH approval is disabled".into()))?;
+        let aud = format!("keywarden:{}", self.cfg.deployment_id);
+        let (decision, decided_at, _) = verify_evidence(key, envelope, &aud, self.now())?;
+        if decision.decision != T3SshDecision::Deny {
+            return Err(BrokerError::InvalidRequest(
+                "cancellation requires a T3 owner Deny".into(),
+            ));
+        }
+        self.store
+            .deny_t3_ssh(&decision.request_scope(), decided_at)
+            .await
     }
 
     async fn find_scoped_grant<P>(
@@ -1203,6 +1251,11 @@ impl BrokerService {
                 "nodes must not be empty".to_owned(),
             ));
         }
+        if req.request_id.is_some() && req.token.as_deref().is_none_or(str::is_empty) {
+            return Err(BrokerError::InvalidRequest(
+                "a request ID requires its signed SSH approval token".to_owned(),
+            ));
+        }
         // A revoke that waits in the spool has not reached the store yet, so the store still
         // shows the grant as active. Refuse to sign until the spool flushes, or the new serial
         // would sit outside the tombstone for as long as the store stays slow.
@@ -1272,6 +1325,9 @@ impl BrokerService {
             };
 
             let claims = &verified.claims;
+            if claims.request_id.is_some() && self.cfg.t3_ssh_evidence_key.is_none() {
+                return Err(BrokerError::Config("T3 SSH approval is disabled".into()));
+            }
             if !claims.kind.is_ssh() {
                 self.metrics
                     .record_approval_token(&claims.iss, "invalid_kind");
@@ -1296,11 +1352,55 @@ impl BrokerService {
                 ));
             }
             let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
+            if req.request_id != claims.request_id {
+                return Err(BrokerError::ClaimMismatch(
+                    "SSH request ID does not match the approval token".to_owned(),
+                ));
+            }
+            if claims.request_id.is_some()
+                && (claims.thread_id.as_deref() != Some(req.thread.as_str())
+                    || req.minutes != Some(claims.minutes)
+                    || req.nodes.len() != req_set.len()
+                    || !claims.nodes.as_ref().is_some_and(|nodes| {
+                        nodes.len() == req_set.len()
+                            && nodes.iter().all(|node| req_set.contains(node))
+                    }))
+            {
+                return Err(BrokerError::ClaimMismatch(
+                    "SSH thread, duration or nodes do not match the T3 approval".to_owned(),
+                ));
+            }
 
             // Look up existing active grant when extending or amending.
             let existing = existing_read.inspect_err(|_| {
                 self.metrics.record_store_error("get_active_grant");
             })?;
+            if claims.kind != TokenKind::Ssh {
+                let owner = existing.as_ref().and_then(t3_ssh_owner_thread);
+                let t3_thread = claims.request_id.as_ref().and_then(|_| {
+                    scoped_meta
+                        .as_ref()
+                        .map(|meta| meta.owner_thread_id.as_str())
+                });
+                if owner != t3_thread {
+                    return Err(BrokerError::ClaimMismatch(
+                        "T3 SSH update must match the verified owner thread of a T3 grant".into(),
+                    ));
+                }
+            }
+
+            if claims.request_id.is_some() && claims.kind == TokenKind::SshExtend {
+                let grant = existing.as_ref().ok_or_else(|| {
+                    BrokerError::GrantError("no active grant found for T3 SSH extension".into())
+                })?;
+                if grant.nodes.iter().cloned().collect::<BTreeSet<_>>() != req_set
+                    || grant.key_fingerprint.as_deref() != Some(&key_fp)
+                {
+                    return Err(BrokerError::ClaimMismatch(
+                        "T3 SSH extension must match the original grant scope".into(),
+                    ));
+                }
+            }
 
             let approved_set: BTreeSet<String> = match (&existing, claims.kind) {
                 (Some(g), TokenKind::SshAmend) => {
@@ -1329,13 +1429,34 @@ impl BrokerService {
             };
 
             // Atomically spend jti and check approval_cancel in one transaction.
-            let spend = self
-                .store
-                .spend_nonce(&claims.jti, &grant_id, now)
-                .await
-                .inspect_err(|_| {
-                    self.metrics.record_store_error("spend_nonce");
-                })?;
+            let spend = if let Some(request_id) = &claims.request_id {
+                let scope = approval_request_scope(claims)
+                    .ok_or_else(|| BrokerError::ClaimMismatch("incomplete T3 SSH scope".into()))?;
+                let checker =
+                    self.cfg.t3_ssh_check.as_ref().ok_or_else(|| {
+                        BrokerError::Config("T3 SSH owner check is disabled".into())
+                    })?;
+                checker.check(&claims.pod, request_id, &claims.jti).await?;
+                let spend_at = self.now();
+                if spend_at >= verified.exp {
+                    return Err(TokenError::Expired.into());
+                }
+                self.store
+                    .spend_t3_ssh_nonce(
+                        &scope,
+                        verified.iat,
+                        verified.exp,
+                        &claims.jti,
+                        &grant_id,
+                        spend_at,
+                    )
+                    .await
+            } else {
+                self.store.spend_nonce(&claims.jti, &grant_id, now).await
+            }
+            .inspect_err(|_| {
+                self.metrics.record_store_error("spend_nonce");
+            })?;
             match spend {
                 SpendOutcome::Spent => {
                     self.metrics.record_approval_token(&claims.iss, "valid");
@@ -1361,6 +1482,7 @@ impl BrokerService {
                 nodes: req.nodes.clone(),
                 minutes: req.minutes,
                 token: Some(raw_token.to_owned()),
+                request_id: req.request_id.clone(),
                 attestations: att_tokens,
                 delegated_from_pod: None,
                 delegated_from_session: None,
@@ -1406,8 +1528,11 @@ impl BrokerService {
                         "jti": claims.jti,
                         "approval_tokens": [raw_token],
                     });
-                    if let Some(ref scoped) = scoped_meta {
+                    if let Some(ref scoped) = scoped_meta.filter(|_| claims.request_id.is_none()) {
                         apply_scope_metadata(&mut metadata, scoped);
+                    }
+                    if claims.request_id.is_some() {
+                        metadata["t3_ssh_owner_thread"] = json!(claims.thread_id);
                     }
                     let record = GrantRecord {
                         id: grant_id.clone(),
@@ -1498,6 +1623,14 @@ impl BrokerService {
         } else if let Some(mut record) = existing_read.inspect_err(|_| {
             self.metrics.record_store_error("get_active_grant");
         })? {
+            if let Some(owner_thread) = t3_ssh_owner_thread(&record) {
+                let lineage = self.require_t3_ssh_lineage(peer).await?;
+                if lineage.thread_id != owner_thread || req.thread != owner_thread {
+                    return Err(BrokerError::ClaimMismatch(
+                        "T3 SSH re-sign must match the verified owner thread".into(),
+                    ));
+                }
+            }
             // Re-sign without a new approval token within the active grant window.
             let sign_req = SignRequest {
                 pod: peer.pod_uid.clone(),
@@ -1509,6 +1642,7 @@ impl BrokerService {
                 nodes: req.nodes.clone(),
                 minutes: req.minutes,
                 token: None,
+                request_id: None,
                 attestations: att_tokens,
                 delegated_from_pod: None,
                 delegated_from_session: None,
@@ -1637,6 +1771,7 @@ impl BrokerService {
                 nodes: req.nodes.clone(),
                 minutes: req.minutes,
                 token: None,
+                request_id: None,
                 attestations: att_tokens,
                 delegated_from_pod: Some(parent.pod.clone()),
                 delegated_from_session: Some(parent.session.clone()),
@@ -4868,6 +5003,13 @@ struct ScopedGrantMeta {
     scope: GrantScope,
     owner_thread_id: String,
     target_threads: Vec<String>,
+}
+
+fn t3_ssh_owner_thread(grant: &GrantRecord) -> Option<&str> {
+    grant
+        .metadata
+        .get("t3_ssh_owner_thread")
+        .and_then(serde_json::Value::as_str)
 }
 
 impl ScopedGrantMeta {

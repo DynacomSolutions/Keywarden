@@ -40,6 +40,8 @@ pub struct GrantRecord {
     pub pod: String,
     pub session: String,
     pub key_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_version: Option<u32>,
     pub approved_nodes: BTreeSet<String>,
     pub first_grant_at: String,
     pub window_end: String,

@@ -134,16 +134,52 @@ impl TestHarness {
     }
 
     fn service(&self) -> SignerService {
-        let cfg = SignerConfig::new(
+        self.service_with_cap(keywarden_token::DEFAULT_MAX_GRANT_MINUTES)
+    }
+
+    fn service_with_cap(&self, max_grant_minutes: u32) -> SignerService {
+        let mut cfg = SignerConfig::new(
             "test-cluster",
             &self.state_dir,
             self.issuer_ring.clone(),
             self.node_ring.clone(),
         );
+        cfg.max_grant_minutes = max_grant_minutes;
         let ca = CaSigner::from_openssh(&self.ca_pem).expect("ca");
         let clk = Arc::clone(&self.clock);
         SignerService::with_clock(cfg, ca, Arc::new(move || *clk.lock().expect("clock")))
             .expect("service")
+    }
+
+    fn rewrite_grant_as_old_writer(&self, update: impl FnOnce(&mut serde_json::Value)) {
+        let path = self.state_dir.join("state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let grant = state["grants"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        assert!(grant
+            .as_object_mut()
+            .unwrap()
+            .remove("approval_version")
+            .is_some());
+        update(grant);
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    fn stored_approval_version(&self) -> u64 {
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(self.state_dir.join("state.json")).unwrap()).unwrap();
+        let grant = state["grants"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        grant["approval_version"].as_u64().unwrap()
     }
 
     fn attest(&self, node: &str, at: OffsetDateTime) -> String {
@@ -181,6 +217,7 @@ impl TestHarness {
             (&self.issuer_sk, "issuer-k1", "approval-service")
         };
         let claims = TokenClaims {
+            request_id: None,
             iss: iss.into(),
             aud: "keywarden:test-cluster".into(),
             kind,
@@ -212,6 +249,7 @@ impl TestHarness {
         let now = self.now();
         let attestations = nodes.iter().map(|n| self.attest(n, now)).collect();
         SignRequest {
+            request_id: None,
             pod: "pod-123".into(),
             session: "sess-abc".into(),
             user: pod_principal(),
@@ -247,6 +285,7 @@ impl TestHarness {
     ) -> String {
         let now = self.now();
         let claims = TokenClaims {
+            request_id: None,
             iss: "approval-service".into(),
             aud: "keywarden:test-cluster".into(),
             kind,
@@ -273,6 +312,188 @@ impl TestHarness {
         };
         sign_token(&self.issuer_sk, "issuer-k1", &claims).expect("sign scoped token")
     }
+}
+
+#[test]
+fn t3_signer_enforces_request_id_and_original_extension_scope() {
+    let h = TestHarness::new();
+    let signer = h.service();
+    let make_token = |kind, nodes: &[&str], thread: &str, request_id: &str| {
+        let v1 = h.token(kind, nodes, 5, "fixture_t3_nonce_0000000", false);
+        let mut claims = keywarden_token::verify_token(
+            &v1,
+            &h.issuer_ring,
+            &keywarden_token::VerifyOptions::new("test-cluster", h.now()),
+        )
+        .unwrap()
+        .claims;
+        claims.version = keywarden_token::T3_SSH_VERSION;
+        claims.jti = format!("fixture_t3_nonce_{request_id}");
+        claims.request_id = Some(request_id.to_owned());
+        claims.thread_id = Some(thread.to_owned());
+        claims.key = Some(
+            keywarden_signer::parse_ed25519_public_key(&h.user_pub)
+                .unwrap()
+                .1,
+        );
+        sign_token(&h.issuer_sk, "issuer-k1", &claims).unwrap()
+    };
+    let original = make_token(TokenKind::Ssh, &["node-a"], "thr-1", "request-original");
+    let mut req = h.base_req(&["node-a"], Some(5), Some(original));
+    assert!(
+        matches!(signer.sign(&req), Err(SignerError::ClaimMismatch(field)) if field == "request_id")
+    );
+    req.request_id = Some("request-wrong".into());
+    assert!(
+        matches!(signer.sign(&req), Err(SignerError::ClaimMismatch(field)) if field == "request_id")
+    );
+    req.request_id = Some("request-original".into());
+    signer.sign(&req).unwrap();
+    h.rewrite_grant_as_old_writer(|_| {});
+
+    let legacy = h.token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        5,
+        "legacy_extension_nonce_0000",
+        false,
+    );
+    assert!(
+        matches!(signer.sign(&h.base_req(&["node-a"], Some(5), Some(legacy.clone()))),
+        Err(SignerError::ClaimMismatch(field)) if field == "grant approval version")
+    );
+    for (node, thread) in [("node-a", "another-thread"), ("node-b", "thr-1")] {
+        let token = make_token(TokenKind::SshExtend, &[node], thread, "request-extension");
+        let mut extend = h.base_req(&[node], Some(5), Some(token));
+        extend.thread = thread.into();
+        extend.request_id = Some("request-extension".into());
+        assert!(
+            matches!(signer.sign(&extend), Err(SignerError::ClaimMismatch(field))
+            if field == "stored T3 owner or scope")
+        );
+    }
+    let valid = make_token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        "thr-1",
+        "request-extension",
+    );
+    let mut extend = h.base_req(&["node-a"], Some(5), Some(valid));
+    extend.request_id = Some("request-original".into());
+    assert!(
+        matches!(signer.sign(&extend), Err(SignerError::ClaimMismatch(field)) if field == "request_id")
+    );
+    extend.request_id = Some("request-extension".into());
+    signer.sign(&extend).unwrap();
+    assert_eq!(
+        h.stored_approval_version(),
+        u64::from(keywarden_token::T3_SSH_VERSION)
+    );
+
+    h.rewrite_grant_as_old_writer(|_| {});
+    let resign = h.base_req(&["node-a"], Some(5), None);
+    signer.sign(&resign).unwrap();
+    assert_eq!(
+        h.stored_approval_version(),
+        u64::from(keywarden_token::T3_SSH_VERSION)
+    );
+
+    // A pre-v2 signer can also append a legacy update to the shared grant.
+    h.rewrite_grant_as_old_writer(|grant| {
+        grant["tokens"].as_array_mut().unwrap().push(legacy.into());
+    });
+    let next = make_token(TokenKind::SshExtend, &["node-a"], "thr-1", "request-next");
+    let mut extend = h.base_req(&["node-a"], Some(5), Some(next));
+    extend.request_id = Some("request-next".into());
+    for update in [&resign, &extend] {
+        assert!(
+            matches!(signer.sign(update), Err(SignerError::ClaimMismatch(field))
+                if field == "grant approval version")
+        );
+    }
+}
+
+#[test]
+fn legacy_grant_extends_and_amends_after_duration_cap_drops() {
+    let h = TestHarness::new();
+    let signer = h.service();
+    let original = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        60,
+        "legacy_original_nonce_001",
+        false,
+    );
+    let initial = signer
+        .sign(&h.base_req(&["node-a"], Some(60), Some(original)))
+        .unwrap();
+
+    h.rewrite_grant_as_old_writer(|_| {});
+
+    let signer = h.service_with_cap(5);
+    let oversized = h.token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        6,
+        "legacy_oversized_nonce_01",
+        false,
+    );
+    assert!(matches!(
+        signer.sign(&h.base_req(&["node-a"], Some(6), Some(oversized))),
+        Err(SignerError::InvalidToken(_))
+    ));
+    let legacy_extend = h.token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        5,
+        "legacy_extend_nonce_0001",
+        false,
+    );
+    let mut t3_claims = keywarden_token::verify_token(
+        &legacy_extend,
+        &h.issuer_ring,
+        &keywarden_token::VerifyOptions::new("test-cluster", h.now()),
+    )
+    .unwrap()
+    .claims;
+    t3_claims.version = keywarden_token::T3_SSH_VERSION;
+    t3_claims.request_id = Some("request-extension".into());
+    t3_claims.thread_id = Some("thr-1".into());
+    t3_claims.key = Some(
+        keywarden_signer::parse_ed25519_public_key(&h.user_pub)
+            .unwrap()
+            .1,
+    );
+    let mut t3_update = h.base_req(
+        &["node-a"],
+        Some(5),
+        Some(sign_token(&h.issuer_sk, "issuer-k1", &t3_claims).unwrap()),
+    );
+    t3_update.request_id = t3_claims.request_id;
+    assert!(
+        matches!(signer.sign(&t3_update), Err(SignerError::ClaimMismatch(field))
+        if field == "grant approval version")
+    );
+
+    let extended = signer
+        .sign(&h.base_req(&["node-a"], Some(5), Some(legacy_extend)))
+        .unwrap();
+    assert_eq!(extended.valid_before, initial.valid_before + 300);
+    assert_eq!(h.stored_approval_version(), u64::from(SUPPORTED_VERSION));
+    h.rewrite_grant_as_old_writer(|_| {});
+    let amend = h.token(
+        TokenKind::SshAmend,
+        &["node-b"],
+        0,
+        "legacy_amend_nonce_0001",
+        false,
+    );
+    let amended = signer
+        .sign(&h.base_req(&["node-a", "node-b"], Some(0), Some(amend)))
+        .unwrap();
+    assert_eq!(amended.approved_nodes, ["node-a", "node-b"]);
+    assert_eq!(amended.valid_before, extended.valid_before);
+    assert_eq!(h.stored_approval_version(), u64::from(SUPPORTED_VERSION));
 }
 
 #[test]
@@ -548,6 +769,7 @@ fn rollout_state_persistence_and_concurrent_flock_race() {
             &h.issuer_sk,
             "issuer-k1",
             &TokenClaims {
+                request_id: None,
                 iss: "approval-service".into(),
                 aud: "keywarden:test-cluster".into(),
                 kind: TokenKind::Ssh,
@@ -983,6 +1205,7 @@ fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
 
     let child_principal = keywarden_token::derive_principal("pod-child");
     let mut diff_pod = SignRequest {
+        request_id: None,
         pod: "pod-child".into(),
         session: "sess-child".into(),
         user: child_principal.clone(),
@@ -1194,6 +1417,7 @@ fn cross_node_delegated_sign_verifies_signed_tokens_offline_without_local_state(
     .expect("exp str");
 
     let mut req_b = SignRequest {
+        request_id: None,
         pod: "pod-child-b".into(),
         session: "sess-child-b".into(),
         user: child_principal.clone(),
@@ -1321,6 +1545,7 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
 
     // Stale SshExtend from older grant must be rejected.
     let req_stale_extend = SignRequest {
+        request_id: None,
         pod: "pod-child-b".into(),
         session: "sess-child-b".into(),
         user: child_principal.clone(),
@@ -1379,6 +1604,7 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
                          grant_scope: Option<GrantScope>,
                          thread_id: Option<&str>| {
         let claims = TokenClaims {
+            request_id: None,
             iss: "approval-service".into(),
             aud: "keywarden:test-cluster".into(),
             kind,
