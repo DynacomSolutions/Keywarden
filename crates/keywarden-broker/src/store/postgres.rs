@@ -1679,6 +1679,55 @@ mod tests {
             SpendOutcome::AlreadySpent
         );
 
+        let scope = format!("{prefix}-replay-before-commit");
+        let jti = format!("{scope}-nonce");
+        lock_conn.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(
+            first
+                .spend_t3_ssh_nonce(&scope, now, deadline, &jti, "original-grant", now)
+                .await
+                .unwrap(),
+            SpendOutcome::Spent
+        );
+        first.deny_t3_ssh(&scope, now).await.unwrap();
+        let before = waiting_conn.query_one(
+            "SELECT (SELECT count(*) FROM approval_spent WHERE jti = $1),
+                    (SELECT count(*) FROM t3_ssh_decision_scope WHERE scope = $2 AND denied_at IS NOT NULL)",
+            &[&jti, &scope],
+        ).await.unwrap();
+        assert_eq!((before.get::<_, i64>(0), before.get::<_, i64>(1)), (0, 0));
+        let blocked_replay = {
+            let (second, scope, jti) = (second.clone(), scope.clone(), jti.clone());
+            tokio::spawn(async move {
+                second
+                    .spend_t3_ssh_nonce(&scope, now, deadline, &jti, "replay-grant", now)
+                    .await
+            })
+        };
+        wait_for_lock().await;
+        lock_conn.batch_execute("COMMIT").await.unwrap();
+        assert_eq!(
+            blocked_replay.await.unwrap().unwrap(),
+            SpendOutcome::AlreadySpent
+        );
+        let rows = lock_conn
+            .query(
+                "SELECT grant_id FROM approval_spent WHERE jti = $1",
+                &[&jti],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, String>(0), "original-grant");
+        assert!(lock_conn
+            .query_one(
+                "SELECT denied_at = $2 FROM t3_ssh_decision_scope WHERE scope = $1",
+                &[&scope, &now],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0));
+
         let scope = format!("{prefix}-expires-in-queue");
         let jti = format!("{scope}-nonce");
         lock_conn.batch_execute("BEGIN").await.unwrap();
