@@ -561,7 +561,7 @@ impl SignerService {
         parent_session: &str,
         req_nodes: &BTreeSet<String>,
         user_key: &ssh_key::PublicKey,
-        key_fp: &str,
+        _key_fp: &str,
         now: OffsetDateTime,
     ) -> Result<SignResponse, E> {
         let caller_thread = req
@@ -597,6 +597,7 @@ impl SignerService {
                 let mut grant_scope: Option<GrantScope> = None;
                 let mut owner_thread_id: Option<String> = None;
                 let mut target_threads: Option<Vec<String>> = None;
+                let mut has_t3_request_id = false;
                 for stored in &g.tokens {
                     let c = self
                         .verify_approval(
@@ -606,10 +607,9 @@ impl SignerService {
                             ApprovalSource::LocalHistory,
                         )?
                         .claims;
-                    ensure(
-                        c.request_id.is_none(),
-                        E::ClaimMismatch("T3 SSH approvals cannot be delegated".into()),
-                    )?;
+                    if c.request_id.is_some() {
+                        has_t3_request_id = true;
+                    }
                     ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                     ensure(
                         c.pod == g.pod && c.session == g.session,
@@ -625,16 +625,21 @@ impl SignerService {
                     }
                     last_jti = c.jti;
                 }
+                let effective_scope = grant_scope.unwrap_or(GrantScope::Thread);
+                if has_t3_request_id {
+                    ensure(
+                        effective_scope == GrantScope::Thread,
+                        E::ClaimMismatch(
+                            "T3 SSH approvals cannot be delegated to other threads".into(),
+                        ),
+                    )?;
+                }
                 verify_delegated_scope(
-                    grant_scope.unwrap_or(GrantScope::Thread),
+                    effective_scope,
                     owner_thread_id.as_deref(),
                     target_threads.as_deref(),
                     caller_thread,
                     ancestors,
-                    &req.pod,
-                    parent_pod,
-                    key_fp,
-                    Some(g.key_fingerprint.as_str()),
                 )?;
                 let ok = req_nodes.is_subset(&g.approved_nodes) && req_nodes.is_subset(&union);
                 ensure(ok, E::NodeSetMismatch("outside approved".into()))?;
@@ -682,15 +687,15 @@ impl SignerService {
             let mut owner_thread_id: Option<String> = None;
             let mut target_threads: Option<Vec<String>> = None;
             let mut token_key_fp: Option<String> = None;
+            let mut has_t3_request_id = false;
 
             for (idx, raw_tok) in tokens.iter().enumerate() {
                 let verified =
                     self.verify_approval(raw_tok, None, now, ApprovalSource::Delegated)?;
                 let c = verified.claims;
-                ensure(
-                    c.request_id.is_none(),
-                    E::ClaimMismatch("T3 SSH approvals cannot be delegated".into()),
-                )?;
+                if c.request_id.is_some() {
+                    has_t3_request_id = true;
+                }
                 ensure(c.kind.is_ssh(), E::InvalidTokenKind(c.kind.as_str()))?;
                 ensure(
                     c.pod == parent_pod && c.session == parent_session,
@@ -757,16 +762,21 @@ impl SignerService {
                 win_end <= first_grant_at + approved_dur,
                 E::WindowCapExceeded,
             )?;
+            let effective_scope = grant_scope.unwrap_or(GrantScope::Thread);
+            if has_t3_request_id {
+                ensure(
+                    effective_scope == GrantScope::Thread,
+                    E::ClaimMismatch(
+                        "T3 SSH approvals cannot be delegated to other threads".into(),
+                    ),
+                )?;
+            }
             verify_delegated_scope(
-                grant_scope.unwrap_or(GrantScope::Thread),
+                effective_scope,
                 owner_thread_id.as_deref(),
                 target_threads.as_deref(),
                 caller_thread,
                 ancestors,
-                &req.pod,
-                parent_pod,
-                key_fp,
-                token_key_fp.as_deref(),
             )?;
             ensure(
                 req_nodes.is_subset(&approved),
@@ -836,33 +846,23 @@ fn delegated_valid_before(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_delegated_scope(
     scope: GrantScope,
     owner_thread_id: Option<&str>,
     target_threads: Option<&[String]>,
     caller_thread: &str,
     ancestors: &[String],
-    caller_pod: &str,
-    parent_pod: &str,
-    caller_key_fp: &str,
-    parent_key_fp: Option<&str>,
 ) -> Result<(), E> {
     let owner = owner_thread_id
         .ok_or_else(|| E::ClaimMismatch("parent grant is not thread-scoped".into()))?;
     match scope {
         GrantScope::Thread => {
+            // Replacement pods resumed on the same verified thread (after pod eviction or
+            // restart) receive a new pod UID and ephemeral SSH keypair; bind strictly to
+            // the verified owning thread ID.
             ensure(
                 caller_thread == owner,
                 E::ClaimMismatch("thread scope does not allow other threads".into()),
-            )?;
-            ensure(
-                caller_pod == parent_pod,
-                E::ClaimMismatch("thread scope does not allow other pods".into()),
-            )?;
-            ensure(
-                parent_key_fp == Some(caller_key_fp),
-                E::KeyFingerprintMismatch,
             )?;
         }
         GrantScope::ThreadAndChildren => {

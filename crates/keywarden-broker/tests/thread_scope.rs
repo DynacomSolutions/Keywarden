@@ -2357,3 +2357,197 @@ async fn test11_concurrent_revoke_blocks_delegated_secrets_and_db_gates_before_e
         "db_gate.mint must NOT execute when parent is concurrently revoked"
     );
 }
+
+/// Test 12: When a pod is evicted or dies and `agent-run resume` starts a replacement pod
+/// with a new pod UID, session, and ephemeral SSH keypair on the same verified thread, the
+/// replacement pod retains active `GrantScope::Thread` SSH and `metrics-scrape` grants, sees
+/// them in `status`, receives its own pod access labels, and is covered by revocation.
+#[tokio::test]
+async fn test12_resumed_pod_on_same_thread_retains_ssh_and_metrics_grants_and_status() {
+    let labeler = Arc::new(RecordingPodLabeler::new());
+    let resolver = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-orig",
+                ThreadLineage {
+                    thread_id: "thr-resume".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-resume".to_owned()),
+                    ancestor_thread_ids: Vec::new(),
+                },
+            )
+            .with_pod(
+                "pod-resumed",
+                ThreadLineage {
+                    thread_id: "thr-resume".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-resume".to_owned()),
+                    ancestor_thread_ids: Vec::new(),
+                },
+            )
+            .with_pod(
+                "pod-child",
+                ThreadLineage {
+                    thread_id: "thr-child".to_owned(),
+                    parent_thread_id: Some("thr-resume".to_owned()),
+                    root_thread_id: Some("thr-resume".to_owned()),
+                    ancestor_thread_ids: vec!["thr-resume".to_owned()],
+                },
+            ),
+    );
+    let labeler_clone = Arc::clone(&labeler);
+    let h = ScopedSshHarness::start(&["node-a"], Some(resolver), move |cfg| {
+        cfg.pod_labeler = labeler_clone;
+        cfg.metrics_targets = BTreeMap::from([("runwarden".to_owned(), vec![9090])]);
+    })
+    .await;
+
+    // 1. Original pod gets a thread-scoped SSH grant and an auto-approved metrics-scrape grant.
+    let tok = h.sign_ssh_token(
+        "pod-orig",
+        "sess-orig",
+        &["node-a"],
+        30,
+        "jti_resume_thread_00001",
+        Some(GrantScope::Thread),
+        Some("thr-resume"),
+        None,
+    );
+    let orig_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-orig"),
+            h.ssh_req(
+                "pod-orig",
+                "sess-orig",
+                "thr-resume",
+                &["node-a"],
+                Some(30),
+                Some(tok),
+            ),
+        )
+        .await
+        .expect("original pod ssh grant");
+    let orig_metrics = h
+        .service
+        .request_metrics_scrape(
+            peer_for("pod-orig"),
+            MetricsScrapeRequest {
+                target: "runwarden".to_owned(),
+                reason: "check metrics".to_owned(),
+                minutes: Some(20),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("original pod metrics-scrape grant");
+
+    // 2. Replacement pod (new pod UID, new session, new ephemeral keypair, same verified thread).
+    let status = h
+        .service
+        .status(peer_for("pod-resumed"), None)
+        .await
+        .expect("status on resumed pod");
+    let active_ids: BTreeSet<&str> = status.active_grants.iter().map(|g| g.id.as_str()).collect();
+    assert!(
+        active_ids.contains(orig_ssh.grant_id.as_str()),
+        "resumed pod status must include active thread SSH grant"
+    );
+    assert!(
+        active_ids.contains(orig_metrics.grant_id.as_str()),
+        "resumed pod status must include active thread metrics-scrape grant"
+    );
+
+    let resumed_key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, Algorithm::Ed25519)
+        .expect("resumed key");
+    let resumed_pub = resumed_key.public_key().to_openssh().expect("resumed pub");
+    let mut resumed_req = h.ssh_req(
+        "pod-resumed",
+        "sess-resumed",
+        "thr-resume",
+        &["node-a"],
+        Some(15),
+        None,
+    );
+    resumed_req.public_key = resumed_pub;
+    let resumed_ssh = h
+        .service
+        .request_ssh(peer_for("pod-resumed"), resumed_req)
+        .await
+        .expect("resumed pod retains SSH grant on same verified thread");
+    assert_eq!(resumed_ssh.grant_id, orig_ssh.grant_id);
+    assert_eq!(resumed_ssh.sign.principal, derive_principal("pod-resumed"));
+
+    let resumed_metrics = h
+        .service
+        .request_metrics_scrape(
+            peer_for("pod-resumed"),
+            MetricsScrapeRequest {
+                target: "runwarden".to_owned(),
+                reason: "resume metrics".to_owned(),
+                minutes: Some(15),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("resumed pod retains metrics-scrape grant");
+    assert_eq!(resumed_metrics.grant_id, orig_metrics.grant_id);
+    assert_eq!(
+        labeler
+            .labels_for_pod("agents", "pod-resumed")
+            .get(&resumed_metrics.label_key)
+            .map(String::as_str),
+        Some("granted"),
+        "resumed pod must receive its own network policy access label"
+    );
+
+    // 3. A child thread must STILL be rejected for GrantScope::Thread.
+    let child_err = h
+        .service
+        .request_ssh(
+            peer_for("pod-child"),
+            h.ssh_req(
+                "pod-child",
+                "sess-child",
+                "thr-child",
+                &["node-a"],
+                Some(10),
+                None,
+            ),
+        )
+        .await
+        .expect_err("child thread must not inherit GrantScope::Thread");
+    assert_eq!(child_err.code(), "grant_error");
+
+    // 4. Revoking the grant tombstones BOTH original and resumed pod serials.
+    let rev = h
+        .service
+        .revoke(
+            peer_for("pod-orig"),
+            RevokeRequest {
+                session: Some("sess-orig".to_owned()),
+                grant_id: Some(orig_ssh.grant_id.clone()),
+                serial: None,
+                nodes: vec!["node-a".to_owned()],
+                reason: Some("revoke after resume".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke ssh grant");
+    assert!(rev.flushed);
+    let revs = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    assert!(
+        revs.iter().any(|r| r.serial == Some(orig_ssh.sign.serial)),
+        "original pod cert serial must be tombstoned"
+    );
+    assert!(
+        revs.iter()
+            .any(|r| r.serial == Some(resumed_ssh.sign.serial)),
+        "resumed pod cert serial must be tombstoned"
+    );
+}
