@@ -990,6 +990,11 @@ impl BrokerService {
         let Some(ref expected_tid) = claims.thread_id else {
             return Ok(None);
         };
+        if claims.request_id.is_some() && scope != GrantScope::Thread {
+            return Err(BrokerError::ClaimMismatch(
+                "T3 SSH approvals support thread scope only".to_owned(),
+            ));
+        }
         let lineage = if claims.request_id.is_some() {
             self.require_t3_ssh_lineage(peer).await?
         } else {
@@ -1158,13 +1163,38 @@ impl BrokerService {
     async fn status_inner(&self, peer: &PeerIdentity) -> Result<StatusResponse, BrokerError> {
         let now = self.now();
         let ca_fingerprint = self.warm_readiness_check().await?;
-        let grants = self
+        let mut grants = self
             .store
             .list_active_grants_for_pod(&peer.pod_uid, now)
             .await
             .inspect_err(|_| {
                 self.metrics.record_store_error("list_active_grants");
             })?;
+        // Include active grants inherited by this pod's verified thread lineage (for example,
+        // after pod eviction or restart + agent-run resume onto a new pod UID).
+        if let Some(caller_lineage) = self.resolve_peer_lineage(peer).await? {
+            let mut seen_ids: BTreeSet<String> = grants.iter().map(|g| g.id.clone()).collect();
+            for kind in GrantKind::ALL {
+                let scoped = self
+                    .store
+                    .list_active_scoped_grants(kind, now)
+                    .await
+                    .inspect_err(|_| {
+                        self.metrics.record_store_error("list_active_scoped_grants");
+                    })?;
+                for grant in scoped {
+                    if grant.state != GrantState::Active || grant.expires_at <= now {
+                        continue;
+                    }
+                    let Some(meta) = parse_scope_metadata(&grant.metadata) else {
+                        continue;
+                    };
+                    if meta.authorizes(&caller_lineage) && seen_ids.insert(grant.id.clone()) {
+                        grants.push(grant);
+                    }
+                }
+            }
+        }
         let attestations = self.store.list_node_attestations().await.inspect_err(|_| {
             self.metrics.record_store_error("list_node_attestations");
         })?;
@@ -1528,7 +1558,7 @@ impl BrokerService {
                         "jti": claims.jti,
                         "approval_tokens": [raw_token],
                     });
-                    if let Some(ref scoped) = scoped_meta.filter(|_| claims.request_id.is_none()) {
+                    if let Some(ref scoped) = scoped_meta {
                         apply_scope_metadata(&mut metadata, scoped);
                     }
                     if claims.request_id.is_some() {
@@ -1745,6 +1775,14 @@ impl BrokerService {
                         .to_owned(),
                 ));
             };
+            if let Some(owner_thread) = t3_ssh_owner_thread(&parent) {
+                let verified = self.require_t3_ssh_lineage(peer).await?;
+                if verified.thread_id != owner_thread || req.thread != owner_thread {
+                    return Err(BrokerError::ClaimMismatch(
+                        "T3 SSH recovery must match the verified owner thread".into(),
+                    ));
+                }
+            }
             if self.has_pending_revoke(&parent.pod, &parent.session)? {
                 return Err(BrokerError::GrantError(
                     "a revoke for the owning grant is waiting to flush".to_owned(),
@@ -1939,9 +1977,10 @@ impl BrokerService {
         let now = self.now();
         // Scoped-grant inheritance: when the caller carries a verified lineage matching an
         // active scoped metrics-scrape grant for the exact target, inherit its remaining window.
-        if let Some(caller_lineage) = self.resolve_peer_lineage(peer).await? {
+        let caller_lineage = self.resolve_peer_lineage(peer).await?;
+        if let Some(ref caller_lineage) = caller_lineage {
             if let Some((mut parent, scoped_meta)) = self
-                .find_scoped_grant(GrantKind::MetricsScrape, &caller_lineage, now, |g| {
+                .find_scoped_grant(GrantKind::MetricsScrape, caller_lineage, now, |g| {
                     g.nodes.iter().any(|t| t == &req.target)
                         || g.metadata.get("target").and_then(serde_json::Value::as_str)
                             == Some(req.target.as_str())
@@ -2109,6 +2148,25 @@ impl BrokerService {
         let label_key = self.metrics_label_key(&req.target);
         let namespace = peer.namespace.as_deref().unwrap_or("default");
 
+        let mut metadata = json!({
+            "target": req.target,
+            "ports": ports,
+            "reason": reason,
+            "label_key": label_key,
+            "namespace": namespace,
+            "pod_name": peer.pod_name,
+        });
+        if let Some(ref lineage) = caller_lineage {
+            apply_scope_metadata(
+                &mut metadata,
+                &ScopedGrantMeta {
+                    scope: GrantScope::Thread,
+                    owner_thread_id: lineage.thread_id.clone(),
+                    target_threads: Vec::new(),
+                },
+            );
+        }
+
         let mut record = GrantRecord {
             id: grant_id.clone(),
             kind: GrantKind::MetricsScrape,
@@ -2123,14 +2181,7 @@ impl BrokerService {
             approver: "auto".to_owned(),
             issuer: "broker".to_owned(),
             serials: Vec::new(),
-            metadata: json!({
-                "target": req.target,
-                "ports": ports,
-                "reason": reason,
-                "label_key": label_key,
-                "namespace": namespace,
-                "pod_name": peer.pod_name,
-            }),
+            metadata,
             created_at: now,
             updated_at: now,
         };

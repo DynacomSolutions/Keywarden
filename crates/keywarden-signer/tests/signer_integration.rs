@@ -1187,7 +1187,8 @@ fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
     let svc = h.service();
     let now = h.now();
 
-    // 1. GrantScope::Thread must reject different pods, different keys, and different threads.
+    // 1. GrantScope::Thread allows replacement pods (new pod UID + ephemeral key) on the
+    //    same verified thread (pod eviction / agent-run resume), while rejecting other threads.
     let tok_thread = h.scoped_token(
         TokenKind::Ssh,
         "pod-123",
@@ -1211,7 +1212,7 @@ fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
         user: child_principal.clone(),
         thread: "thr-owner".into(),
         principal: child_principal.clone(),
-        public_key: h.user_pub.clone(),
+        public_key: h.user_pub_other.clone(),
         nodes: vec!["node-a".into()],
         minutes: Some(10),
         token: None,
@@ -1224,37 +1225,28 @@ fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
         parent_first_grant_at: None,
         parent_expires_at: None,
     };
-    assert!(matches!(
-        svc.sign(&diff_pod)
-            .expect_err("Thread scope must reject different pod"),
-        SignerError::ClaimMismatch(_)
-    ));
+    let resumed_resp = svc
+        .sign(&diff_pod)
+        .expect("Thread scope allows replacement pod with new key on the same verified thread");
+    assert_eq!(resumed_resp.principal, child_principal);
 
-    // Same pod and thread, but different key must fail with KeyFingerprintMismatch.
-    let mut diff_key = diff_pod.clone();
-    diff_key.pod = "pod-123".into();
-    diff_key.user = pod_principal();
-    diff_key.principal = pod_principal();
-    diff_key.public_key = h.user_pub_other.clone();
-    assert!(matches!(
-        svc.sign(&diff_key)
-            .expect_err("Thread scope must reject different key"),
-        SignerError::KeyFingerprintMismatch
-    ));
-
-    // Same pod and key, different thread must fail with ClaimMismatch.
-    let mut diff_thread = diff_key.clone();
-    diff_thread.public_key = h.user_pub.clone();
+    // Different thread (even with an ancestor link) must still fail with ClaimMismatch.
+    let mut diff_thread = diff_pod.clone();
     diff_thread.delegated_thread_id = Some("thr-other".into());
+    diff_thread.delegated_ancestor_thread_ids = Some(vec!["thr-owner".into()]);
     assert!(matches!(
         svc.sign(&diff_thread)
             .expect_err("Thread scope must reject different thread"),
         SignerError::ClaimMismatch(_)
     ));
 
-    // Same pod, key, and thread succeeds.
-    diff_thread.delegated_thread_id = Some("thr-owner".into());
-    svc.sign(&diff_thread)
+    // Same pod, key, and thread also succeeds.
+    let mut same_pod = diff_pod.clone();
+    same_pod.pod = "pod-123".into();
+    same_pod.user = pod_principal();
+    same_pod.principal = pod_principal();
+    same_pod.public_key = h.user_pub.clone();
+    svc.sign(&same_pod)
         .expect("Thread scope allows same pod, key, and thread");
 
     // 2. GrantScope::ThreadAndChildren must reject unrelated threads and invalid thread IDs.
