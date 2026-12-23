@@ -38,6 +38,9 @@ pub const DEFAULT_DAEMON_INTERVAL: Duration = Duration::from_secs(60);
 
 const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BROKER_RESPONSE_BYTES: u64 = 1024 * 1024;
+/// Upper bound on revocation feed pages fetched in a single poll tick so a misbehaving
+/// broker cannot hang the node daemon indefinitely.
+const MAX_REVOCATION_PAGES_PER_POLL: usize = 64;
 
 /// A single revocation tombstone returned by the local broker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,9 +188,11 @@ impl UnixBrokerClient {
 }
 
 #[derive(Serialize)]
-struct ListRevocationsReq {
+struct ListRevocationsReq<'a> {
     op: &'static str,
     after_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spool_cursor: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +200,12 @@ struct ListRevocationsResp {
     ok: bool,
     #[serde(default)]
     revocations: Vec<RevocationEntry>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<u64>,
+    #[serde(default)]
+    next_spool_cursor: Option<String>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -214,18 +225,42 @@ struct SubmitAttestationResp {
 
 impl BrokerClient for UnixBrokerClient {
     fn list_revocations(&self, after_id: u64) -> Result<Vec<RevocationEntry>, NodeError> {
-        let req = ListRevocationsReq {
-            op: "list_revocations",
-            after_id,
-        };
-        let resp: ListRevocationsResp = self.send_request(&req)?;
-        if !resp.ok {
-            return Err(NodeError::Broker(
-                resp.error
-                    .unwrap_or_else(|| "list_revocations failed".into()),
-            ));
+        let mut all = Vec::new();
+        let mut cursor = after_id;
+        let mut spool_cursor: Option<String> = None;
+
+        for _ in 0..MAX_REVOCATION_PAGES_PER_POLL {
+            let req = ListRevocationsReq {
+                op: "list_revocations",
+                after_id: cursor,
+                spool_cursor: spool_cursor.as_deref(),
+            };
+            let resp: ListRevocationsResp = self.send_request(&req)?;
+            if !resp.ok {
+                return Err(NodeError::Broker(
+                    resp.error
+                        .unwrap_or_else(|| "list_revocations failed".into()),
+                ));
+            }
+            let page_max_id = resp
+                .revocations
+                .iter()
+                .map(|r| r.id)
+                .max()
+                .unwrap_or(cursor);
+            all.extend(resp.revocations);
+            if !resp.has_more {
+                break;
+            }
+            let next_cur = resp.next_cursor.unwrap_or(page_max_id).max(cursor);
+            let next_spool = resp.next_spool_cursor;
+            if next_cur == cursor && next_spool == spool_cursor {
+                break;
+            }
+            cursor = next_cur;
+            spool_cursor = next_spool;
         }
-        Ok(resp.revocations)
+        Ok(all)
     }
 
     fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError> {

@@ -1616,3 +1616,210 @@ fn revocation_sync_reads_user_records_once_for_many_spooled_entries() {
     shutdown.store(true, Ordering::Relaxed);
     handle.join().expect("broker thread joined");
 }
+
+#[test]
+fn unix_broker_client_paginates_db_and_spooled_revocations_past_page_one() {
+    // B1 regression: `UnixBrokerClient::list_revocations` must loop over `has_more`, advancing
+    // BOTH `after_id` (`next_cursor`) AND `spool_cursor` (`next_spool_cursor`), so spooled
+    // revocations past page 1 (>256 entries) are delivered to the node and applied to the KRL.
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+
+    let sock = cfg.broker_node_socket.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let seen_requests = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_requests);
+
+    // Build 3 DB revocations (ids 1..=3) + 270 spooled revocations (id=0, serials 20_000..20_270).
+    // Serve at most 100 entries per page so pagination spans multiple DB and spool pages.
+    let listener = UnixListener::bind(&sock).expect("bind paged mock broker");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let handle = thread::spawn(move || {
+        let db_entries: Vec<RevocationEntry> = (1..=3u64)
+            .map(|id| RevocationEntry {
+                id,
+                serial: Some(10_000 + id),
+                user: None,
+                tombstone_id: Some(format!("db-{id}")),
+            })
+            .collect();
+        let spooled_entries: Vec<(String, RevocationEntry)> = (0..270usize)
+            .map(|i| {
+                let cursor_key = format!("000001-{i:06}-sp-{i:04}.json");
+                let entry = RevocationEntry {
+                    id: 0,
+                    serial: Some(20_000 + i as u64),
+                    user: None,
+                    tombstone_id: Some(format!("sp-{i:04}")),
+                };
+                (cursor_key, entry)
+            })
+            .collect();
+
+        while !shutdown_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let after_id = req["after_id"].as_u64().unwrap_or(0);
+                    let spool_cursor = req
+                        .get("spool_cursor")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    seen_srv
+                        .lock()
+                        .unwrap()
+                        .push((after_id, spool_cursor.clone()));
+
+                    const PAGE_SIZE: usize = 100;
+                    let mut page = Vec::new();
+                    let mut next_cursor = after_id;
+                    let mut has_more = false;
+                    let mut next_spool_cursor = spool_cursor.clone();
+
+                    for e in db_entries.iter().filter(|e| e.id > after_id) {
+                        if page.len() >= PAGE_SIZE {
+                            has_more = true;
+                            break;
+                        }
+                        next_cursor = next_cursor.max(e.id);
+                        page.push(e.clone());
+                    }
+                    if !has_more {
+                        let mut spool_truncated = false;
+                        for (key, e) in &spooled_entries {
+                            if spool_cursor.as_deref().is_some_and(|c| key.as_str() <= c) {
+                                continue;
+                            }
+                            if page.len() >= PAGE_SIZE {
+                                has_more = true;
+                                spool_truncated = true;
+                                break;
+                            }
+                            next_spool_cursor = Some(key.clone());
+                            page.push(e.clone());
+                        }
+                        if !spool_truncated {
+                            next_spool_cursor = None;
+                        }
+                    }
+
+                    let resp = json!({
+                        "ok": true,
+                        "revocations": page,
+                        "has_more": has_more,
+                        "next_cursor": next_cursor,
+                        "next_spool_cursor": next_spool_cursor,
+                    });
+                    let mut out = serde_json::to_vec(&resp).unwrap();
+                    out.push(b'\n');
+                    let mut writer = stream;
+                    let _ = writer.write_all(&out);
+                    let _ = writer.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let broker = UnixBrokerClient::new(&sock);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = idle_session_runtime();
+    let res = sync_revocations_once(&cfg, &broker, &krl_runner, &rt).expect("paged sync");
+    assert_eq!(res.last_revocation_id, 3);
+    assert_eq!(
+        res.total_serials, 273,
+        "must apply all 3 DB + 270 spooled serials"
+    );
+
+    let persisted = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(
+        persisted.revoked_serials.contains(&20_269),
+        "last spooled entry past page 1 (>256) must be in KRL state"
+    );
+
+    let reqs = seen_requests.lock().unwrap().clone();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "273 entries at 100/page must take 3 paged RPC calls"
+    );
+    assert_eq!(reqs[0], (0, None));
+    assert_eq!(reqs[1].0, 3);
+    assert!(reqs[1].1.is_some(), "second page must send spool_cursor");
+    assert_eq!(reqs[2].0, 3);
+    assert!(
+        reqs[2].1 > reqs[1].1,
+        "third page must advance spool_cursor"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("paged mock broker joined");
+}
+
+#[test]
+fn unix_broker_client_stops_when_broker_fails_to_advance_cursors() {
+    // B1 safety cap regression: a misbehaving broker returning `has_more: true` without
+    // advancing `next_cursor` or `next_spool_cursor` must terminate cleanly instead of looping.
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("stuck-broker.sock");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_srv = Arc::clone(&calls);
+
+    let listener = UnixListener::bind(&sock).expect("bind stuck broker");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let handle = thread::spawn(move || {
+        while !shutdown_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    *calls_srv.lock().unwrap() += 1;
+                    let resp = json!({
+                        "ok": true,
+                        "revocations": [{"id": 0, "serial": 4242}],
+                        "has_more": true,
+                        "next_cursor": 0,
+                        "next_spool_cursor": null
+                    });
+                    let mut out = serde_json::to_vec(&resp).unwrap();
+                    out.push(b'\n');
+                    let mut writer = stream;
+                    let _ = writer.write_all(&out);
+                    let _ = writer.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let broker = UnixBrokerClient::new(&sock);
+    let entries = keywarden_node::BrokerClient::list_revocations(&broker, 0)
+        .expect("client must terminate on non-advancing cursor");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        1,
+        "must stop immediately when neither cursor advances"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("stuck broker joined");
+}
