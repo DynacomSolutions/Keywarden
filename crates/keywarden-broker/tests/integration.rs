@@ -4112,7 +4112,7 @@ async fn postgres_revocation_grant_ids_child_serials_and_batched_prune() {
     raw_client
         .execute(
             "INSERT INTO revocation (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
-             SELECT $1 || '-' || g::text, 900000 + g, $1 || '-g', $2, '[]'::jsonb, 'prune', $3 \
+             SELECT $1 || '-' || g::text, 900000 + g, $1 || '-g', $2, '{}'::text[], 'prune', $3 \
              FROM generate_series(1, 1050) AS g",
             &[&prefix, &pod, &ancient_ts],
         )
