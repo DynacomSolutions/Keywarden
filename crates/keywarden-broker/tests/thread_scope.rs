@@ -4068,3 +4068,553 @@ async fn owner_revoke_include_descendants_does_not_revoke_thread_to_thread_grant
         "unrelated ThreadToThread peer's own grant must NOT be revoked as a descendant"
     );
 }
+
+#[derive(Debug)]
+struct RrFlakyLineage {
+    inner: StaticThreadLineageResolver,
+    fail: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl keywarden_broker::ThreadLineageResolver for RrFlakyLineage {
+    async fn resolve_lineage(
+        &self,
+        peer: &PeerIdentity,
+    ) -> Result<Option<ThreadLineage>, BrokerError> {
+        if self.fail.load(Ordering::Acquire) {
+            return Err(BrokerError::Io("kube api timed out".into()));
+        }
+        self.inner.resolve_lineage(peer).await
+    }
+}
+
+fn rr_lineage(thread: &str, parents: &[&str]) -> ThreadLineage {
+    ThreadLineage {
+        thread_id: thread.to_owned(),
+        parent_thread_id: parents.first().map(|s| (*s).to_owned()),
+        root_thread_id: Some(parents.last().copied().unwrap_or(thread).to_owned()),
+        ancestor_thread_ids: parents.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+fn rr_family_resolver() -> StaticThreadLineageResolver {
+    StaticThreadLineageResolver::new()
+        .with_pod("pod-p", rr_lineage("thr-p", &[]))
+        .with_pod("pod-p2", rr_lineage("thr-p", &[]))
+        .with_pod("pod-c", rr_lineage("thr-c", &["thr-p"]))
+}
+
+fn rr_revoke_req(grant_id: Option<&str>) -> RevokeRequest {
+    RevokeRequest {
+        session: None,
+        grant_id: grant_id.map(str::to_owned),
+        serial: None,
+        nodes: Vec::new(),
+        reason: None,
+        sa_token: None,
+    }
+}
+
+fn rr_seed_grant(
+    id: &str,
+    pod: &str,
+    serials: Vec<u64>,
+    meta: serde_json::Value,
+    now: OffsetDateTime,
+) -> GrantRecord {
+    GrantRecord {
+        id: id.to_owned(),
+        kind: GrantKind::Ssh,
+        pod: pod.to_owned(),
+        session: format!("s-{id}"),
+        principal: Some(derive_principal(pod)),
+        key_fingerprint: None,
+        nodes: vec!["node-a".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::minutes(30),
+        state: GrantState::Active,
+        approver: "owner".to_owned(),
+        issuer: "issuer".to_owned(),
+        serials,
+        metadata: meta,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+async fn rr_flaky_harness() -> (ScopedSshHarness, Arc<AtomicBool>) {
+    let fail = Arc::new(AtomicBool::new(false));
+    let fail_clone = Arc::clone(&fail);
+    let h = ScopedSshHarness::start(&["node-a", "node-b"], None, move |c| {
+        c.lineage_resolver = Some(Arc::new(RrFlakyLineage {
+            inner: rr_family_resolver(),
+            fail: fail_clone,
+        }));
+    })
+    .await;
+    (h, fail)
+}
+
+#[tokio::test]
+async fn resumed_and_child_pod_revoke_during_store_outage_applies_on_recovery() {
+    // B4 regression (Opus PoC rr_a): during a store outage (both brief inline recovery and
+    // sustained outage followed by flush_spool):
+    // 1. A child pod (`pod-c` on `thr-c`) revoking must tombstone its own delegated serial (73)
+    //    on recovery while leaving the parent's `g-thr` grant Active.
+    // 2. A resumed pod (`pod-p2` on `thr-p`) revoking must revoke `g-thr` and tombstone all of
+    //    its serials (71, 72, 73) on recovery.
+    for recover_inline in [true, false] {
+        // Part 1: child pod (`pod-c`)
+        let (h_child, _) = rr_flaky_harness().await;
+        let now = h_child.now();
+        let meta = json!({
+            "grant_scope": "thread_and_children",
+            "owner_thread_id": "thr-p",
+            "child_pods": [
+                {"pod": "pod-p2", "principal": derive_principal("pod-p2"), "thread_id": "thr-p"},
+                {"pod": "pod-c", "principal": derive_principal("pod-c"), "thread_id": "thr-c"}
+            ],
+            "child_serials": [
+                {"pod": "pod-p2", "serial": 72, "thread_id": "thr-p", "session": "x"},
+                {"pod": "pod-c", "serial": 73, "thread_id": "thr-c", "session": "y"}
+            ]
+        });
+        h_child
+            .store
+            .insert_grant(&rr_seed_grant(
+                "g-thr",
+                "pod-p",
+                vec![71, 72, 73],
+                meta.clone(),
+                now,
+            ))
+            .await
+            .expect("seed g-thr");
+
+        if recover_inline {
+            h_child.store.fail_next(2);
+        } else {
+            h_child.store.set_offline(true);
+        }
+        let child_resp = h_child
+            .service
+            .revoke(peer_for("pod-c"), rr_revoke_req(None))
+            .await
+            .expect("child outage revoke succeeds/spools");
+        if !recover_inline {
+            assert!(!child_resp.flushed);
+            assert!(child_resp.spool_depth >= 1);
+            h_child.store.set_offline(false);
+            h_child.service.flush_spool().await.expect("flush spool");
+        } else {
+            assert!(child_resp.flushed);
+        }
+        assert_eq!(
+            h_child
+                .store
+                .get_grant("g-thr")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            GrantState::Active,
+            "child pod outage revoke must NOT revoke parent grant (inline={recover_inline})"
+        );
+        let child_serials: BTreeSet<u64> = h_child
+            .store
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| r.serial)
+            .collect();
+        assert_eq!(
+            child_serials,
+            BTreeSet::from([73]),
+            "child pod outage revoke must tombstone only its own serial 73 (inline={recover_inline})"
+        );
+
+        // Part 2: resumed pod (`pod-p2` on same owner thread `thr-p`)
+        let (h_resumed, _) = rr_flaky_harness().await;
+        let now = h_resumed.now();
+        h_resumed
+            .store
+            .insert_grant(&rr_seed_grant(
+                "g-thr",
+                "pod-p",
+                vec![71, 72, 73],
+                meta,
+                now,
+            ))
+            .await
+            .expect("seed g-thr");
+
+        if recover_inline {
+            h_resumed.store.fail_next(2);
+        } else {
+            h_resumed.store.set_offline(true);
+        }
+        let resumed_resp = h_resumed
+            .service
+            .revoke(peer_for("pod-p2"), rr_revoke_req(None))
+            .await
+            .expect("resumed pod outage revoke succeeds/spools");
+        if !recover_inline {
+            assert!(!resumed_resp.flushed);
+            assert!(resumed_resp.spool_depth >= 1);
+            h_resumed.store.set_offline(false);
+            h_resumed.service.flush_spool().await.expect("flush spool");
+        } else {
+            assert!(resumed_resp.flushed);
+        }
+        assert_eq!(
+            h_resumed
+                .store
+                .get_grant("g-thr")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            GrantState::Revoked,
+            "resumed pod outage revoke must revoke same-thread grant on recovery (inline={recover_inline})"
+        );
+        let resumed_serials: BTreeSet<u64> = h_resumed
+            .store
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| r.serial)
+            .collect();
+        assert_eq!(
+            resumed_serials,
+            BTreeSet::from([71, 72, 73]),
+            "resumed pod outage revoke must tombstone all grant serials on recovery (inline={recover_inline})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_local_match_during_store_outage_still_spools_and_revokes_store_only_grant() {
+    // B2 regression (Opus PoC rr_b): pod-c holds a delegated cert in memory and its own grant
+    // `g-own` only in the store. When store lookups fail during an unfiltered revoke, the broker
+    // must spool BOTH the delegated cert tombstone AND the pod-scoped fallback so `g-own` is
+    // revoked once the store recovers; a filtered revoke during an outage must return retryable
+    // StoreUnavailable.
+    let (h, _) = rr_flaky_harness().await;
+    let tok = h.sign_ssh_token(
+        "pod-p",
+        "s-p",
+        &["node-a"],
+        30,
+        "jti-b2-parent-000000000001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-p"),
+        None,
+    );
+    let parent = h
+        .service
+        .request_ssh(
+            peer_for("pod-p"),
+            h.ssh_req("pod-p", "s-p", "thr-p", &["node-a"], Some(30), Some(tok)),
+        )
+        .await
+        .expect("parent grant");
+    let child_cert = h
+        .service
+        .request_ssh(
+            peer_for("pod-c"),
+            h.ssh_req("pod-c", "s-c", "thr-c", &["node-a"], None, None),
+        )
+        .await
+        .expect("child delegated cert");
+    h.store
+        .insert_grant(&rr_seed_grant(
+            "g-own",
+            "pod-c",
+            vec![99],
+            json!({}),
+            h.now(),
+        ))
+        .await
+        .expect("seed store-only g-own");
+
+    // Filtered revoke while store is down must return retryable StoreUnavailable.
+    h.store.set_offline(true);
+    let filtered_err = h
+        .service
+        .revoke(peer_for("pod-c"), rr_revoke_req(Some("g-own")))
+        .await
+        .expect_err("filtered revoke during outage must fail retryably");
+    assert_eq!(filtered_err.code(), "store_unavailable");
+    assert!(filtered_err.is_retryable());
+    h.store.set_offline(false);
+
+    // Unfiltered revoke when lookups fail (fail_next(2)), then store recovers inline for flush.
+    h.store.fail_next(2);
+    let resp = h
+        .service
+        .revoke(peer_for("pod-c"), rr_revoke_req(None))
+        .await
+        .expect("unfiltered revoke succeeds");
+    assert!(resp.flushed);
+
+    assert_eq!(
+        h.store.get_grant("g-own").await.unwrap().unwrap().state,
+        GrantState::Revoked,
+        "store-only own grant must be revoked even when a local delegated cert also matched"
+    );
+    assert_eq!(
+        h.store
+            .get_grant(&parent.grant_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        GrantState::Active,
+        "parent grant must remain Active when child pod revokes"
+    );
+    let tombstoned_serials: BTreeSet<u64> = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| r.serial)
+        .collect();
+    assert!(
+        tombstoned_serials.contains(&child_cert.sign.serial),
+        "delegated child cert serial must be tombstoned"
+    );
+    assert!(
+        tombstoned_serials.contains(&99),
+        "store-only own grant serial 99 must be tombstoned"
+    );
+}
+
+#[tokio::test]
+async fn double_outage_spools_pod_revoke_before_returning_lineage_unavailable() {
+    // B3 regression (Opus PoC rr_c): when BOTH store and lineage are down on an unfiltered
+    // revoke, the broker must durably spool the pod-scoped fallback FIRST and then return a
+    // retryable LineageUnavailable error so the pod's own grant still revokes on store recovery.
+    let (h, fail_lineage) = rr_flaky_harness().await;
+    h.store
+        .insert_grant(&rr_seed_grant(
+            "g-own",
+            "pod-p",
+            vec![99],
+            json!({}),
+            h.now(),
+        ))
+        .await
+        .expect("seed g-own");
+
+    h.store.set_offline(true);
+    fail_lineage.store(true, Ordering::Release);
+    let err = h
+        .service
+        .revoke(peer_for("pod-p"), rr_revoke_req(None))
+        .await
+        .expect_err("double outage must return retryable LineageUnavailable");
+    assert_eq!(err.code(), "lineage_unavailable");
+    assert!(err.is_retryable());
+
+    // Once the store recovers, flushing the spool must revoke `g-own` and tombstone serial 99.
+    h.store.set_offline(false);
+    let (flushed, remaining) = h.service.flush_spool().await.expect("flush spool");
+    assert!(
+        flushed >= 1,
+        "spooled fallback must exist after double outage"
+    );
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        h.store.get_grant("g-own").await.unwrap().unwrap().state,
+        GrantState::Revoked,
+        "pod's own grant must be revoked once store recovers after double outage"
+    );
+    let serials: BTreeSet<u64> = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| r.serial)
+        .collect();
+    assert!(serials.contains(&99));
+}
+
+#[tokio::test]
+async fn unfiltered_revoke_with_lineage_down_reports_incomplete_when_pod_owns_other_grant() {
+    // H4 (Medium) regression (Opus PoC rr_d):
+    // D1: pod-p2 owns g-own AND has a child_serials record on g-thr -> returns LineageUnavailable.
+    // D2: pod-p2 owns g-own and has no cert on g-thr yet -> revokes g-own AND reports
+    //     `incomplete: true` with an explicit `incomplete_reason` instead of silent success.
+    let (h1, fail1) = rr_flaky_harness().await;
+    let now = h1.now();
+    h1.store
+        .insert_grant(&rr_seed_grant("g-own", "pod-p2", vec![99], json!({}), now))
+        .await
+        .expect("seed g-own");
+    let mut meta = json!({
+        "grant_scope": "thread",
+        "owner_thread_id": "thr-p",
+        "child_serials": [{"pod": "pod-p2", "serial": 72, "thread_id": "thr-p", "session": "x"}]
+    });
+    h1.store
+        .insert_grant(&rr_seed_grant(
+            "g-thr",
+            "pod-p",
+            vec![71, 72],
+            meta.clone(),
+            now,
+        ))
+        .await
+        .expect("seed g-thr");
+    fail1.store(true, Ordering::Release);
+    let err_d1 = h1
+        .service
+        .revoke(peer_for("pod-p2"), rr_revoke_req(None))
+        .await
+        .expect_err("D1 must fail with LineageUnavailable");
+    assert_eq!(err_d1.code(), "lineage_unavailable");
+    assert!(err_d1.is_retryable());
+
+    let (h2, fail2) = rr_flaky_harness().await;
+    let now2 = h2.now();
+    meta.as_object_mut().unwrap().remove("child_serials");
+    h2.store
+        .insert_grant(&rr_seed_grant("g-own", "pod-p2", vec![99], json!({}), now2))
+        .await
+        .expect("seed g-own");
+    h2.store
+        .insert_grant(&rr_seed_grant("g-thr", "pod-p", vec![71], meta, now2))
+        .await
+        .expect("seed g-thr");
+    fail2.store(true, Ordering::Release);
+    let resp_d2 = h2
+        .service
+        .revoke(peer_for("pod-p2"), rr_revoke_req(None))
+        .await
+        .expect("D2 revokes directly owned grant");
+    assert!(resp_d2.flushed);
+    assert_eq!(resp_d2.revoked_grant_ids, vec!["g-own".to_owned()]);
+    assert!(
+        resp_d2.incomplete,
+        "unfiltered revoke with lineage down and unverified scoped grants must set incomplete=true"
+    );
+    assert!(
+        resp_d2
+            .incomplete_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("lineage")),
+        "incomplete_reason should explain lineage failure: {:?}",
+        resp_d2.incomplete_reason
+    );
+    assert_eq!(
+        h2.store.get_grant("g-own").await.unwrap().unwrap().state,
+        GrantState::Revoked
+    );
+    assert_eq!(
+        h2.store.get_grant("g-thr").await.unwrap().unwrap().state,
+        GrantState::Active
+    );
+}
+
+#[tokio::test]
+async fn repeated_no_grant_outage_revokes_deduplicate_and_never_crowd_out_real_revokes() {
+    // B1 regression (Opus PoC rr_e): during a store outage, repeated unfiltered revokes from
+    // `pod-nobody` must deduplicate to 1 deterministic spool entry (`pod:pod-nobody`), so they
+    // cannot flood past page 1 and crowd out `pod-p`'s real SSH certificate revocation.
+    let (h, _) = rr_flaky_harness().await;
+    let tok = h.sign_ssh_token(
+        "pod-p",
+        "s-p",
+        &["node-a"],
+        60,
+        "jti-b1-dedup-0000000000001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-p"),
+        None,
+    );
+    let victim = h
+        .service
+        .request_ssh(
+            peer_for("pod-p"),
+            h.ssh_req("pod-p", "s-p", "thr-p", &["node-a"], Some(60), Some(tok)),
+        )
+        .await
+        .expect("victim grant");
+
+    h.store.set_offline(true);
+    let mut accepted = 0usize;
+    while accepted < 260 {
+        for _ in 0..30 {
+            if h.service
+                .revoke(peer_for("pod-nobody"), rr_revoke_req(None))
+                .await
+                .is_ok()
+            {
+                accepted += 1;
+            }
+        }
+        *h.clock.lock().unwrap() += Duration::seconds(61);
+    }
+
+    let victim_resp = h
+        .service
+        .revoke(peer_for("pod-p"), rr_revoke_req(None))
+        .await
+        .expect("victim revoke");
+    assert_eq!(
+        victim_resp.spool_depth, 2,
+        "260 repeated outage revokes by pod-nobody must deduplicate to 1 entry + 1 victim entry"
+    );
+
+    let page = h
+        .service
+        .list_revocations_page_with_spool(0, None, None, None, None)
+        .await
+        .expect("list revocations");
+    assert!(!page.has_more);
+    assert!(
+        page.revocations
+            .iter()
+            .any(|r| r.serial == Some(victim.sign.serial)),
+        "victim serial must appear immediately on page 1"
+    );
+}
+
+#[tokio::test]
+async fn full_db_page_preserves_incoming_spool_cursor() {
+    // M1 (Low) regression (Opus PoC rr_f): when DB rows alone fill a requested page while the
+    // caller already passed a `spool_cursor`, `next_spool_cursor` must preserve the incoming
+    // cursor instead of returning `None` (which would reset spool pagination to 0).
+    let (h, _) = rr_flaky_harness().await;
+    for i in 0..3u64 {
+        h.store
+            .record_revocation(&keywarden_broker::NewRevocation {
+                tombstone_id: Some(format!("db-{i}")),
+                serial: Some(i),
+                grant_id: "g".to_owned(),
+                pod: "p".to_owned(),
+                nodes: Vec::new(),
+                reason: String::new(),
+                created_at: h.now(),
+            })
+            .await
+            .expect("seed db revocation");
+    }
+
+    let page = h
+        .service
+        .list_revocations_page_with_spool(0, None, Some(2), None, Some("zzz"))
+        .await
+        .expect("list page");
+    assert!(page.has_more);
+    assert_eq!(page.revocations.len(), 2);
+    assert_eq!(
+        page.next_spool_cursor.as_deref(),
+        Some("zzz"),
+        "full DB page must preserve incoming spool_cursor instead of resetting it to None"
+    );
+}

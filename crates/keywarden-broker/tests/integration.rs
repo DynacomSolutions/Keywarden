@@ -4130,3 +4130,51 @@ async fn postgres_revocation_grant_ids_child_serials_and_batched_prune() {
         "batched prune must delete all 1,050 ancient rows across multiple batches, got {pruned}"
     );
 }
+
+#[tokio::test]
+async fn owner_revoke_audit_budget_stays_bounded_under_hanging_store_for_many_grants() {
+    // M4 (Low) regression: revoking 25 grants while the backing store hangs must NOT wait
+    // 25 * 2 * 250ms (12.5s+, exceeding the 10s CLI socket timeout). It must finish promptly
+    // within the shared audit budget and record audit_write_failure metrics for all targets.
+    let fx = Fixture::new().await;
+    let pod = "77777777-7777-7777-7777-777777777777";
+    for i in 0..25usize {
+        fx.issue(
+            pod,
+            &format!("sess-m4-hang-{i:02}"),
+            &format!("jti-m4-hang-{i:02}-0123456789abcdef"),
+        )
+        .await;
+    }
+
+    fx.store.hang.store(true, Ordering::Release);
+    let started = std::time::Instant::now();
+    let resp = fx
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "ops-hang-test".to_owned(),
+            grant_id: None,
+            pod: Some(pod.to_owned()),
+            thread_id: None,
+            include_descendants: false,
+            reason: Some("hanging store audit budget test".to_owned()),
+        })
+        .await
+        .expect("owner_revoke must complete promptly via local fallback and bounded audit");
+    let elapsed = started.elapsed();
+    fx.store.hang.store(false, Ordering::Release);
+
+    assert_eq!(resp.revoked_grant_ids.len(), 25);
+    assert!(!resp.flushed);
+    assert!(resp.incomplete);
+    assert!(
+        elapsed < StdDuration::from_secs(3),
+        "owner_revoke over 25 grants during a hanging store took {elapsed:?}, exceeding bounded budget"
+    );
+
+    let prom = fx.service.metrics().render_prometheus(None);
+    assert!(
+        prom.contains("keywarden_audit_write_failures_total{op=\"audit\"} 25\n"),
+        "all 25 audit fallbacks must be accounted in metrics:\n{prom}"
+    );
+}

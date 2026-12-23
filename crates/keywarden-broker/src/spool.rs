@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::BrokerError;
-use crate::store::{NewRevocation, Store};
+use crate::store::{GrantState, NewRevocation, RevocationRecord, Store};
 
 /// `O_NOFOLLOW` as a raw `open(2)` flag for `OpenOptionsExt::custom_flags`.
 fn nofollow_flag() -> i32 {
@@ -49,6 +49,11 @@ pub struct SpooledRevocation {
     /// to revoking active grants matching `(pod, session)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant_ids: Vec<String>,
+    /// Verified caller thread ID captured during an outage fallback so flushing can
+    /// revoke same-thread grants for a resumed pod while limiting child pods to their
+    /// own delegated certificate serials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 impl SpooledRevocation {
@@ -63,6 +68,7 @@ impl SpooledRevocation {
             || self.reason.contains('\0')
             || self.nodes.iter().any(|n| n.contains('\0'))
             || self.grant_ids.iter().any(|g| g.contains('\0'))
+            || self.thread_id.as_deref().is_some_and(|t| t.contains('\0'))
     }
 }
 
@@ -201,8 +207,64 @@ impl RevokeSpool {
     }
 
     /// Persists a revocation tombstone atomically into the spool directory.
+    ///
+    /// Deduplicates by `tombstone_id` against existing pending entries under the exclusive
+    /// spool lock so repeated outage revokes with a deterministic `tombstone_id` cannot flood
+    /// the spool directory. If an existing entry lacks `thread_id` and the new item supplies
+    /// one, the existing file is atomically replaced in place.
     pub fn enqueue(&self, item: &SpooledRevocation) -> Result<PathBuf, BrokerError> {
         let _lock = self.acquire_lock()?;
+        let dedup_suffix = format!("-{}.json", item.tombstone_id);
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.ends_with(&dedup_suffix) {
+                    continue;
+                }
+                let mut raw = String::new();
+                let Ok(existing) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nofollow_flag())
+                    .open(&path)
+                    .and_then(|mut f| f.read_to_string(&mut raw))
+                    .map_err(|_| ())
+                    .and_then(|_| serde_json::from_str::<SpooledRevocation>(&raw).map_err(|_| ()))
+                else {
+                    continue;
+                };
+                if existing.tombstone_id != item.tombstone_id {
+                    continue;
+                }
+                if existing.thread_id.is_none() && item.thread_id.is_some() {
+                    let bytes = serde_json::to_vec(item)
+                        .map_err(|e| BrokerError::Spool(format!("serialise tombstone: {e}")))?;
+                    let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp_path = self.dir.join(format!(".tmp-upd-{seq:06}-{name}"));
+                    let mut tmp = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .custom_flags(nofollow_flag())
+                        .open(&tmp_path)
+                        .map_err(|e| BrokerError::Spool(format!("create temp tombstone: {e}")))?;
+                    tmp.write_all(&bytes)
+                        .map_err(|e| BrokerError::Spool(format!("write temp tombstone: {e}")))?;
+                    tmp.sync_all()
+                        .map_err(|e| BrokerError::Spool(format!("fsync temp tombstone: {e}")))?;
+                    drop(tmp);
+                    fs::rename(&tmp_path, &path)
+                        .map_err(|e| BrokerError::Spool(format!("rename tombstone: {e}")))?;
+                    if let Ok(dir_file) = File::open(&self.dir) {
+                        let _ = dir_file.sync_all();
+                    }
+                }
+                return Ok(path);
+            }
+        }
+
         let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = item.created_at.unix_timestamp_nanos();
         let file_name = format!("{ts:022}-{seq:06}-{}.json", item.tombstone_id);
@@ -384,10 +446,10 @@ impl RevokeSpool {
                     )
                     .await
             } else {
-                // One store call revokes the pod's grants and records the tombstone together.
-                store
-                    .apply_revocation(&item.pod, item.session.as_deref(), &rev)
-                    .await
+                // Pod-scoped / outage-fallback revoke: resolve same-thread grants (for resumed
+                // pods) and delegated child serials (for child pods) before applying the pod's
+                // own direct grant revocation so no revoke is lost across a store outage (B4).
+                self.flush_pod_fallback_item(store, &item, &rev).await
             };
             match result {
                 Ok(_) => {
@@ -417,6 +479,91 @@ impl RevokeSpool {
 
         Ok((flushed, total.saturating_sub(flushed + quarantined_here)))
     }
+
+    async fn flush_pod_fallback_item(
+        &self,
+        store: &dyn Store,
+        item: &SpooledRevocation,
+        rev: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        let active_grants = store.list_active_grants(item.created_at).await?;
+        for g in active_grants {
+            if g.state != GrantState::Active || g.pod == item.pod {
+                continue;
+            }
+            let owner_tid = crate::service::grant_owner_thread_for_spool(&g);
+            let child_serials = crate::service::extract_child_serials_for_spool(&g.metadata);
+            let same_owner_thread = item
+                .thread_id
+                .as_deref()
+                .is_some_and(|tid| owner_tid.as_deref() == Some(tid));
+
+            if same_owner_thread {
+                let session_matches = item.session.as_deref().is_none_or(|s| {
+                    g.session == s
+                        || child_serials
+                            .iter()
+                            .any(|cs| cs.pod == item.pod && cs.session == s)
+                });
+                if !session_matches {
+                    continue;
+                }
+                let (tombstone_id, serial) = match g.serials.first().copied() {
+                    Some(first_serial) => (
+                        Some(format!("grant:{}:{first_serial}", g.id)),
+                        Some(first_serial),
+                    ),
+                    None => (Some(format!("grant:{}:revoke", g.id)), None),
+                };
+                let grant_rev = NewRevocation {
+                    tombstone_id,
+                    serial,
+                    grant_id: g.id.clone(),
+                    pod: g.pod.clone(),
+                    nodes: item.nodes.clone(),
+                    reason: item.reason.clone(),
+                    created_at: item.created_at,
+                };
+                store
+                    .apply_revocation_for_grants(
+                        &g.pod,
+                        Some(&g.session),
+                        Some(std::slice::from_ref(&g.id)),
+                        &grant_rev,
+                    )
+                    .await?;
+            } else {
+                // Child pod or cross-thread grantee (or unverified thread during double outage):
+                // tombstone ONLY the caller pod's own delegated serials without revoking `g`.
+                for cs in child_serials {
+                    if cs.pod != item.pod {
+                        continue;
+                    }
+                    if item
+                        .session
+                        .as_deref()
+                        .is_some_and(|s| cs.session.as_str() != s)
+                    {
+                        continue;
+                    }
+                    let child_rev = NewRevocation {
+                        tombstone_id: Some(format!("grant:{}:{}", g.id, cs.serial)),
+                        serial: Some(cs.serial),
+                        grant_id: g.id.clone(),
+                        pod: item.pod.clone(),
+                        nodes: item.nodes.clone(),
+                        reason: item.reason.clone(),
+                        created_at: item.created_at,
+                    };
+                    store.record_revocation(&child_rev).await?;
+                }
+            }
+        }
+
+        store
+            .apply_revocation(&item.pod, item.session.as_deref(), rev)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +584,7 @@ mod tests {
             created_at: OffsetDateTime::now_utc(),
             record_only: false,
             grant_ids: Vec::new(),
+            thread_id: None,
         }
     }
 
@@ -485,6 +633,7 @@ mod tests {
             created_at: now,
             record_only: true,
             grant_ids: Vec::new(),
+            thread_id: None,
         };
         spool.enqueue(&child_tombstone).expect("enqueue child tomb");
 
@@ -930,5 +1079,28 @@ mod tests {
         // Reopening after a restart must preserve the persisted `.corrupt` file count.
         let reopened = RevokeSpool::open(&spool_dir).expect("reopen spool");
         assert_eq!(reopened.quarantined_total(), 2);
+    }
+
+    #[test]
+    fn enqueue_deduplicates_deterministic_tombstone_id_and_upgrades_thread_id() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+
+        let mut first = item("pod:pod-nobody");
+        first.thread_id = None;
+        let p1 = spool.enqueue(&first).expect("first enqueue");
+        let p2 = spool.enqueue(&first).expect("duplicate enqueue");
+        assert_eq!(p1, p2, "duplicate tombstone_id must reuse existing path");
+        assert_eq!(spool.depth().expect("depth"), 1);
+
+        // If a subsequent call resolves `thread_id`, enqueue updates the pending entry in place.
+        let mut upgraded = first.clone();
+        upgraded.thread_id = Some("thr-p".to_owned());
+        let p3 = spool.enqueue(&upgraded).expect("upgrade enqueue");
+        assert_eq!(p3, p1);
+        assert_eq!(spool.depth().expect("depth after upgrade"), 1);
+        let listed = spool.list().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1.thread_id.as_deref(), Some("thr-p"));
     }
 }
