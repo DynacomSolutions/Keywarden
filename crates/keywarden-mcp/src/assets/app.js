@@ -84,11 +84,13 @@
   ];
 
   function formatGrantScope(scope) {
-    const normalized = scope || "thread";
+    if (!scope) {
+      return "unknown";
+    }
     const match = GRANT_SCOPE_OPTIONS.find(function (opt) {
-      return opt.value === normalized;
+      return opt.value === scope;
     });
-    return match ? match.label + " (" + match.value + ")" : String(normalized);
+    return match ? match.label + " (" + match.value + ")" : String(scope);
   }
 
   function makeMeta(label, value) {
@@ -133,8 +135,15 @@
     nodesRow.textContent = "Attested nodes: " + nodes;
   }
 
-  function renderApprovals(approvals) {
+  function renderApprovals(approvals, approvalQueueSupported) {
     clearNode(approvalsList);
+    if (approvalQueueSupported === false) {
+      const unsupported = document.createElement("div");
+      unsupported.className = "meta-line";
+      unsupported.textContent = "Approval queue not supported by this broker.";
+      approvalsList.appendChild(unsupported);
+      return;
+    }
     if (!Array.isArray(approvals) || approvals.length === 0) {
       const empty = document.createElement("div");
       empty.className = "meta-line";
@@ -309,7 +318,7 @@
         box.appendChild(makeMeta("Target threads", grant.target_threads.join(", ")));
       }
       box.appendChild(makeMeta("Expires", grant.expires_at));
-      box.appendChild(makeMeta("Issuer / Approver", grant.issuer + " / " + grant.approver));
+      box.appendChild(makeMeta("Issuer / Approver", (grant.issuer || "unknown") + " / " + (grant.approver || "unknown")));
 
       const actions = document.createElement("div");
       actions.className = "actions-row";
@@ -319,8 +328,9 @@
       revokeBtn.textContent = "Revoke";
       revokeBtn.addEventListener("click", async function () {
         try {
-          await postJson("/api/grants/" + encodeURIComponent(grant.grant_id) + "/revoke", {});
-          showBanner("Revoked " + grant.grant_id + ".");
+          const res = await postJson("/api/grants/" + encodeURIComponent(grant.grant_id) + "/revoke", {});
+          const detail = res && res.card && res.card.message;
+          showBanner(detail || ("Revocation submitted for " + grant.grant_id + "."));
           await loadCards();
         } catch (err) {
           showBanner("Revoke failed: " + err.message);
@@ -353,7 +363,7 @@
         renderStatus(data.status);
         renderGrants(data.status.grants || []);
       }
-      renderApprovals(data.approvals || []);
+      renderApprovals(data.approvals || [], data.approval_queue_supported !== false);
     } catch (err) {
       showBanner("Failed to load cards: " + err.message);
     }
@@ -393,8 +403,9 @@
 
   revokeAllBtn.addEventListener("click", async function () {
     try {
-      await postJson("/api/grants/all/revoke", {});
-      showBanner("Revoked all active grants.");
+      const res = await postJson("/api/grants/all/revoke", {});
+      const detail = res && res.card && res.card.message ? " " + res.card.message : "";
+      showBanner("Revoked active grants owned by this pod." + detail);
       await loadCards();
     } catch (err) {
       showBanner("Revoke all failed: " + err.message);

@@ -28,50 +28,52 @@ const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Supported access kinds that any agent may request and an owner may approve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AccessKind {
     /// Short-lived OpenSSH certificate access to one or more attested nodes.
-    #[serde(rename = "ssh")]
     Ssh,
     /// Short-lived metrics scrape access for a namespace (and optional nodes).
-    #[serde(rename = "metrics-scrape")]
     MetricsScrape,
     /// Short-lived read-only PostgreSQL access for one tenant database.
-    #[serde(rename = "db-read")]
     DbRead,
     /// Short-lived secret delivery from Cloudwarden.
-    #[serde(rename = "cloudwarden-secret")]
     CloudwardenSecret,
     /// Short-lived Google Workspace access token for one account and scope.
-    #[serde(rename = "gws-token")]
     GwsToken,
+    /// Short-lived read-only AWS SSO temporary credentials.
+    AwsSsoRead,
+    /// Unrecognised access kind returned by a newer or custom broker.
+    Unknown(String),
 }
 
 impl AccessKind {
-    /// All access kinds supported by `keywarden-mcp`.
+    /// All known access kinds supported by `keywarden-mcp`.
     pub const ALL: &'static [Self] = &[
         Self::Ssh,
         Self::MetricsScrape,
         Self::DbRead,
         Self::CloudwardenSecret,
         Self::GwsToken,
+        Self::AwsSsoRead,
     ];
 
     /// Returns the wire string name of this access kind.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Ssh => "ssh",
             Self::MetricsScrape => "metrics-scrape",
             Self::DbRead => "db-read",
             Self::CloudwardenSecret => "cloudwarden-secret",
             Self::GwsToken => "gws-token",
+            Self::AwsSsoRead => "aws-sso-read",
+            Self::Unknown(raw) => raw.as_str(),
         }
     }
 
     /// Returns a concise risk summary for approval and request cards.
     #[must_use]
-    pub const fn default_risk_summary(self) -> &'static str {
+    pub fn default_risk_summary(&self) -> &'static str {
         match self {
             Self::Ssh => "Interactive shell access on selected attested cluster nodes.",
             Self::MetricsScrape => "Read-only metrics scrape access inside the target namespace.",
@@ -80,7 +82,36 @@ impl AccessKind {
                 "One-time delivery of the named Cloudwarden secret for this session."
             }
             Self::GwsToken => "Time-limited Google Workspace API token for the target account.",
+            Self::AwsSsoRead => "Time-limited read-only AWS SSO temporary credentials.",
+            Self::Unknown(_) => "Short-lived broker access grant of an unrecognised kind.",
         }
+    }
+}
+
+impl Serialize for AccessKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AccessKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "ssh" => Self::Ssh,
+            "metrics-scrape" => Self::MetricsScrape,
+            "db-read" => Self::DbRead,
+            "cloudwarden-secret" => Self::CloudwardenSecret,
+            "gws-token" => Self::GwsToken,
+            "aws-sso-read" => Self::AwsSsoRead,
+            _ => Self::Unknown(raw),
+        })
     }
 }
 
@@ -346,6 +377,31 @@ impl AccessRequest {
                     ));
                 }
             }
+            AccessKind::AwsSsoRead => {
+                if self.target.nodes.is_some()
+                    || self.target.namespace.is_some()
+                    || self.target.tenant.is_some()
+                    || self.target.secret.is_some()
+                    || self.target.scope.is_some()
+                {
+                    return Err(BrokerError::InvalidRequest(
+                        "aws-sso-read request only accepts account target".to_owned(),
+                    ));
+                }
+                let account = self.target.account.as_deref().ok_or_else(|| {
+                    BrokerError::InvalidRequest("aws-sso-read request requires account".to_owned())
+                })?;
+                if !is_non_empty_trimmed(account) {
+                    return Err(BrokerError::InvalidRequest(
+                        "account must be non-empty and trimmed".to_owned(),
+                    ));
+                }
+            }
+            AccessKind::Unknown(ref other) => {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "unsupported access kind '{other}'"
+                )));
+            }
         }
 
         Ok(())
@@ -393,10 +449,12 @@ pub struct ActiveGrant {
     pub issued_at: String,
     pub expires_at: String,
     pub remaining_seconds: u64,
-    pub issuer: String,
-    pub approver: String,
-    #[serde(default)]
-    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<GrantScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -917,7 +975,19 @@ struct BrokerActiveGrantWire {
     session: String,
     #[serde(default)]
     nodes: Vec<String>,
+    #[serde(default)]
+    issued_at: Option<String>,
     expires_at: String,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    approver: Option<String>,
+    #[serde(default)]
+    grant_scope: Option<GrantScope>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    target_threads: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -952,6 +1022,8 @@ struct BrokerRevokeWire {
     tombstone_id: String,
     flushed: bool,
     spool_depth: usize,
+    #[serde(default)]
+    revoked_grant_ids: Vec<String>,
 }
 
 impl UnixSocketBrokerClient {
@@ -1130,10 +1202,7 @@ fn convert_broker_status(wire: BrokerStatusWire, session_filter: Option<&str>) -
                 continue;
             }
         }
-        let Some((kind, target)) = map_broker_grant_kind_and_target(&g.kind, &g.session, g.nodes)
-        else {
-            continue;
-        };
+        let (kind, target) = map_broker_grant_kind_and_target(&g.kind, &g.session, g.nodes);
         let remaining_seconds =
             parse_utc_rfc3339(&g.expires_at, "expires_at")
                 .ok()
@@ -1147,14 +1216,14 @@ fn convert_broker_status(wire: BrokerStatusWire, session_filter: Option<&str>) -
             pod: wire.pod_uid.clone(),
             session: g.session,
             target,
-            issued_at: String::new(),
+            issued_at: g.issued_at.unwrap_or_default(),
             expires_at: g.expires_at,
             remaining_seconds,
-            issuer: "keywarden-broker".to_owned(),
-            approver: "broker-verified".to_owned(),
-            grant_scope: GrantScope::Thread,
-            thread_id: None,
-            target_threads: Vec::new(),
+            issuer: g.issuer,
+            approver: g.approver,
+            grant_scope: g.grant_scope,
+            thread_id: g.thread_id,
+            target_threads: g.target_threads,
         });
     }
 
@@ -1183,50 +1252,63 @@ fn map_broker_grant_kind_and_target(
     raw_kind: &str,
     session: &str,
     nodes: Vec<String>,
-) -> Option<(AccessKind, AccessTarget)> {
+) -> (AccessKind, AccessTarget) {
     match raw_kind {
-        "ssh" => Some((
+        "ssh" => (
             AccessKind::Ssh,
             AccessTarget {
                 nodes: (!nodes.is_empty()).then_some(nodes),
                 ..AccessTarget::default()
             },
-        )),
+        ),
         "metrics-scrape" => {
             let namespace = nodes
                 .into_iter()
                 .next()
                 .or_else(|| (!session.is_empty()).then(|| session.to_owned()));
-            Some((
+            (
                 AccessKind::MetricsScrape,
                 AccessTarget {
                     namespace,
                     ..AccessTarget::default()
                 },
-            ))
+            )
         }
-        "db-read" => Some((
+        "db-read" => (
             AccessKind::DbRead,
             AccessTarget {
                 tenant: nodes.into_iter().next(),
                 ..AccessTarget::default()
             },
-        )),
-        "cloudwarden-secret" => Some((
+        ),
+        "cloudwarden-secret" => (
             AccessKind::CloudwardenSecret,
             AccessTarget {
                 secret: nodes.into_iter().next(),
                 ..AccessTarget::default()
             },
-        )),
-        "gws-token" => Some((
+        ),
+        "gws-token" => (
             AccessKind::GwsToken,
             AccessTarget {
                 account: nodes.into_iter().next(),
                 ..AccessTarget::default()
             },
-        )),
-        _ => None,
+        ),
+        "aws-sso-read" => (
+            AccessKind::AwsSsoRead,
+            AccessTarget {
+                account: nodes.into_iter().next(),
+                ..AccessTarget::default()
+            },
+        ),
+        other => (
+            AccessKind::Unknown(other.to_owned()),
+            AccessTarget {
+                nodes: (!nodes.is_empty()).then_some(nodes),
+                ..AccessTarget::default()
+            },
+        ),
     }
 }
 
@@ -1279,22 +1361,37 @@ impl BrokerClient for UnixSocketBrokerClient {
         } else {
             SpoolStatus::SpooledOffline
         };
-        let message = if wire.flushed && wire.spool_depth == 0 {
+        let local_revoked = !wire.revoked_grant_ids.is_empty();
+        let message = if local_revoked {
+            if wire.flushed && wire.spool_depth == 0 {
+                format!(
+                    "Revoked {} grant(s) and flushed tombstone (tombstone={}, spool_depth=0).",
+                    wire.revoked_grant_ids.len(),
+                    wire.tombstone_id
+                )
+            } else {
+                format!(
+                    "Revoked {} grant(s) and spooled tombstone locally (tombstone={}, flushed={}, spool_depth={}).",
+                    wire.revoked_grant_ids.len(),
+                    wire.tombstone_id,
+                    wire.flushed,
+                    wire.spool_depth
+                )
+            }
+        } else if wire.flushed && wire.spool_depth == 0 {
             format!(
-                "Revocation recorded and flushed (tombstone={}, spool_depth=0).",
+                "Revocation tombstone recorded and flushed (tombstone={}, spool_depth=0); broker did not confirm specific revoked grant IDs.",
                 wire.tombstone_id
             )
         } else {
             format!(
-                "Revocation spooled locally (tombstone={}, flushed={}, spool_depth={}).",
+                "Revocation tombstone spooled locally (tombstone={}, flushed={}, spool_depth={}); broker did not confirm specific revoked grant IDs.",
                 wire.tombstone_id, wire.flushed, wire.spool_depth
             )
         };
         Ok(RevokeResult {
-            revoked_grant_ids: normalized_grant_id
-                .map(|id| vec![id.to_owned()])
-                .unwrap_or_default(),
-            local_revoked: true,
+            revoked_grant_ids: wire.revoked_grant_ids,
+            local_revoked,
             spool_status,
             message,
         })
@@ -1554,9 +1651,9 @@ impl InMemoryBrokerClient {
             issued_at,
             expires_at,
             remaining_seconds,
-            issuer: params.issuer,
-            approver: params.approver,
-            grant_scope: params.grant_scope,
+            issuer: Some(params.issuer),
+            approver: Some(params.approver),
+            grant_scope: Some(params.grant_scope),
             thread_id: params.thread_id,
             target_threads: params.target_threads,
         };
@@ -1614,7 +1711,7 @@ impl BrokerClient for InMemoryBrokerClient {
             let grant = Self::mint_grant(
                 &mut guard,
                 MintGrantParams {
-                    kind: req.kind,
+                    kind: req.kind.clone(),
                     pod,
                     session: session.clone(),
                     target: req.target.clone(),
@@ -1639,7 +1736,7 @@ impl BrokerClient for InMemoryBrokerClient {
 
         let pending = PendingRequest {
             request_id,
-            kind: req.kind,
+            kind: req.kind.clone(),
             pod,
             session,
             target: req.target.clone(),
@@ -1799,7 +1896,7 @@ impl BrokerClient for InMemoryBrokerClient {
         let grant = Self::mint_grant(
             &mut guard,
             MintGrantParams {
-                kind: updated.kind,
+                kind: updated.kind.clone(),
                 pod: updated.pod.clone(),
                 session: updated.session.clone(),
                 target: updated.target.clone(),
@@ -1995,8 +2092,8 @@ impl BrokerClient for InMemoryBrokerClient {
         }
         let target_kind = AccessKind::ALL
             .iter()
-            .copied()
             .find(|k| k.as_str() == req.kind)
+            .cloned()
             .ok_or_else(|| {
                 BrokerError::InvalidRequest(format!("unknown access kind '{}'", req.kind))
             })?;
@@ -2008,6 +2105,8 @@ impl BrokerClient for InMemoryBrokerClient {
             let matches_target = req.target.as_deref().is_none_or(|t| {
                 grant.target.tenant.as_deref() == Some(t)
                     || grant.target.namespace.as_deref() == Some(t)
+                    || grant.target.secret.as_deref() == Some(t)
+                    || grant.target.account.as_deref() == Some(t)
                     || grant
                         .target
                         .nodes
@@ -2237,8 +2336,7 @@ pub fn validate_grant_scope(
     if let Some(tid) = thread_id {
         if !is_valid_thread_id(tid) {
             return Err(BrokerError::InvalidRequest(
-                "thread_id must be 1..=128 printable ASCII characters without whitespace"
-                    .to_owned(),
+                "thread_id must be 1..=128 characters matching [A-Za-z0-9._:-]".to_owned(),
             ));
         }
     }
@@ -2282,7 +2380,8 @@ pub fn validate_grant_scope(
                 }
                 if !is_valid_thread_id(target) {
                     return Err(BrokerError::InvalidRequest(
-                        "each target thread ID must be 1..=128 printable ASCII characters without whitespace".to_owned(),
+                        "each target thread ID must be 1..=128 characters matching [A-Za-z0-9._:-]"
+                            .to_owned(),
                     ));
                 }
                 if !seen.insert(target.as_str()) {

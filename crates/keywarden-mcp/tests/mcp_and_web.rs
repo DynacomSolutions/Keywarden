@@ -315,7 +315,8 @@ fn acp_manifest_is_valid_and_complete() {
             "metrics-scrape",
             "db-read",
             "cloudwarden-secret",
-            "gws-token"
+            "gws-token",
+            "aws-sso-read",
         ]
     );
 
@@ -344,6 +345,34 @@ fn acp_manifest_is_valid_and_complete() {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
+    let revoke_access = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_revoke_access")
+        .expect("keywarden_revoke_access tool");
+    let revoke_kinds: Vec<&str> = revoke_access["inputSchema"]["properties"]["kind"]["enum"]
+        .as_array()
+        .expect("kind enum")
+        .iter()
+        .map(|v| v.as_str().expect("kind string"))
+        .collect();
+    assert!(revoke_kinds.contains(&"aws-sso-read"));
+
+    let req_tool = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_request")
+        .expect("keywarden_request tool");
+    assert!(req_tool["description"]
+        .as_str()
+        .expect("description")
+        .contains("does not support the approval queue"));
+    let card_tool = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_approval_card")
+        .expect("keywarden_approval_card tool");
+    assert!(card_tool["description"]
+        .as_str()
+        .expect("description")
+        .contains("does not support the approval queue"));
 }
 
 #[test]
@@ -486,6 +515,12 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
     assert!(html.contains("Keywarden Access Cards"));
     assert!(!html.contains("https://"));
 
+    // 1b. GET /app.js reflects approval_queue_supported and pod-scoped revoke messaging.
+    let (status, _, app_js) = send_http(addr, "GET", "/app.js", &[], None);
+    assert_eq!(status, 200);
+    assert!(app_js.contains("Approval queue not supported by this broker."));
+    assert!(app_js.contains("Revoked active grants owned by this pod."));
+
     // 2. GET /healthz
     let (status, _, health_body) = send_http(addr, "GET", "/healthz", &[], None);
     assert_eq!(status, 200);
@@ -617,7 +652,7 @@ fn unix_socket_broker_client_round_trip() {
     let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
 
     let server_thread = thread::spawn(move || {
-        for expected_op in ["status", "revoke", "revoke"] {
+        for expected_op in ["status", "revoke", "revoke", "revoke"] {
             let (mut stream, _) = listener.accept().expect("accept connection");
             let mut line = String::new();
             let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
@@ -657,7 +692,14 @@ fn unix_socket_broker_client_round_trip() {
                                     "id": "grant-aws",
                                     "kind": "aws-sso-read",
                                     "session": "sess-unix",
-                                    "nodes": ["123456789012"],
+                                    "nodes": ["123456789012:ReadOnlyRole"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "grant-future",
+                                    "kind": "future-custom-kind",
+                                    "session": "sess-unix",
+                                    "nodes": ["custom-target-1"],
                                     "expires_at": "2099-01-01T00:00:00Z"
                                 }
                             ],
@@ -681,8 +723,7 @@ fn unix_socket_broker_client_round_trip() {
                     })
                 }
                 "revoke" => {
-                    if req.get("grant_id").is_some() {
-                        assert_eq!(req["grant_id"], "grant-1");
+                    if req.get("grant_id").and_then(Value::as_str) == Some("grant-1") {
                         assert_eq!(req["sa_token"], "sa-jwt-override");
                         json!({
                             "ok": true,
@@ -690,6 +731,18 @@ fn unix_socket_broker_client_round_trip() {
                                 "tombstone_id": "tomb-1",
                                 "flushed": true,
                                 "spool_depth": 0
+                            }
+                        })
+                    } else if req.get("grant_id").and_then(Value::as_str) == Some("grant-confirmed")
+                    {
+                        assert_eq!(req["sa_token"], "sa-jwt-default");
+                        json!({
+                            "ok": true,
+                            "revoke": {
+                                "tombstone_id": "tomb-3",
+                                "flushed": true,
+                                "spool_depth": 0,
+                                "revoked_grant_ids": ["grant-confirmed"]
                             }
                         })
                     } else {
@@ -721,7 +774,8 @@ fn unix_socket_broker_client_round_trip() {
     assert!(status.signer_health.healthy);
     assert!(status.signer_health.detail.contains("SHA256:test-ca"));
     assert_eq!(status.attested_nodes, vec!["node-a"]);
-    assert_eq!(status.grants.len(), 1);
+    // All 3 matching-session grants (ssh, aws-sso-read, and unknown kind) must be surfaced.
+    assert_eq!(status.grants.len(), 3);
     assert_eq!(status.grants[0].grant_id, "grant-1");
     assert_eq!(status.grants[0].kind, AccessKind::Ssh);
     assert_eq!(
@@ -729,6 +783,33 @@ fn unix_socket_broker_client_round_trip() {
         Some(vec!["node-a".to_owned()])
     );
     assert!(status.grants[0].remaining_seconds > 0);
+    assert_eq!(status.grants[0].grant_scope, None);
+    assert_eq!(status.grants[0].issuer, None);
+    assert_eq!(status.grants[0].approver, None);
+
+    assert_eq!(status.grants[1].grant_id, "grant-aws");
+    assert_eq!(status.grants[1].kind, AccessKind::AwsSsoRead);
+    assert_eq!(
+        status.grants[1].target.account.as_deref(),
+        Some("123456789012:ReadOnlyRole")
+    );
+    assert_eq!(status.grants[1].grant_scope, None);
+
+    assert_eq!(status.grants[2].grant_id, "grant-future");
+    assert_eq!(
+        status.grants[2].kind,
+        AccessKind::Unknown("future-custom-kind".to_owned())
+    );
+    assert_eq!(
+        status.grants[2].target.nodes,
+        Some(vec!["custom-target-1".to_owned()])
+    );
+
+    let status_md = StatusCard::from_broker_status(&status).render_markdown();
+    assert!(status_md.contains("scope `unknown`"));
+    assert!(status_md.contains("issuer `unknown`"));
+    assert!(!status_md.contains("scope `thread`"));
+    assert!(!status_md.contains("keywarden-broker"));
 
     let revoked_one = client
         .revoke(&keywarden_mcp::RevokeRequest {
@@ -739,10 +820,11 @@ fn unix_socket_broker_client_round_trip() {
             ..keywarden_mcp::RevokeRequest::default()
         })
         .expect("revoke specific grant");
-    assert!(revoked_one.local_revoked);
+    assert!(!revoked_one.local_revoked);
     assert_eq!(revoked_one.spool_status, keywarden_mcp::SpoolStatus::Synced);
-    assert_eq!(revoked_one.revoked_grant_ids, vec!["grant-1"]);
+    assert!(revoked_one.revoked_grant_ids.is_empty());
     assert!(revoked_one.message.contains("tomb-1"));
+    assert!(revoked_one.message.contains("did not confirm"));
 
     let revoked_all = client
         .revoke(&keywarden_mcp::RevokeRequest {
@@ -750,13 +832,26 @@ fn unix_socket_broker_client_round_trip() {
             ..keywarden_mcp::RevokeRequest::default()
         })
         .expect("revoke all grants");
-    assert!(revoked_all.local_revoked);
+    assert!(!revoked_all.local_revoked);
     assert_eq!(
         revoked_all.spool_status,
         keywarden_mcp::SpoolStatus::SpooledOffline
     );
     assert!(revoked_all.revoked_grant_ids.is_empty());
     assert!(revoked_all.message.contains("tomb-2"));
+
+    let revoked_confirmed = client
+        .revoke(&keywarden_mcp::RevokeRequest {
+            grant_id: Some("grant-confirmed".to_owned()),
+            ..keywarden_mcp::RevokeRequest::default()
+        })
+        .expect("revoke with explicit broker confirmation");
+    assert!(revoked_confirmed.local_revoked);
+    assert_eq!(
+        revoked_confirmed.revoked_grant_ids,
+        vec!["grant-confirmed".to_owned()]
+    );
+    assert!(revoked_confirmed.message.contains("tomb-3"));
 
     server_thread.join().expect("server thread exits cleanly");
 }
@@ -2183,9 +2278,9 @@ fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
         "approver": "owner"
     }))
     .expect("legacy ActiveGrant deserializes");
-    assert_eq!(legacy_grant.grant_scope, GrantScope::Thread);
+    assert_eq!(legacy_grant.grant_scope, None);
     let view = GrantView::from(&legacy_grant);
-    assert_eq!(view.grant_scope, GrantScope::Thread);
+    assert_eq!(view.grant_scope, None);
     assert!(view.target_threads.is_empty());
 
     let legacy_approve: ApprovePendingRequest = serde_json::from_value(json!({
@@ -2282,17 +2377,33 @@ fn web_bind_fails_closed_when_auth_or_allowlists_unconfigured() {
     .expect_err("empty bearer token must fail closed");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
-    // 3. Bearer token with whitespace fails closed.
+    // 3. Bearer token with whitespace or fewer than 32 characters fails closed.
     let err = WebServer::bind(
         WebConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
-            auth: Some(WebAuthConfig::new("token with space", TEST_WEB_OWNER)),
+            auth: Some(WebAuthConfig::new(
+                "token with space that is long enough 12345",
+                TEST_WEB_OWNER,
+            )),
             ..WebConfig::default()
         },
         Arc::clone(&broker),
         Arc::clone(&metrics),
     )
     .expect_err("token with whitespace must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    let short_token = "a".repeat(31);
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(WebAuthConfig::new(&short_token, TEST_WEB_OWNER)),
+            ..WebConfig::default()
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("short bearer token (< 32 chars) must fail closed");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
     // 4. Empty owner principal fails closed.
@@ -2454,6 +2565,14 @@ fn web_blocks_unauth_dns_rebinding_origin_mismatch_and_forged_approver() {
     let rebind_get = format!("GET / HTTP/1.1\r\nHost: {rebind_host}\r\nConnection: close\r\n\r\n");
     let (status, _, _) = send_raw_http_bytes(addr, rebind_get.as_bytes());
     assert_eq!(status, 403);
+
+    let rebind_metrics =
+        format!("GET /metrics HTTP/1.1\r\nHost: {rebind_host}\r\nConnection: close\r\n\r\n");
+    let (status, _, _) = send_raw_http_bytes(addr, rebind_metrics.as_bytes());
+    assert_eq!(status, 403);
+
+    let (status, _, _) = send_http(addr, "GET", "/metrics", &[], None);
+    assert_eq!(status, 200);
 
     let rebind_cards = format!(
         "GET /api/cards HTTP/1.1\r\nHost: {rebind_host}\r\nAuthorization: {TEST_WEB_AUTH_HEADER}\r\nConnection: close\r\n\r\n"

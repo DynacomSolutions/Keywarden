@@ -14,17 +14,20 @@ use std::thread;
 
 use keywarden_broker::{
     AgentServer, AgentServerConfig, BrokerConfig, BrokerError as RealBrokerError, BrokerService,
-    InMemoryStore, NodeAttestationRecord, RecordingPodLabeler, RevokeSpool, ServiceAccountClaims,
-    ServiceAccountVerifier, SignerClient, StaticPeerIdentityResolver, Store,
+    GrantKind, GrantRecord, GrantState, InMemoryStore, NodeAttestationRecord, RecordingPodLabeler,
+    RevokeSpool, ServiceAccountClaims, ServiceAccountVerifier, SignerClient,
+    StaticPeerIdentityResolver, StaticThreadLineageResolver, Store, ThreadLineage,
+    ThreadLineageResolver,
 };
 use keywarden_mcp::{
-    AccessKind, AccessRequest, AccessTarget, ApprovePendingRequest, BrokerClient, BrokerError,
-    DenyPendingRequest, GrantScope, McpConfig, McpServer, Metrics, MetricsScrapeRequest,
-    RevokeAccessRequest, RevokeRequest, SpoolStatus, UnixSocketBrokerClient, WebAuthConfig,
-    WebConfig, WebServer,
+    AccessKind, AccessRequest, AccessTarget, ApprovePendingRequest, AwsSsoReadRequest,
+    BrokerClient, BrokerError, CloudwardenSecretRequest, DbReadQueryRequest, DbReadRequest,
+    DenyPendingRequest, GrantScope, GwsTokenRequest, McpConfig, McpServer, Metrics,
+    MetricsScrapeRequest, RevokeAccessRequest, RevokeRequest, SpoolStatus, UnixSocketBrokerClient,
+    WebAuthConfig, WebConfig, WebServer,
 };
 use keywarden_signer::{HealthzResponse, NodeKeyRing, RpcRequest, RpcResponse};
-use keywarden_token::TrustedKeyRing;
+use keywarden_token::{GwsScope, TrustedKeyRing};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -34,7 +37,7 @@ use tokio::sync::watch;
 
 const TEST_POD_UID: &str = "pod-uid-integration-1";
 const TEST_CA_FINGERPRINT: &str = "SHA256:integration-test-ca";
-const TEST_WEB_TOKEN: &str = "integration-web-secret-token";
+const TEST_WEB_TOKEN: &str = "integration-web-secret-token-0123456789";
 const TEST_WEB_OWNER: &str = "thomas@dynacom.dev";
 
 #[derive(Debug)]
@@ -70,6 +73,14 @@ struct TestBrokerHarness {
 
 impl TestBrokerHarness {
     fn start(sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>) -> Self {
+        Self::start_with_options(sa_verifier, None, Vec::new())
+    }
+
+    fn start_with_options(
+        sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
+        lineage_resolver: Option<Arc<dyn ThreadLineageResolver>>,
+        seed_grants: Vec<GrantRecord>,
+    ) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("kw")
             .tempdir()
@@ -169,6 +180,10 @@ impl TestBrokerHarness {
                     .await
                     .expect("seed stale attestation");
 
+                for grant in seed_grants {
+                    store.insert_grant(&grant).await.expect("seed grant record");
+                }
+
                 // 3. Real BrokerService with configured metrics targets and optional SA verifier.
                 let mut metrics_targets = BTreeMap::new();
                 metrics_targets.insert("prom-app".to_owned(), vec![9090]);
@@ -182,6 +197,7 @@ impl TestBrokerHarness {
                 cfg.metrics_targets = metrics_targets;
                 cfg.pod_labeler = labeler_for_broker;
                 cfg.sa_verifier = sa_verifier;
+                cfg.lineage_resolver = lineage_resolver;
 
                 let signer = SignerClient::new(&signer_sock, current_uid);
                 let spool = RevokeSpool::open(&spool_dir).expect("open revoke spool");
@@ -348,13 +364,19 @@ fn unix_socket_client_round_trips_real_broker_status_metrics_and_revoke() {
             ..RevokeRequest::default()
         })
         .expect("revoke specific grant");
-    assert!(rev_one.local_revoked);
+    // Broker RevokeResponse only returns tombstone_id/flushed/spool_depth, so client must not
+    // fabricate revoked_grant_ids or local_revoked=true without explicit broker confirmation.
+    assert!(!rev_one.local_revoked);
     assert_eq!(rev_one.spool_status, SpoolStatus::Synced);
-    assert_eq!(rev_one.revoked_grant_ids, vec![grant_app.grant_id]);
+    assert!(rev_one.revoked_grant_ids.is_empty());
+    assert!(rev_one.message.contains("did not confirm"));
 
     let after_one = client.status(None).expect("status after single revoke");
     assert_eq!(after_one.grants.len(), 1);
     assert_eq!(after_one.grants[0].grant_id, grant_db.grant_id);
+    assert_eq!(after_one.grants[0].grant_scope, None);
+    assert_eq!(after_one.grants[0].issuer, None);
+    assert_eq!(after_one.grants[0].approver, None);
 
     // 5. Revoke remaining grant via typed revoke_access RPC.
     let rev_access = client
@@ -385,7 +407,8 @@ fn unix_socket_client_round_trips_real_broker_status_metrics_and_revoke() {
             ..RevokeRequest::default()
         })
         .expect("revoke all grants");
-    assert!(rev_all.local_revoked);
+    assert!(!rev_all.local_revoked);
+    assert!(rev_all.revoked_grant_ids.is_empty());
     assert_eq!(rev_all.spool_status, SpoolStatus::Synced);
     assert!(client.status(None).expect("final status").grants.is_empty());
 
@@ -493,7 +516,8 @@ fn unix_socket_client_enforces_secondary_sa_token_with_real_broker() {
             ..RevokeRequest::default()
         })
         .expect("revoke via sa_token_file");
-    assert!(revoked.local_revoked);
+    assert!(!revoked.local_revoked);
+    assert!(revoked.revoked_grant_ids.is_empty());
     assert!(file_client
         .status(None)
         .expect("status after revoke")
@@ -586,7 +610,11 @@ fn mcp_server_and_web_server_operate_end_to_end_against_real_broker() {
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(
         responses[2]["result"]["structuredContent"]["local_revoked"],
-        true
+        false
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["revoked_grant_ids"],
+        json!([])
     );
     assert_eq!(responses[3]["result"]["isError"], false);
     assert!(responses[3]["result"]["structuredContent"]["grants"]
@@ -651,7 +679,8 @@ fn mcp_server_and_web_server_operate_end_to_end_against_real_broker() {
     );
     assert_eq!(status, 200);
     let revoke_json: Value = serde_json::from_str(&revoke_body).expect("revoke JSON");
-    assert_eq!(revoke_json["card"]["local_revoked"], true);
+    assert_eq!(revoke_json["card"]["local_revoked"], false);
+    assert_eq!(revoke_json["card"]["revoked_grant_ids"], json!([]));
 
     let (status, _, cards_after) = send_http(
         addr,
@@ -687,4 +716,259 @@ fn mcp_server_and_web_server_operate_end_to_end_against_real_broker() {
     assert_eq!(status, 501);
 
     handle.shutdown();
+}
+
+#[test]
+fn real_broker_revoke_unknown_and_inherited_grants_never_claims_revoked() {
+    let now = OffsetDateTime::now_utc();
+    let inherited_grant_id = "grant-inherited-parent-1";
+    let inherited_grant = GrantRecord {
+        id: inherited_grant_id.to_owned(),
+        kind: GrantKind::Ssh,
+        pod: "pod-uid-parent-1".to_owned(),
+        session: "sess-parent".to_owned(),
+        principal: Some("agent".to_owned()),
+        key_fingerprint: None,
+        nodes: vec!["node-fresh".to_owned()],
+        first_grant_at: now,
+        expires_at: now + TimeDuration::minutes(30),
+        state: GrantState::Active,
+        approver: "thomas@dynacom.dev".to_owned(),
+        issuer: "approval-card".to_owned(),
+        serials: vec![42],
+        metadata: json!({
+            "grant_scope": "thread_and_children",
+            "owner_thread_id": "thread-parent",
+        }),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let lineage = StaticThreadLineageResolver::new()
+        .with_pod(
+            TEST_POD_UID,
+            ThreadLineage {
+                thread_id: "thread-child".to_owned(),
+                parent_thread_id: Some("thread-parent".to_owned()),
+                root_thread_id: Some("thread-parent".to_owned()),
+                ancestor_thread_ids: vec!["thread-parent".to_owned()],
+            },
+        )
+        .into_arc();
+
+    let harness = TestBrokerHarness::start_with_options(None, Some(lineage), vec![inherited_grant]);
+    let client = UnixSocketBrokerClient::new(harness.socket_path());
+
+    // 1. Status surfaces the inherited grant and leaves scope/issuer/approver unset (not invented).
+    let initial = client.status(None).expect("status with inherited grant");
+    assert_eq!(initial.grants.len(), 1);
+    assert_eq!(initial.grants[0].grant_id, inherited_grant_id);
+    assert_eq!(initial.grants[0].grant_scope, None);
+    assert_eq!(initial.grants[0].issuer, None);
+    assert_eq!(initial.grants[0].approver, None);
+
+    // 2. When calling pod owns 0 grants, revoking an unknown grant_id records a tombstone but
+    //    must NEVER report the unknown ID in revoked_grant_ids or claim local_revoked=true.
+    let unknown_rev = client
+        .revoke(&RevokeRequest {
+            grant_id: Some("grant-does-not-exist".to_owned()),
+            reason: Some("probe unknown grant".to_owned()),
+            ..RevokeRequest::default()
+        })
+        .expect("revoke unknown grant returns tombstone response");
+    assert!(!unknown_rev.local_revoked);
+    assert!(unknown_rev.revoked_grant_ids.is_empty());
+    assert!(unknown_rev.message.contains("did not confirm"));
+
+    // 3. Revoking the inherited grant from the child pod when child owns 0 grants does NOT revoke
+    //    the parent-owned grant, and client must NOT report it as revoked.
+    let inherited_rev = client
+        .revoke(&RevokeRequest {
+            grant_id: Some(inherited_grant_id.to_owned()),
+            reason: Some("attempt revoke inherited grant".to_owned()),
+            ..RevokeRequest::default()
+        })
+        .expect("revoke inherited grant returns tombstone response");
+    assert!(!inherited_rev.local_revoked);
+    assert!(inherited_rev.revoked_grant_ids.is_empty());
+
+    let after_inherited = client
+        .status(None)
+        .expect("status after child revoke attempt");
+    assert_eq!(after_inherited.grants.len(), 1);
+    assert_eq!(after_inherited.grants[0].grant_id, inherited_grant_id);
+
+    // 4. Once the child pod owns an active grant, real broker rejects unknown or unowned
+    //    (inherited) grant IDs with InvalidRequest, leaving both grants untouched.
+    let owned = client
+        .request_metrics_scrape(&MetricsScrapeRequest {
+            target: "prom-app".to_owned(),
+            minutes: Some(10),
+            reason: "owned grant for revoke check".to_owned(),
+            sa_token: None,
+        })
+        .expect("mint owned metrics grant");
+
+    assert!(matches!(
+        client.revoke(&RevokeRequest {
+            grant_id: Some("grant-does-not-exist".to_owned()),
+            ..RevokeRequest::default()
+        }),
+        Err(BrokerError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client.revoke(&RevokeRequest {
+            grant_id: Some(inherited_grant_id.to_owned()),
+            ..RevokeRequest::default()
+        }),
+        Err(BrokerError::InvalidRequest(_))
+    ));
+
+    let still_active = client.status(None).expect("status after rejected revokes");
+    let ids: Vec<&str> = still_active
+        .grants
+        .iter()
+        .map(|g| g.grant_id.as_str())
+        .collect();
+    assert!(ids.contains(&inherited_grant_id));
+    assert!(ids.contains(&owned.grant_id.as_str()));
+}
+
+#[test]
+fn real_broker_status_surfaces_aws_sso_read_without_inventing_metadata() {
+    let now = OffsetDateTime::now_utc();
+    let aws_grant = GrantRecord {
+        id: "grant-aws-sso-1".to_owned(),
+        kind: GrantKind::AwsSsoRead,
+        pod: TEST_POD_UID.to_owned(),
+        session: "sess-aws".to_owned(),
+        principal: None,
+        key_fingerprint: None,
+        nodes: vec!["123456789012:ReadOnlyRole".to_owned()],
+        first_grant_at: now,
+        expires_at: now + TimeDuration::minutes(20),
+        state: GrantState::Active,
+        approver: "thomas@dynacom.dev".to_owned(),
+        issuer: "approval-card".to_owned(),
+        serials: Vec::new(),
+        metadata: json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let harness = TestBrokerHarness::start_with_options(None, None, vec![aws_grant]);
+    let client = UnixSocketBrokerClient::new(harness.socket_path());
+
+    let status = client.status(None).expect("status with aws-sso-read grant");
+    assert_eq!(status.grants.len(), 1);
+    let grant = &status.grants[0];
+    assert_eq!(grant.grant_id, "grant-aws-sso-1");
+    assert_eq!(grant.kind, AccessKind::AwsSsoRead);
+    assert_eq!(
+        grant.target.account.as_deref(),
+        Some("123456789012:ReadOnlyRole")
+    );
+    assert_eq!(grant.grant_scope, None);
+    assert_eq!(grant.issuer, None);
+    assert_eq!(grant.approver, None);
+}
+
+#[test]
+fn real_broker_parses_all_typed_gate_rpc_wire_formats() {
+    let verifier = Arc::new(StaticSaVerifier {
+        expected_token: "sa-jwt-typed-rpcs".to_owned(),
+        pod_uid: TEST_POD_UID.to_owned(),
+        namespace: "agents".to_owned(),
+    });
+    let harness = TestBrokerHarness::start(Some(verifier));
+    let client =
+        UnixSocketBrokerClient::new(harness.socket_path()).with_sa_token("sa-jwt-typed-rpcs");
+
+    // Real AgentServer deserializes each AgentRequest variant with #[serde(deny_unknown_fields)]
+    // and routes to BrokerService, which returns BrokerError::Config ("config_error") when the
+    // upstream gate is unconfigured. Receiving config_error (not invalid_request / protocol error)
+    // proves the wire schema matches the live broker.
+    match client.request_db_read(&DbReadRequest {
+        session: "sess-1".to_owned(),
+        tenant: "analytics".to_owned(),
+        token: "v4.public.dummy".to_owned(),
+        sa_token: None,
+    }) {
+        Err(BrokerError::Remote { code, message }) => {
+            assert_eq!(code, "config_error");
+            assert!(message.contains("db-gate"), "unexpected message: {message}");
+        }
+        other => panic!("expected config_error from real broker request_db_read, got {other:?}"),
+    }
+
+    match client.query_db_read(&DbReadQueryRequest {
+        tenant: "analytics".to_owned(),
+        sql: "SELECT 1".to_owned(),
+        sa_token: None,
+    }) {
+        Err(BrokerError::Remote { code, message }) => {
+            assert_eq!(code, "config_error");
+            assert!(message.contains("db-gate"), "unexpected message: {message}");
+        }
+        other => panic!("expected config_error from real broker query_db_read, got {other:?}"),
+    }
+
+    match client.request_cloudwarden_secret(&CloudwardenSecretRequest {
+        session: "sess-1".to_owned(),
+        action: "read".to_owned(),
+        project: "keywarden".to_owned(),
+        keys: vec!["API_KEY".to_owned()],
+        pod_token: "projected-pod-token".to_owned(),
+        values: BTreeMap::new(),
+        token: "v4.public.dummy".to_owned(),
+        sa_token: None,
+    }) {
+        Err(BrokerError::Remote { code, message }) => {
+            assert_eq!(code, "config_error");
+            assert!(
+                message.contains("secrets-gate"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!(
+            "expected config_error from real broker request_cloudwarden_secret, got {other:?}"
+        ),
+    }
+
+    match client.request_gws_token(&GwsTokenRequest {
+        session: "sess-1".to_owned(),
+        account: "ops@dynacom.dev".to_owned(),
+        access: GwsScope::ReadOnly,
+        token: "v4.public.dummy".to_owned(),
+        sa_token: None,
+    }) {
+        Err(BrokerError::Remote { code, message }) => {
+            assert_eq!(code, "config_error");
+            assert!(
+                message.contains("gws-gate"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected config_error from real broker request_gws_token, got {other:?}"),
+    }
+
+    match client.request_aws_sso_read(&AwsSsoReadRequest {
+        session: "sess-1".to_owned(),
+        account_id: "123456789012".to_owned(),
+        role_name: "ReadOnlyRole".to_owned(),
+        region: Some("eu-west-1".to_owned()),
+        token: "v4.public.dummy".to_owned(),
+        sa_token: None,
+    }) {
+        Err(BrokerError::Remote { code, message }) => {
+            assert_eq!(code, "config_error");
+            assert!(
+                message.contains("aws-gate"),
+                "unexpected message: {message}"
+            );
+        }
+        other => {
+            panic!("expected config_error from real broker request_aws_sso_read, got {other:?}")
+        }
+    }
 }

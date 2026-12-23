@@ -441,16 +441,6 @@ fn route_request(
             "/healthz",
             json_response(200, "OK", &json!({ "status": "ok" })),
         ),
-        ("GET", "/metrics") => (
-            "/metrics",
-            HttpResponse {
-                status: 200,
-                reason: "OK",
-                content_type: "text/plain; version=0.0.4; charset=utf-8",
-                www_authenticate: None,
-                body: metrics.render_prometheus().into_bytes(),
-            },
-        ),
         _ => {
             let validated_host = match check_allowed_host(req, security) {
                 Ok(host) => host,
@@ -463,6 +453,16 @@ fn route_request(
             };
 
             match (req.method.as_str(), path) {
+                ("GET", "/metrics") => (
+                    "/metrics",
+                    HttpResponse {
+                        status: 200,
+                        reason: "OK",
+                        content_type: "text/plain; version=0.0.4; charset=utf-8",
+                        www_authenticate: None,
+                        body: metrics.render_prometheus().into_bytes(),
+                    },
+                ),
                 ("GET", "/") => (
                     "/",
                     HttpResponse {
@@ -808,15 +808,18 @@ fn check_json_content_type(req: &HttpRequest) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Minimum required length (in Unicode scalar values) for the web UI bearer token.
+pub const MIN_WEB_BEARER_TOKEN_LEN: usize = 32;
+
 fn validate_bearer_token(token: &str) -> Result<(), &'static str> {
-    if token.is_empty()
+    if token.chars().count() < MIN_WEB_BEARER_TOKEN_LEN
         || token.trim() != token
         || token
             .chars()
             .any(|c| c.is_ascii_control() || c.is_whitespace())
     {
         return Err(
-            "web UI bearer token must be non-empty without whitespace or control characters",
+            "web UI bearer token must be at least 32 characters without whitespace or control characters",
         );
     }
     Ok(())
