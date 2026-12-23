@@ -28,9 +28,9 @@ use crate::service::{
     AwsSsoReadRequest, AwsSsoReadResponse, BrokerService, CloudwardenSecretRequest,
     CloudwardenSecretResponse, DbReadQueryRequest, DbReadQueryResponse, DbReadRequest,
     DbReadResponse, GwsTokenRequest, GwsTokenResponse, MetricsScrapeRequest, MetricsScrapeResponse,
-    RevokeAccessRequest, RevokeAccessResponse, RevokeRequest, RevokeResponse, ShadowCompareRequest,
-    ShadowCompareResponse, SshAccessRequest, SshAccessResponse, StatusResponse,
-    SubmitAttestationResponse,
+    OwnerRevokeRequest, OwnerRevokeResponse, RevokeAccessRequest, RevokeAccessResponse,
+    RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
+    SshAccessResponse, StatusResponse, SubmitAttestationResponse,
 };
 use crate::store::RevocationRecord;
 
@@ -204,7 +204,12 @@ pub enum NodeRequest {
         after_id: i64,
         #[serde(default)]
         node: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        max_bytes: Option<usize>,
     },
+    OwnerRevoke(OwnerRevokeRequest),
 }
 
 /// Response envelope on the root-only node Unix socket (`keywarden-node.sock`).
@@ -218,6 +223,16 @@ pub enum NodeResponse {
     ListRevocations {
         ok: bool,
         revocations: Vec<RevocationRecord>,
+        #[serde(default)]
+        has_more: bool,
+        #[serde(default)]
+        next_cursor: i64,
+        #[serde(default)]
+        incomplete: bool,
+    },
+    OwnerRevoke {
+        ok: bool,
+        owner_revoke: OwnerRevokeResponse,
     },
     Error {
         ok: bool,
@@ -1089,15 +1104,33 @@ async fn dispatch_node(line: &str, service: &BrokerService) -> NodeResponse {
                 Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
             }
         }
-        NodeRequest::ListRevocations { after_id, node } => {
-            match service.list_revocations(after_id, node.as_deref()).await {
-                Ok(revocations) => NodeResponse::ListRevocations {
+        NodeRequest::ListRevocations {
+            after_id,
+            node,
+            limit,
+            max_bytes,
+        } => {
+            match service
+                .list_revocations_page(after_id, node.as_deref(), limit, max_bytes)
+                .await
+            {
+                Ok(page) => NodeResponse::ListRevocations {
                     ok: true,
-                    revocations,
+                    revocations: page.revocations,
+                    has_more: page.has_more,
+                    next_cursor: page.next_cursor,
+                    incomplete: page.incomplete,
                 },
                 Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
             }
         }
+        NodeRequest::OwnerRevoke(req) => match service.owner_revoke(req).await {
+            Ok(owner_revoke) => NodeResponse::OwnerRevoke {
+                ok: true,
+                owner_revoke,
+            },
+            Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
+        },
     }
 }
 

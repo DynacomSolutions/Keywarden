@@ -50,12 +50,17 @@ pub use service::{
     ActiveGrantSummary, AttestedNodeStatus, AwsSsoReadRequest, AwsSsoReadResponse, BrokerConfig,
     BrokerService, CloudwardenSecretRequest, CloudwardenSecretResponse, DbReadQueryRequest,
     DbReadQueryResponse, DbReadRequest, DbReadResponse, GwsTokenRequest, GwsTokenResponse,
-    MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse,
-    RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
-    SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
-    TeeShadowLimits, TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX,
-    DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_METRICS_DEFAULT_MINUTES,
-    DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS, DEFAULT_METRICS_PER_HOUR,
+    MetricsScrapeRequest, MetricsScrapeResponse, OwnerRevokeRequest, OwnerRevokeResponse,
+    RevocationFeedPage, RevokeAccessRequest, RevokeAccessResponse, RevokeRequest, RevokeResponse,
+    ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest, SshAccessResponse,
+    StatusResponse, SubmitAttestationResponse, TeeShadowDecision, TeeShadowLimits,
+    TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_ATTESTATION_CACHE_SECONDS,
+    DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS,
+    DEFAULT_METRICS_PER_HOUR, DEFAULT_REVOCATION_PAGE_BYTES, DEFAULT_REVOCATION_PAGE_ROWS,
+    DEFAULT_REVOCATION_RETENTION_HOURS, DEFAULT_REVOKE_PER_MINUTE, MAX_OWNER_FIELD_CHARS,
+    MAX_REVOCATION_PAGE_BYTES, MAX_REVOCATION_PAGE_ROWS, MAX_REVOKE_GRANT_ID_CHARS,
+    MAX_REVOKE_NODES, MAX_REVOKE_NODE_NAME_CHARS, MAX_REVOKE_REASON_CHARS,
+    MAX_REVOKE_SESSION_CHARS,
 };
 pub use shadow::ShadowServer;
 pub use signer_client::SignerClient;
@@ -63,11 +68,12 @@ pub use spool::{RevokeSpool, SpooledRevocation};
 pub use store::memory::{InMemorySnapshot, InMemoryStore};
 pub use store::postgres::{PostgresConfig, PostgresStore, PostgresTlsMode};
 pub use store::{
-    apply_revocation_stepwise, get_node_attestations_stepwise, retry_on_unavailable,
-    write_grant_change_stepwise, AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord,
-    GrantState, GrantWrite, NewAuditRecord, NewGrantEvent, NewRevocation, NodeAttestationRecord,
-    RevocationRecord, Store, INIT_MIGRATION_SQL, LABEL_SWEEP_INDEX_MIGRATION_SQL, MIGRATIONS_SQL,
-    THREAD_SCOPE_INDEX_MIGRATION_SQL,
+    apply_revocation_for_grants_stepwise, apply_revocation_stepwise,
+    get_node_attestations_stepwise, retry_on_unavailable, write_grant_change_stepwise, AuditRecord,
+    GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite, NewAuditRecord,
+    NewGrantEvent, NewRevocation, NodeAttestationRecord, RevocationRecord, Store,
+    INIT_MIGRATION_SQL, LABEL_SWEEP_INDEX_MIGRATION_SQL, MIGRATIONS_SQL,
+    REVOCATION_RETENTION_INDEX_MIGRATION_SQL, THREAD_SCOPE_INDEX_MIGRATION_SQL,
 };
 pub use t3_ssh_check::T3SshCheckClient;
 

@@ -1070,10 +1070,12 @@ where
             }
         });
 
-        // Background stale pod label sweep. Delay the first tick so startup is never slowed down,
-        // and pass shutdown so the sweep stops cleanly between grants.
+        // Background stale pod label sweep and periodic expired revocation pruning. Delay the
+        // first tick so startup is never slowed down, and pass shutdown so the sweep stops cleanly
+        // between grants.
         const LABEL_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
         const LABEL_SWEEP_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+        const REVOCATION_PRUNE_EVERY_TICKS: u64 = 5;
         let sweep_svc = Arc::clone(&service);
         let mut sweep_rx = shutdown_rx.clone();
         let mut sweep_handle = tokio::spawn(async move {
@@ -1082,6 +1084,7 @@ where
                 LABEL_SWEEP_INTERVAL,
             );
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     _ = sweep_rx.changed() => {
@@ -1098,6 +1101,10 @@ where
                             .await;
                         if *sweep_rx.borrow() {
                             break;
+                        }
+                        tick_count = tick_count.wrapping_add(1);
+                        if tick_count % REVOCATION_PRUNE_EVERY_TICKS == 0 {
+                            let _ = sweep_svc.prune_expired_revocations().await;
                         }
                     }
                 }
