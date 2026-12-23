@@ -17,6 +17,7 @@ jobs:
   rust:
     name: Format, clippy and unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Throwaway Postgres for the SQL store contract suite. The major version
     # matches the production CNPG cluster (17). The container dies with the job.
     services:
@@ -54,11 +55,6 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Check dependency advisories
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Run tests
         run: cargo test --locked --workspace
 
@@ -77,3 +73,19 @@ jobs:
             "SELECT (SELECT count(*) FROM approval_spent) + (SELECT count(*) FROM \"grant\")")
           echo "rows written by the contract suite: ${rows}"
           test "${rows}" -gt 0
+
+  audit:
+    name: Dependency security audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Check dependency advisories
+        run: cargo audit --deny yanked
