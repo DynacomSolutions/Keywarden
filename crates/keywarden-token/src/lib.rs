@@ -4,6 +4,7 @@
 //! and an empty implicit assertion. See `docs/approval-token.md` for the full
 //! specification.
 
+pub mod accept;
 pub mod claims;
 pub mod error;
 pub mod keyring;

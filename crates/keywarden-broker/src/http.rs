@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -120,19 +121,25 @@ impl MetricsHttpServer {
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let mut tasks = JoinSet::new();
         let sem = Arc::new(Semaphore::new(MAX_HTTP_CONNS));
+        let mut backoff = AcceptBackoff::new();
 
-        loop {
+        let result = loop {
+            if *shutdown.borrow_and_update() {
+                self.ready.store(false, Ordering::Release);
+                break Ok(());
+            }
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         self.ready.store(false, Ordering::Release);
-                        break;
+                        break Ok(());
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
+                            backoff.reset();
                             // Over the connection cap: drop the socket immediately.
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                                 continue;
@@ -145,15 +152,37 @@ impl MetricsHttpServer {
                                 handle_http_conn(stream, svc, ready, socks).await;
                             });
                         }
-                        Err(e) => return Err(BrokerError::Io(format!("HTTP accept error: {e}"))),
+                        Err(e) => match classify_accept_error(&e) {
+                            AcceptErrorClass::Transient => {
+                                let delay = backoff.next_delay();
+                                eprintln!(
+                                    "keywarden-broker: warning: HTTP transient accept error ({e}); backing off {}ms",
+                                    delay.as_millis()
+                                );
+                                tokio::select! {
+                                    changed = shutdown.changed() => {
+                                        if changed.is_err() || *shutdown.borrow() {
+                                            self.ready.store(false, Ordering::Release);
+                                            break Ok(());
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            AcceptErrorClass::Fatal => {
+                                self.ready.store(false, Ordering::Release);
+                                eprintln!("keywarden-broker: error: HTTP fatal accept error: {e}");
+                                break Err(BrokerError::Io(format!("HTTP accept error: {e}")));
+                            }
+                        }
                     }
                 }
             }
-        }
+        };
 
         drop(self.listener);
         while tasks.join_next().await.is_some() {}
-        Ok(())
+        result
     }
 }
 

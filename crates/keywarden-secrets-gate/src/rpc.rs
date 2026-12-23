@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -167,21 +168,23 @@ impl SecretsGateServer {
             .ok_or_else(|| SecretsGateError::Io("server listener already consumed".to_owned()))?;
         let mut tasks = JoinSet::new();
         let sem = Arc::new(Semaphore::new(MAX_CONNS));
+        let mut backoff = AcceptBackoff::new();
 
-        loop {
-            if *shutdown.borrow() {
-                break;
+        let result = loop {
+            if *shutdown.borrow_and_update() {
+                break Ok(());
             }
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
-                        break;
+                        break Ok(());
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
+                            backoff.reset();
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                                 tasks.spawn(async move {
                                     let mut s = stream;
@@ -203,19 +206,35 @@ impl SecretsGateServer {
                                 handle_conn(stream, allowed_uid, svc).await;
                             });
                         }
-                        Err(e) => {
-                            drop(listener);
-                            while tasks.join_next().await.is_some() {}
-                            return Err(SecretsGateError::Io(format!("accept error: {e}")));
+                        Err(e) => match classify_accept_error(&e) {
+                            AcceptErrorClass::Transient => {
+                                let delay = backoff.next_delay();
+                                eprintln!(
+                                    "keywarden-secrets-gate: warning: transient accept error ({e}); backing off {}ms",
+                                    delay.as_millis()
+                                );
+                                tokio::select! {
+                                    changed = shutdown.changed() => {
+                                        if changed.is_err() || *shutdown.borrow() {
+                                            break Ok(());
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            AcceptErrorClass::Fatal => {
+                                eprintln!("keywarden-secrets-gate: error: fatal accept error: {e}");
+                                break Err(SecretsGateError::Io(format!("accept error: {e}")));
+                            }
                         }
                     }
                 }
             }
-        }
+        };
 
         drop(listener);
         while tasks.join_next().await.is_some() {}
-        Ok(())
+        result
     }
 }
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
@@ -100,18 +101,23 @@ impl ShadowServer {
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let mut tasks = JoinSet::new();
         let sem = Arc::new(Semaphore::new(MAX_SHADOW_CONNS));
+        let mut backoff = AcceptBackoff::new();
 
-        loop {
+        let result = loop {
+            if *shutdown.borrow_and_update() {
+                break Ok(());
+            }
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break Ok(());
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
+                            backoff.reset();
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                                 self.service.metrics().record_shadow_dropped();
                                 continue;
@@ -124,11 +130,31 @@ impl ShadowServer {
                                 handle_shadow_conn(stream, allowed_uid, svc, compare_timeout).await;
                             });
                         }
-                        Err(e) => return Err(BrokerError::Io(format!("shadow accept error: {e}"))),
+                        Err(e) => match classify_accept_error(&e) {
+                            AcceptErrorClass::Transient => {
+                                let delay = backoff.next_delay();
+                                eprintln!(
+                                    "keywarden-broker: warning: shadow transient accept error ({e}); backing off {}ms",
+                                    delay.as_millis()
+                                );
+                                tokio::select! {
+                                    changed = shutdown.changed() => {
+                                        if changed.is_err() || *shutdown.borrow() {
+                                            break Ok(());
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            AcceptErrorClass::Fatal => {
+                                eprintln!("keywarden-broker: error: shadow fatal accept error: {e}");
+                                break Err(BrokerError::Io(format!("shadow accept error: {e}")));
+                            }
+                        }
                     }
                 }
             }
-        }
+        };
 
         drop(self.listener);
         while tasks.join_next().await.is_some() {}
@@ -138,7 +164,7 @@ impl ShadowServer {
                 let _ = fs::remove_file(&self.socket_path);
             }
         }
-        Ok(())
+        result
     }
 }
 

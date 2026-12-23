@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
 use keywarden_token::t3_ssh::{SignedT3SshEvidence, MAX_EVIDENCE_BYTES};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -784,6 +785,60 @@ impl NodeServer {
     }
 }
 
+async fn run_accept_loop<S, F, Fut>(
+    mut accept: F,
+    shutdown: &mut watch::Receiver<bool>,
+    tasks: &mut JoinSet<()>,
+    backoff: &mut AcceptBackoff,
+    name: &str,
+    mut dispatch: impl FnMut(S, &mut JoinSet<()>),
+) -> Result<(), BrokerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<S>>,
+{
+    loop {
+        if *shutdown.borrow_and_update() {
+            return Ok(());
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = accept() => match accepted {
+                Ok(stream) => {
+                    backoff.reset();
+                    dispatch(stream, tasks);
+                }
+                Err(e) => match classify_accept_error(&e) {
+                    AcceptErrorClass::Transient => {
+                        let delay = backoff.next_delay();
+                        eprintln!(
+                            "keywarden-broker: warning: {name} transient accept error ({e}); backing off {}ms",
+                            delay.as_millis()
+                        );
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return Ok(());
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    AcceptErrorClass::Fatal => {
+                        eprintln!("keywarden-broker: error: {name} fatal accept error: {e}");
+                        return Err(BrokerError::Io(format!("{name} accept error: {e}")));
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn serve_connections(
     listener: UnixListener,
     mut shutdown: watch::Receiver<bool>,
@@ -793,40 +848,42 @@ async fn serve_connections(
     mut dispatch: impl FnMut(UnixStream, &mut JoinSet<()>),
 ) -> Result<(), BrokerError> {
     let mut tasks = JoinSet::new();
-    let result = loop {
-        if *shutdown.borrow_and_update() {
-            break Ok(());
-        }
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break Ok(());
-                }
-            }
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => dispatch(stream, &mut tasks),
-                Err(e) => break Err(BrokerError::Io(format!("{name} accept error: {e}"))),
-            }
-        }
-    };
+    let mut backoff = AcceptBackoff::new();
+    let result = run_accept_loop(
+        || async { listener.accept().await.map(|(stream, _)| stream) },
+        &mut shutdown,
+        &mut tasks,
+        &mut backoff,
+        name,
+        &mut dispatch,
+    )
+    .await;
     on_shutdown();
     if drain_queue && result.is_ok() {
         // A client can resolve the old stable link just before handover. Let that
         // connection reach accept, with a quiet period and a hard shutdown cap.
         let hard_deadline = tokio::time::Instant::now() + SHUTDOWN_ACCEPT_MAX;
         let mut quiet_deadline = tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD;
+        backoff.reset();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(quiet_deadline) => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
+                        backoff.reset();
                         dispatch(stream, &mut tasks);
                         quiet_deadline = (tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD)
                             .min(hard_deadline);
                     }
-                    Err(_) => break,
+                    Err(e) => match classify_accept_error(&e) {
+                        AcceptErrorClass::Transient => {
+                            let delay = backoff.next_delay();
+                            let wake = (tokio::time::Instant::now() + delay).min(quiet_deadline);
+                            tokio::time::sleep_until(wake).await;
+                        }
+                        AcceptErrorClass::Fatal => break,
+                    }
                 }
             }
         }
@@ -1372,5 +1429,123 @@ mod tests {
     #[test]
     fn global_limit_holds_more_than_one_pod_cap() {
         const { assert!(MAX_CONNS_PER_POD < MAX_CONNS) };
+    }
+
+    #[tokio::test]
+    async fn accept_loop_retries_transient_errors_resets_backoff_and_shuts_down_on_fatal() {
+        use std::collections::VecDeque;
+        use std::io::{self, ErrorKind};
+
+        // Sequence: EMFILE (10ms) -> ECONNABORTED (50ms) -> EMFILE (200ms) -> Ok(1) (resets to 10ms)
+        // -> EMFILE (10ms) -> Ok(2) (resets to 10ms) -> EBADF (fatal).
+        let mut events: VecDeque<io::Result<u32>> = VecDeque::from([
+            Err(io::Error::from_raw_os_error(24)), // EMFILE -> sleeps 10ms
+            Err(io::Error::new(ErrorKind::ConnectionAborted, "aborted")), // -> sleeps 50ms
+            Err(io::Error::from_raw_os_error(24)), // EMFILE -> sleeps 200ms
+            Ok(1),                                 // -> resets backoff to 10ms
+            Err(io::Error::from_raw_os_error(24)), // EMFILE -> sleeps 10ms (proves reset)
+            Ok(2),                                 // -> resets backoff to 10ms
+            Err(io::Error::from_raw_os_error(9)),  // EBADF -> fatal
+        ]);
+
+        let (_tx, mut rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let mut backoff = AcceptBackoff::new();
+        let mut dispatched = Vec::new();
+        let start = tokio::time::Instant::now();
+        let mut timestamps = Vec::new();
+
+        let res = run_accept_loop(
+            || {
+                let next = events
+                    .pop_front()
+                    .expect("loop must stop on fatal error before exhausting events");
+                timestamps.push(tokio::time::Instant::now().duration_since(start));
+                async move { next }
+            },
+            &mut rx,
+            &mut tasks,
+            &mut backoff,
+            "test-listener",
+            |conn, _| dispatched.push(conn),
+        )
+        .await;
+
+        assert_eq!(
+            dispatched,
+            vec![1, 2],
+            "transient errors must not exit loop"
+        );
+        assert!(
+            events.is_empty(),
+            "loop must consume up to and including fatal error"
+        );
+        // Backoff was reset by Ok(2) and must not advance on fatal EBADF.
+        assert_eq!(backoff.peek(), Duration::from_millis(10));
+
+        let deltas: Vec<Duration> = timestamps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(deltas.len(), 6);
+        assert!(
+            deltas[0] >= Duration::from_millis(8),
+            "first backoff ~10ms: {:?}",
+            deltas[0]
+        );
+        assert!(
+            deltas[1] >= Duration::from_millis(45),
+            "second backoff ~50ms: {:?}",
+            deltas[1]
+        );
+        assert!(
+            deltas[2] >= Duration::from_millis(180),
+            "third backoff ~200ms: {:?}",
+            deltas[2]
+        );
+        assert!(
+            deltas[4] >= Duration::from_millis(8) && deltas[4] < Duration::from_millis(150),
+            "post-reset backoff must be ~10ms (well below 200ms cap): {:?}",
+            deltas[4]
+        );
+
+        let err = res.expect_err("fatal EBADF must return Err");
+        assert!(
+            err.to_string().contains("test-listener accept error"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_loop_cancels_backoff_promptly_on_shutdown() {
+        use std::io;
+
+        let (tx, mut rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let mut backoff =
+            AcceptBackoff::with_bounds(Duration::from_secs(10), Duration::from_secs(10), 2);
+
+        let shutdown_trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+
+        let start = tokio::time::Instant::now();
+        let res = run_accept_loop(
+            || async { Err::<(), _>(io::Error::from_raw_os_error(24)) },
+            &mut rx,
+            &mut tasks,
+            &mut backoff,
+            "test-shutdown",
+            |_, _| {},
+        )
+        .await;
+        shutdown_trigger.await.unwrap();
+
+        assert!(
+            res.is_ok(),
+            "graceful shutdown during backoff must return Ok"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "shutdown must interrupt long backoff wait"
+        );
     }
 }

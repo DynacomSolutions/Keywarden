@@ -733,6 +733,7 @@ name = "keywarden-aws-gate"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "keywarden-token",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -810,6 +811,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
+ "keywarden-token",
  "rand 0.8.8",
  "ring",
  "rsa",
@@ -893,6 +895,7 @@ name = "keywarden-secrets-gate"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "keywarden-token",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",

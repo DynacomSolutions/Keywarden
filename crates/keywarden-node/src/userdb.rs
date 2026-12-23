@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use keywarden_token::accept::{
+    classify_accept_error, sleep_interruptible, AcceptBackoff, AcceptErrorClass,
+};
 use listenfd::ListenFd;
 use rustix::event::{poll, PollFd, PollFlags};
 use serde::{Deserialize, Serialize};
@@ -176,16 +179,36 @@ impl UserDbServer {
     pub fn serve(&self) -> Result<(), NodeError> {
         let active_conns = Arc::new(AtomicUsize::new(0));
         let cfg = Arc::new(self.cfg.clone());
-        while !self.shutdown.load(Ordering::Relaxed) {
+        let mut backoff = AcceptBackoff::new();
+        while !self.shutdown.load(Ordering::Acquire) {
             let mut fds = [PollFd::new(&self.listener, PollFlags::IN)];
             match poll(&mut fds, POLL_TIMEOUT_MS) {
                 Ok(0) => continue,
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(NodeError::Protocol(e.to_string())),
+                Err(e) => {
+                    let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
+                    match classify_accept_error(&io_err) {
+                        AcceptErrorClass::Transient => {
+                            let delay = backoff.next_delay();
+                            eprintln!(
+                                "keywarden-node: warning: userdb transient poll error ({io_err}); backing off {}ms",
+                                delay.as_millis()
+                            );
+                            sleep_interruptible(&self.shutdown, delay);
+                            continue;
+                        }
+                        AcceptErrorClass::Fatal => {
+                            eprintln!("keywarden-node: error: userdb fatal poll error: {io_err}");
+                            self.shutdown.store(true, Ordering::Release);
+                            return Err(NodeError::Protocol(io_err.to_string()));
+                        }
+                    }
+                }
             }
             match self.listener.accept() {
                 Ok((stream, _)) => {
+                    backoff.reset();
                     let Some(guard) = ActiveConnGuard::try_acquire(&active_conns, MAX_CONNS) else {
                         drop(stream);
                         continue;
@@ -203,7 +226,21 @@ impl UserDbServer {
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(NodeError::Protocol(e.to_string())),
+                Err(e) => match classify_accept_error(&e) {
+                    AcceptErrorClass::Transient => {
+                        let delay = backoff.next_delay();
+                        eprintln!(
+                            "keywarden-node: warning: userdb transient accept error ({e}); backing off {}ms",
+                            delay.as_millis()
+                        );
+                        sleep_interruptible(&self.shutdown, delay);
+                    }
+                    AcceptErrorClass::Fatal => {
+                        eprintln!("keywarden-node: error: userdb fatal accept error: {e}");
+                        self.shutdown.store(true, Ordering::Release);
+                        return Err(NodeError::Protocol(e.to_string()));
+                    }
+                },
             }
         }
         Ok(())

@@ -1194,23 +1194,21 @@ where
         };
         let cancellation_fut = async {
             if let Some(srv) = cancellation_server {
-                let result = srv.serve(shutdown_rx.clone()).await;
-                if result.is_err() {
-                    ready.store(false, Ordering::Release);
-                    let _ = shutdown_tx.send(true);
-                }
-                result
+                srv.serve(shutdown_rx.clone()).await
             } else {
                 Ok(())
             }
         };
-        let (agent_res, node_res, http_res, shadow_res, cancellation_res) = tokio::join!(
+        let serve_res = supervise_broker_listeners(
+            &ready,
+            &shutdown_tx,
             agent_server.serve(shutdown_rx.clone()),
             node_server.serve(shutdown_rx.clone()),
             http_server.serve(shutdown_rx.clone()),
             shadow_fut,
             cancellation_fut,
-        );
+        )
+        .await;
         let _ = shutdown_tx.send(true);
         let _ = flush_handle.await;
         if tokio::time::timeout(LABEL_SWEEP_SHUTDOWN_GRACE, &mut sweep_handle)
@@ -1221,13 +1219,53 @@ where
             sweep_handle.abort();
         }
 
-        agent_res.map_err(|e| e.to_string())?;
-        node_res.map_err(|e| e.to_string())?;
-        http_res.map_err(|e| e.to_string())?;
-        shadow_res.map_err(|e| e.to_string())?;
-        cancellation_res.map_err(|e| e.to_string())?;
+        serve_res.map_err(|e| e.to_string())?;
         Ok(String::new())
     })
+}
+
+async fn supervise_broker_listeners<FA, FN, FH, FS, FC, E>(
+    ready: &Arc<AtomicBool>,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    agent_fut: FA,
+    node_fut: FN,
+    http_fut: FH,
+    shadow_fut: FS,
+    cancellation_fut: FC,
+) -> Result<(), E>
+where
+    FA: std::future::Future<Output = Result<(), E>>,
+    FN: std::future::Future<Output = Result<(), E>>,
+    FH: std::future::Future<Output = Result<(), E>>,
+    FS: std::future::Future<Output = Result<(), E>>,
+    FC: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let watch_listener = |name: &'static str, res: Result<(), E>| -> Result<(), E> {
+        if let Err(ref err) = res {
+            eprintln!(
+                "keywarden-broker: fatal listener error in {name}: {err}; triggering full shutdown"
+            );
+            ready.store(false, Ordering::Release);
+            let _ = shutdown_tx.send(true);
+        }
+        res
+    };
+
+    let (agent_res, node_res, http_res, shadow_res, cancellation_res) = tokio::join!(
+        async { watch_listener("agent", agent_fut.await) },
+        async { watch_listener("node", node_fut.await) },
+        async { watch_listener("http", http_fut.await) },
+        async { watch_listener("shadow", shadow_fut.await) },
+        async { watch_listener("cancellation", cancellation_fut.await) },
+    );
+
+    agent_res?;
+    node_res?;
+    http_res?;
+    shadow_res?;
+    cancellation_res?;
+    Ok(())
 }
 
 async fn wait_for_shutdown_signal() {
@@ -3218,5 +3256,68 @@ mod tests {
     fn rejects_unknown_role() {
         let err = run(["keywarden", "invalid"].into_iter()).expect_err("unknown role fails");
         assert!(err.contains("unknown role"));
+    }
+
+    #[test]
+    fn broker_supervisor_triggers_full_shutdown_on_any_fatal_listener_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build runtime");
+
+        for failing in ["agent", "node", "http", "shadow", "cancellation"] {
+            rt.block_on(async {
+                let ready = Arc::new(AtomicBool::new(true));
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+                let mk_listener = |name: &'static str| {
+                    let mut rx = shutdown_rx.clone();
+                    async move {
+                        if name == failing {
+                            return Err(format!("{name} fatal accept error: EBADF"));
+                        }
+                        loop {
+                            if *rx.borrow_and_update() {
+                                return Ok(());
+                            }
+                            if rx.changed().await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
+
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    supervise_broker_listeners(
+                        &ready,
+                        &shutdown_tx,
+                        mk_listener("agent"),
+                        mk_listener("node"),
+                        mk_listener("http"),
+                        mk_listener("shadow"),
+                        mk_listener("cancellation"),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("supervisor hung instead of shutting down when {failing} failed")
+                });
+
+                assert!(
+                    !ready.load(Ordering::Acquire),
+                    "ready must flip false when {failing} fails"
+                );
+                assert!(
+                    *shutdown_rx.borrow(),
+                    "shutdown must be broadcast when {failing} fails"
+                );
+                let err = res.expect_err("fatal listener error must propagate");
+                assert!(
+                    err.contains(failing),
+                    "error must identify failing listener {failing}, got: {err}"
+                );
+            });
+        }
     }
 }
