@@ -21,7 +21,7 @@ use crate::attestation::{
 use crate::cert::{parse_ed25519_public_key, validate_principal, CaSigner, CertKeyId};
 use crate::error::{ensure, SignerError as E};
 use crate::metrics::SignerMetrics;
-use crate::state::{grant_map_key, GrantRecord, StateStore};
+use crate::state::{grant_map_key, GrantRecord, StateStore, DEFAULT_PRUNE_MARGIN_SECONDS};
 use crate::targets::StaticTargets;
 
 #[derive(Debug, Clone)]
@@ -478,6 +478,11 @@ impl SignerService {
                 g.tokens.push(raw_token.to_owned());
                 g.serials.push(resp.serial);
             }
+            state.prune(
+                now,
+                self.cfg.token_clock_skew_seconds,
+                DEFAULT_PRUNE_MARGIN_SECONDS,
+            );
             Ok(resp)
         })
     }
@@ -549,6 +554,11 @@ impl SignerService {
             )?;
             g.approval_version = version;
             g.serials.push(resp.serial);
+            state.prune(
+                now,
+                self.cfg.token_clock_skew_seconds,
+                DEFAULT_PRUNE_MARGIN_SECONDS,
+            );
             Ok(resp)
         })
     }
@@ -653,6 +663,11 @@ impl SignerService {
                     &g.approved_nodes,
                 )?;
                 g.serials.push(resp.serial);
+                state.prune(
+                    now,
+                    self.cfg.token_clock_skew_seconds,
+                    DEFAULT_PRUNE_MARGIN_SECONDS,
+                );
                 return Ok(resp);
             }
 
@@ -783,7 +798,13 @@ impl SignerService {
                 E::NodeSetMismatch("outside approved".into()),
             )?;
             let valid_before = delegated_valid_before(now, win_end, req.minutes)?;
-            self.issue_cert(req, user_key, &last_jti, now, valid_before, &approved)
+            let resp = self.issue_cert(req, user_key, &last_jti, now, valid_before, &approved)?;
+            state.prune(
+                now,
+                self.cfg.token_clock_skew_seconds,
+                DEFAULT_PRUNE_MARGIN_SECONDS,
+            );
+            Ok(resp)
         })
     }
 

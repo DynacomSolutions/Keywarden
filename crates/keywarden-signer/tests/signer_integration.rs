@@ -1690,3 +1690,62 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
         SignerError::KeyFingerprintMismatch
     ));
 }
+
+#[test]
+fn signer_prunes_expired_grants_and_nonces_without_permitting_replay() {
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    // 1. Spend a 5-minute grant token at t0.
+    let old_jti = "jti_prune_old_00000001";
+    let old_tok = h.token(TokenKind::Ssh, &["node-a"], 5, old_jti, false);
+    svc.sign(&h.base_req(&["node-a"], Some(5), Some(old_tok.clone())))
+        .expect("initial sign");
+
+    // 2. Advance to t0 + 10m + 30s (exact last second old_tok is verifiable under default 30s skew).
+    // Even if another grant is signed now, old_jti MUST NOT be pruned yet.
+    h.advance(Duration::seconds(
+        keywarden_token::TOKEN_LIFETIME_SECONDS + keywarden_token::DEFAULT_CLOCK_SKEW_SECONDS,
+    ));
+    let mid_jti = "jti_prune_mid_00000002";
+    let mid_tok = h.token(TokenKind::Ssh, &["node-b"], 30, mid_jti, false);
+    svc.sign(&h.base_req(&["node-b"], Some(30), Some(mid_tok)))
+        .expect("second sign at expiry boundary");
+
+    // Replaying old_tok at the exact expiry+skew boundary MUST still fail with DuplicateJti.
+    let replay_err = svc
+        .sign(&h.base_req(&["node-a"], Some(5), Some(old_tok.clone())))
+        .expect_err("replay at expiry+skew boundary must fail");
+    assert!(
+        matches!(replay_err, SignerError::DuplicateJti),
+        "expected DuplicateJti, got {replay_err:?}"
+    );
+
+    // 3. Advance past old_jti's full retention window (and past mid grant's window_end + margin).
+    h.advance(Duration::minutes(40));
+    let new_jti = "jti_prune_new_00000003";
+    let new_tok = h.token(TokenKind::Ssh, &["node-a"], 15, new_jti, false);
+    svc.sign(&h.base_req(&["node-a"], Some(15), Some(new_tok)))
+        .expect("fresh sign triggers pruning");
+
+    // Verify state.json on disk pruned old_jti and mid_jti while keeping new_jti.
+    let state: keywarden_signer::SignerState =
+        serde_json::from_slice(&fs::read(h.state_dir.join("state.json")).expect("read state"))
+            .expect("parse state");
+    assert!(!state.spent_jti.contains_key(old_jti));
+    assert!(!state.spent_jti.contains_key(mid_jti));
+    assert!(state.spent_jti.contains_key(new_jti));
+    assert_eq!(state.grants.len(), 1);
+
+    // Replaying old_tok after its nonce was pruned MUST still be rejected as expired.
+    let expired_err = svc
+        .sign(&h.base_req(&["node-a"], Some(5), Some(old_tok)))
+        .expect_err("pruned token must be rejected as expired");
+    assert!(
+        matches!(
+            expired_err,
+            SignerError::InvalidToken(keywarden_token::TokenError::Expired)
+        ),
+        "expected InvalidToken(Expired), got {expired_err:?}"
+    );
+}

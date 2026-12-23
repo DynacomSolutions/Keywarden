@@ -24,5 +24,8 @@ pub use metrics::SignerMetrics;
 pub use rpc::{HealthzResponse, RpcRequest, RpcResponse, ServerConfig, SignerServer};
 pub use seccomp::apply_af_unix_only_filter;
 pub use service::{SignRequest, SignResponse, SignerConfig, SignerService};
-pub use state::{grant_map_key, GrantRecord, SignerState, StateStore, STATE_SCHEMA_VERSION};
+pub use state::{
+    grant_map_key, GrantRecord, PruneStats, SignerState, StateStore, DEFAULT_PRUNE_MARGIN_SECONDS,
+    STATE_SCHEMA_VERSION,
+};
 pub use targets::{StaticTarget, StaticTargets};
