@@ -3166,3 +3166,454 @@ fn review_poc14_asynchronous_session_stop_is_not_reported_as_failure() {
         "{r:?}; async logind stop must succeed within bounded poll window"
     );
 }
+
+// ===== Re-review regression tests (N1–N4, F1–F5) =====
+
+fn rr_login(cfg: &NodeConfig, u: &str, s: &str, serial: &str, at: u64) {
+    assert!(run_principals(
+        cfg,
+        u,
+        &rev_kid(u, s, at + 1800),
+        serial,
+        at,
+        &TestHomeProvisioner,
+    )
+    .unwrap()
+    .is_some());
+}
+
+struct RrCountKrl {
+    fail: std::cell::Cell<bool>,
+    installed: std::cell::RefCell<BTreeSet<u64>>,
+}
+
+impl KrlRunner for RrCountKrl {
+    fn build_krl(&self, out: &Path, _ca: &Path, s: &BTreeSet<u64>) -> Result<(), NodeError> {
+        fs::write(out, format!("{s:?}")).unwrap();
+        if !self.fail.get() {
+            *self.installed.borrow_mut() = s.clone();
+        }
+        Ok(())
+    }
+
+    fn validate_sshd(&self, _c: &NodeConfig, _p: &Path) -> Result<(), NodeError> {
+        if self.fail.get() {
+            Err(NodeError::Krl("sshd -t failed".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RrSerialMap;
+
+impl keywarden_node::SessionSerialResolver for RrSerialMap {
+    fn resolve_serial(&self, _u: &str, s: &str, _l: Option<u32>) -> Option<u64> {
+        match s {
+            "A" => Some(101),
+            "B" => Some(202),
+            _ => None,
+        }
+    }
+}
+
+fn rr_loginctl_systemd256(tmp: &TempDir, lines: &str) -> std::path::PathBuf {
+    let af = tmp.path().join("active.list");
+    fs::write(&af, lines).unwrap();
+    let p = tmp.path().join("loginctl");
+    write_executable_script(
+        &p,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n list-sessions) cat '{a}';;\n show-session) case \"$2\" in A) echo 5100;; B) echo 5200;; M) echo 5300;; esac;;\n terminate-session) [ \"$2\" = M ] && exit 0; grep -v \"^$2 \" '{a}' > '{a}.n'; mv '{a}.n' '{a}'; grep -q ' user ' '{a}' || : > '{a}';;\nesac\n",
+            a = af.display()
+        ),
+    );
+    p
+}
+
+fn rs_lookup(sock: &Path, cfg: &NodeConfig, n: &str) -> Value {
+    varlink_call(
+        sock,
+        &json!({
+            "method": "io.systemd.UserDatabase.GetUserRecord",
+            "parameters": {"userName": n, "service": cfg.service_name}
+        }),
+    )
+}
+
+fn rs_serve<R>(tmp: &TempDir, cfg: &NodeConfig, f: impl FnOnce(&Path) -> R) -> R {
+    let sock = tmp.path().join("rs.sock");
+    let srv = UserDbServer::bind(cfg.clone(), &sock).unwrap();
+    let sd = srv.shutdown_handle();
+    let h = thread::spawn(move || srv.serve().unwrap());
+    let r = f(&sock);
+    sd.store(true, Ordering::Relaxed);
+    h.join().unwrap();
+    r
+}
+
+#[test]
+fn rereview_n1_spooled_serial_reaches_krl_after_one_failed_build() {
+    let (_t, cfg) = rev_setup();
+    let krl = RrCountKrl {
+        fail: false.into(),
+        installed: Default::default(),
+    };
+    let rt = idle_session_runtime();
+    let empty = FeedBroker {
+        entries: vec![],
+        incomplete: false,
+    };
+    sync_revocations_once_at(&cfg, &empty, &krl, &rt, REV_T).unwrap();
+
+    struct Spool(Vec<(u64, Option<u64>, Option<String>)>);
+    impl keywarden_node::BrokerClient for Spool {
+        fn list_revocations(
+            &self,
+            _after: u64,
+            _node: Option<&str>,
+        ) -> Result<keywarden_node::RevocationFeed, NodeError> {
+            Ok(keywarden_node::RevocationFeed {
+                entries: self
+                    .0
+                    .iter()
+                    .map(|e| RevocationEntry {
+                        id: e.0,
+                        serial: e.1,
+                        user: e.2.clone(),
+                        tombstone_id: None,
+                    })
+                    .collect(),
+                incomplete: false,
+            })
+        }
+        fn submit_attestation(&self, _token: &str) -> Result<(), NodeError> {
+            Ok(())
+        }
+    }
+    let b = Spool(vec![(0, Some(101), None)]);
+    krl.fail.set(true);
+    assert!(sync_revocations_once_at(&cfg, &b, &krl, &rt, REV_T + 60).is_err());
+    let st_dirty = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(
+        st_dirty.krl_dirty,
+        "krl_dirty must remain true after a failed KRL build"
+    );
+
+    krl.fail.set(false);
+    for i in 2..5 {
+        sync_revocations_once_at(&cfg, &b, &krl, &rt, REV_T + i * 60).unwrap();
+    }
+    let st = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(
+        !st.krl_dirty,
+        "krl_dirty must clear once KRL build succeeds"
+    );
+    assert!(
+        krl.installed.borrow().contains(&101),
+        "spooled serial 101 must reach the installed KRL on recovery"
+    );
+}
+
+#[test]
+fn rereview_n2_session_opening_just_after_drain_is_ended_on_later_tick() {
+    let (_t, cfg) = rev_setup();
+    let rt = idle_session_runtime();
+    // sshd passed the old KRL and ran principals; PAM/logind registers the session a moment later.
+    let krl = FnKrl(|| {
+        rr_login(&cfg, REV_U, "a", "101", REV_T);
+        Ok(())
+    });
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    sync_revocations_once_at(&cfg, &b, &krl, &rt, REV_T).unwrap();
+    let st_after_first = read_revocation_state(&cfg.state_dir).unwrap();
+    assert_eq!(
+        st_after_first.last_revocation_id, 1,
+        "cursor should advance when no live session exists yet"
+    );
+
+    let mut s = rev_sess("A", REV_U);
+    s.serial = Some(101);
+    rt.active.lock().unwrap().insert(REV_U.into(), vec![s]);
+    for i in 1..6 {
+        sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + i * 60).unwrap();
+    }
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "shell linked to revoked serial 101 must be terminated on a subsequent tick"
+    );
+}
+
+#[test]
+fn rereview_n3_one_corrupt_record_does_not_stop_expiry_or_unrelated_logins() {
+    let (_t, cfg) = rev_setup();
+    rr_login(&cfg, REV_U, "a", "1", REV_T);
+    rr_login(&cfg, REV_V, "a", "2", REV_T);
+    fs::write(cfg.user_record_path(REV_V), b"{ truncated").unwrap();
+
+    let rt = rev_rt_with(vec![rev_sess("A", REV_U)]);
+    let reap_res = run_reap(&cfg, REV_T + 1900, &rt);
+    assert!(
+        reap_res.is_err(),
+        "reap must still report the corrupt user record error"
+    );
+    assert!(
+        cfg.textfile_dir.join("agent_ssh.prom").exists(),
+        "reap must still write Prometheus metrics despite one corrupt record"
+    );
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "expired shell of unrelated user must still be terminated"
+    );
+
+    let third = run_principals(
+        &cfg,
+        "agent-1111111111",
+        &rev_kid("agent-1111111111", "a", REV_T + 3000),
+        "3",
+        REV_T + 1900,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    assert_eq!(
+        third.as_deref(),
+        Some("agent-1111111111"),
+        "unrelated user login must succeed despite a corrupt record for another user"
+    );
+}
+
+#[test]
+fn rereview_n4_manager_session_does_not_block_serial_scoped_revoke() {
+    let (tmp, cfg) = rev_setup();
+    rr_login(&cfg, REV_U, "a", "101", REV_T);
+    rr_login(&cfg, REV_U, "b", "202", REV_T + 1);
+    let lc = rr_loginctl_systemd256(
+        &tmp,
+        &format!(
+            "A 100001 {REV_U} - 5100 user - no -\nB 100001 {REV_U} - 5200 user - no -\nM 100001 {REV_U} - 5300 manager - no -\n"
+        ),
+    );
+    let rt = CommandSessionRuntime::with_serial_resolver(&lc, Arc::new(RrSerialMap));
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    let mut last = Ok(());
+    for i in 1..4 {
+        last =
+            sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + i * 60).map(|_| ());
+    }
+    let st = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(
+        last.is_ok() && st.pending_terminations.is_empty(),
+        "A is gone, B is valid, M is manager-class; node must stay healthy: {last:?} pending={:?}",
+        st.pending_terminations
+    );
+    let active_list = fs::read_to_string(tmp.path().join("active.list")).unwrap();
+    assert!(
+        !active_list.contains("A "),
+        "revoked session A must be terminated"
+    );
+    assert!(
+        active_list.contains("B "),
+        "valid session B must remain active"
+    );
+}
+
+#[test]
+fn rereview_n4_single_session_revoke_is_healthy_while_manager_lingers() {
+    let (tmp, cfg) = rev_setup();
+    rr_login(&cfg, REV_U, "a", "101", REV_T);
+    let af = tmp.path().join("active.list");
+    fs::write(
+        &af,
+        format!("A 100001 {REV_U} - 5100 user - no -\nM 100001 {REV_U} - 5300 manager - no -\n"),
+    )
+    .unwrap();
+    let p = tmp.path().join("loginctl");
+    write_executable_script(
+        &p,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n list-sessions) cat '{a}';;\n terminate-session) [ \"$2\" = M ] && exit 0; grep -v \"^$2 \" '{a}' > '{a}.n'; mv '{a}.n' '{a}';;\nesac\n",
+            a = af.display()
+        ),
+    );
+    let rt = CommandSessionRuntime::with_serial_resolver(&p, Arc::new(RrSerialMap));
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    let r = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 1);
+    assert!(r.is_ok(), "{r:?}");
+}
+
+#[test]
+fn rereview_f1_revoke_drained_while_broker_down_is_not_replayed() {
+    struct Flaky {
+        down: std::cell::Cell<bool>,
+        inner: FeedBroker,
+    }
+    impl keywarden_node::BrokerClient for Flaky {
+        fn list_revocations(
+            &self,
+            after: u64,
+            node: Option<&str>,
+        ) -> Result<keywarden_node::RevocationFeed, NodeError> {
+            if self.down.get() {
+                return Err(NodeError::Broker("down".into()));
+            }
+            self.inner.list_revocations(after, node)
+        }
+        fn submit_attestation(&self, _token: &str) -> Result<(), NodeError> {
+            Ok(())
+        }
+    }
+
+    let (_t, cfg) = rev_setup();
+    let b = Flaky {
+        down: true.into(),
+        inner: FeedBroker {
+            entries: vec![(1, None, Some(REV_U.into()))],
+            incomplete: false,
+        },
+    };
+    let mut st = RevocationState::default();
+    st.pending_terminations.insert(PendingTermination {
+        user: REV_U.into(),
+        serial: None,
+        revocation_id: 1,
+    });
+    write_revocation_state(&cfg.state_dir, &st).unwrap();
+    let rt = rev_rt_with(vec![rev_sess("OLD", REV_U)]);
+    let _ = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T);
+    assert!(rev_ids(&rt, REV_U).is_empty());
+
+    rr_login(&cfg, REV_U, "new", "777", REV_T + 30);
+    rt.active
+        .lock()
+        .unwrap()
+        .insert(REV_U.into(), vec![rev_sess("NEW", REV_U)]);
+    b.down.set(false);
+    sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 60).unwrap();
+    assert_eq!(
+        rev_ids(&rt, REV_U),
+        vec!["NEW"],
+        "new valid session must not be killed by an already applied revoke"
+    );
+}
+
+#[test]
+fn rereview_f2_session_that_ended_naturally_is_not_a_failure() {
+    let (tmp, cfg) = rev_setup();
+    let d = tmp.path().display().to_string();
+    fs::write(tmp.path().join("up"), "").unwrap();
+    let s = tmp.path().join("loginctl");
+    write_executable_script(
+        &s,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in list-sessions) [ -f {d}/up ] && echo 's1 1 {REV_U}'; exit 0;; show-session) exit 1;; terminate-session) rm -f {d}/up; echo \"No session 's1' known\" >&2; exit 1;; esac\n"
+        ),
+    );
+    rr_login(&cfg, REV_U, "a", "101", REV_T);
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    let r = sync_revocations_once_at(
+        &cfg,
+        &b,
+        &FnKrl(|| Ok(())),
+        &CommandSessionRuntime::new(&s),
+        REV_T,
+    );
+    assert!(r.is_ok(), "{r:?}");
+}
+
+#[test]
+fn rereview_f3_login_sessions_deduplicated_by_serial() {
+    let (_t, cfg) = rev_setup();
+    for i in 0..50 {
+        rr_login(&cfg, REV_U, "a", "101", REV_T + i);
+    }
+    let rec = read_user_record(&cfg, REV_U).unwrap().unwrap();
+    assert_eq!(
+        rec.login_sessions.len(),
+        1,
+        "50 principals calls for the same serial must deduplicate to 1 entry"
+    );
+    assert_eq!(rec.login_sessions[0].login_at, REV_T + 49);
+}
+
+#[test]
+fn rereview_f4_unreadable_home_root_fails_closed_and_preserves_retained_uid() {
+    let (tmp, mut cfg) = rev_setup();
+    cfg.uid_range = 1;
+    rr_login(&cfg, REV_U, "a", "1", REV_T);
+    let old = read_user_record(&cfg, REV_U).unwrap().unwrap().uid;
+    assert_eq!(
+        run_reap(&cfg, REV_T + 1800 + 3600, &idle_session_runtime())
+            .unwrap()
+            .pruned_records,
+        1
+    );
+
+    // ProtectHome=yes / hidden home root: userdb must NOT prune uid_map or hand out `old`.
+    let mut hidden = cfg.clone();
+    hidden.home_root = tmp.path().join("hidden-by-ProtectHome");
+    let r = rs_serve(&tmp, &hidden, |s| rs_lookup(s, &hidden, REV_V));
+    assert_ne!(
+        r["parameters"]["record"]["uid"].as_u64(),
+        Some(u64::from(old)),
+        "uid of a retained home must not be given to another agent"
+    );
+
+    // Unreadable / non-directory home_root must fail closed in `scan_home_dir_uids`.
+    let not_a_dir = tmp.path().join("not-a-dir");
+    fs::write(&not_a_dir, b"x").unwrap();
+    let mut broken = cfg.clone();
+    broken.home_root = not_a_dir;
+    assert!(
+        keywarden_node::scan_home_dir_uids(&broken, REV_V).is_err(),
+        "scan_home_dir_uids must fail closed on non-NotFound I/O errors"
+    );
+}
+
+#[test]
+fn rereview_f5_userdb_readonly_known_user_and_zero_state_for_unknown_names() {
+    let (tmp, cfg) = rev_setup();
+    rr_login(&cfg, REV_U, "a", "101", REV_T);
+    fs::set_permissions(
+        cfg.state_dir.join(".lock"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let r = rs_serve(&tmp, &cfg, |s| rs_lookup(s, &cfg, REV_U));
+    fs::set_permissions(
+        cfg.state_dir.join(".lock"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(
+        r.get("error").is_none(),
+        "known user must be resolvable without write access to state: {r}"
+    );
+
+    // Unknown-name lookups must not persist unbounded entries to uid_map.json.
+    let (tmp2, cfg2) = rev_setup();
+    rs_serve(&tmp2, &cfg2, |s| {
+        for i in 0..50 {
+            let resp = rs_lookup(s, &cfg2, &format!("agent-{i:010x}"));
+            assert!(resp.get("error").is_none(), "lookup failed: {resp}");
+        }
+    });
+    assert!(
+        keywarden_node::read_uid_map(&cfg2.state_dir)
+            .unwrap()
+            .is_empty(),
+        "unknown-name userdb lookups must not persist reservations to uid_map.json"
+    );
+}

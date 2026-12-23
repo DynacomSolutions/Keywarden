@@ -122,6 +122,9 @@ pub struct RevocationState {
     /// Whether the most recent revocation sync was incomplete or failed (F-11).
     #[serde(default)]
     pub last_sync_incomplete: bool,
+    /// True when `revoked_serials` has changes not yet installed into the node KRL (N1).
+    #[serde(default)]
+    pub krl_dirty: bool,
 }
 
 /// Persistent UID reservation entry stored in `<stateDir>/uid_map.json` (B5, M4).
@@ -303,20 +306,36 @@ pub fn write_uid_map(
 
 /// Scans `cfg.home_root` for existing home directories whose on-disk owner UID lies within the
 /// configured agent UID range, returning `(all_other_uids, owner_uid_for_target_user)`.
-fn scan_home_dir_uids(cfg: &NodeConfig, target_user: &str) -> (BTreeSet<u32>, Option<u32>) {
+///
+/// Fails closed on any I/O error other than `NotFound` so an unreadable home root never causes
+/// UID collisions (F4).
+pub fn scan_home_dir_uids(
+    cfg: &NodeConfig,
+    target_user: &str,
+) -> Result<(BTreeSet<u32>, Option<u32>), NodeError> {
     let uid_end = cfg.uid_base.saturating_add(cfg.uid_range);
     let mut other_uids = BTreeSet::new();
     let mut target_uid = None;
-    let Ok(entries) = fs::read_dir(&cfg.home_root) else {
-        return (other_uids, target_uid);
+    let entries = match fs::read_dir(&cfg.home_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((other_uids, target_uid)),
+        Err(e) => {
+            return Err(sio(format!(
+                "failed to read home root {}: {e}",
+                cfg.home_root.display()
+            )));
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(sio)?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(sio(e)),
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
@@ -330,7 +349,7 @@ fn scan_home_dir_uids(cfg: &NodeConfig, target_user: &str) -> (BTreeSet<u32>, Op
             }
         }
     }
-    (other_uids, target_uid)
+    Ok((other_uids, target_uid))
 }
 
 /// Allocates and durably reserves a collision-free UID for `user` under `<stateDir>/.lock`
@@ -355,20 +374,26 @@ pub fn allocate_and_reserve_uid_locked(
     let active_record_users: BTreeSet<&str> =
         existing_records.iter().map(|r| r.user.as_str()).collect();
 
-    // Prune reservations that have no user record, no home directory on disk, and exceeded TTL.
-    let stale_users: Vec<String> = uid_map
-        .iter()
-        .filter(|(u, res)| {
-            u.as_str() != user
-                && !active_record_users.contains(u.as_str())
-                && fs::symlink_metadata(cfg.home_dir_for(u)).is_err()
-                && now.saturating_sub(res.reserved_at) >= UID_RESERVATION_TTL_SECONDS
-        })
-        .map(|(u, _)| u.clone())
-        .collect();
-    for stale in stale_users {
-        uid_map.remove(&stale);
-        map_dirty = true;
+    // Only prune stale reservations when `home_root` is actually present and readable, and
+    // confirm `NotFound` specifically before dropping a reservation (B5, F4).
+    if cfg.home_root.is_dir() {
+        let stale_users: Vec<String> = uid_map
+            .iter()
+            .filter(|(u, res)| {
+                u.as_str() != user
+                    && !active_record_users.contains(u.as_str())
+                    && matches!(
+                        fs::symlink_metadata(cfg.home_dir_for(u)),
+                        Err(e) if e.kind() == ErrorKind::NotFound
+                    )
+                    && now.saturating_sub(res.reserved_at) >= UID_RESERVATION_TTL_SECONDS
+            })
+            .map(|(u, _)| u.clone())
+            .collect();
+        for stale in stale_users {
+            uid_map.remove(&stale);
+            map_dirty = true;
+        }
     }
 
     // 1. Existing UserRecord always keeps its in-range UID (migration-safe).
@@ -391,7 +416,7 @@ pub fn allocate_and_reserve_uid_locked(
         }
     }
 
-    let (home_other_uids, home_target_uid) = scan_home_dir_uids(cfg, user);
+    let (home_other_uids, home_target_uid) = scan_home_dir_uids(cfg, user)?;
 
     let mut used = host_uids.clone();
     used.extend(home_other_uids);
@@ -619,6 +644,62 @@ pub fn list_user_records(cfg: &NodeConfig) -> Result<Vec<UserRecord>, NodeError>
     }
     out.sort_by(|a, b| a.user.cmp(&b.user));
     Ok(out)
+}
+
+/// Lists all readable user records in `<stateDir>/users/*.json`, collecting per-file read/parse
+/// errors instead of aborting so one corrupt record cannot block unrelated logins or reaping (N3).
+pub fn list_user_records_lenient(
+    cfg: &NodeConfig,
+) -> Result<(Vec<UserRecord>, Vec<String>), NodeError> {
+    let dir = cfg.users_dir();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(sio(e)),
+    };
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("failed to read users dir entry: {e}"));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                errors.push(format!(
+                    "failed to read user record {}: {e}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        match serde_json::from_slice::<UserRecord>(&bytes) {
+            Ok(record) => out.push(record),
+            Err(e) => {
+                errors.push(format!(
+                    "failed to parse user record {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.user.cmp(&b.user));
+    Ok((out, errors))
 }
 
 /// Reads `<stateDir>/revocations.json`, returning defaults when absent.

@@ -1,5 +1,6 @@
 //! Systemd Varlink `io.systemd.UserDatabase` server (`keywarden node userdb`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -7,8 +8,8 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use listenfd::ListenFd;
 use rustix::event::{poll, PollFd, PollFlags};
@@ -17,11 +18,17 @@ use serde_json::{json, Value};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{is_valid_user, read_passwd_uids};
+use crate::identity::{is_valid_user, read_passwd_uids, uid_for};
 use crate::state::{
-    allocate_and_reserve_uid_locked, list_user_records, read_uid_map, read_user_record, with_lock,
-    UserRecord,
+    list_user_records_lenient, read_uid_map, read_user_record, scan_home_dir_uids, UserRecord,
 };
+
+/// Maximum ephemeral in-memory UID assignments held by `userdb` for concurrent first logins
+/// before `principals` persists them (M4, F5). Never written to disk.
+const MAX_EPHEMERAL_UID_CACHE: usize = 4096;
+
+/// TTL for ephemeral in-memory UID assignments in `userdb` (seconds).
+const EPHEMERAL_UID_TTL: Duration = Duration::from_secs(60);
 
 /// Maximum Varlink message size in bytes (64 KiB).
 pub const MAX_VARLINK_MESSAGE_BYTES: usize = 64 * 1024;
@@ -99,6 +106,7 @@ pub struct UserDbServer {
     listener: UnixListener,
     cfg: NodeConfig,
     shutdown: Arc<AtomicBool>,
+    ephemeral_uids: Arc<Mutex<BTreeMap<String, (u32, Instant)>>>,
 }
 
 impl UserDbServer {
@@ -136,6 +144,7 @@ impl UserDbServer {
             listener,
             cfg,
             shutdown: Arc::new(AtomicBool::new(false)),
+            ephemeral_uids: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -166,6 +175,7 @@ impl UserDbServer {
             listener,
             cfg,
             shutdown: Arc::new(AtomicBool::new(false)),
+            ephemeral_uids: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -179,6 +189,7 @@ impl UserDbServer {
     pub fn serve(&self) -> Result<(), NodeError> {
         let active_conns = Arc::new(AtomicUsize::new(0));
         let cfg = Arc::new(self.cfg.clone());
+        let ephemeral_uids = Arc::clone(&self.ephemeral_uids);
         while !self.shutdown.load(Ordering::Relaxed) {
             let mut fds = [PollFd::new(&self.listener, PollFlags::IN)];
             match poll(&mut fds, POLL_TIMEOUT_MS) {
@@ -194,11 +205,12 @@ impl UserDbServer {
                         continue;
                     };
                     let cfg_clone = Arc::clone(&cfg);
+                    let cache_clone = Arc::clone(&ephemeral_uids);
                     let spawn_res = std::thread::Builder::new()
                         .name("keywarden-userdb-conn".to_owned())
                         .spawn(move || {
                             let _guard = guard;
-                            let _ = handle_connection(stream, &cfg_clone);
+                            let _ = handle_connection_with_cache(stream, &cfg_clone, &cache_clone);
                         });
                     if let Err(err) = spawn_res {
                         eprintln!("keywarden-node: failed to spawn userdb worker: {err}");
@@ -215,6 +227,15 @@ impl UserDbServer {
 
 /// Handles a single Varlink Unix stream connection using NUL-delimited JSON frames.
 pub fn handle_connection(stream: UnixStream, cfg: &NodeConfig) -> Result<(), NodeError> {
+    let cache = Mutex::new(BTreeMap::new());
+    handle_connection_with_cache(stream, cfg, &cache)
+}
+
+fn handle_connection_with_cache(
+    stream: UnixStream,
+    cfg: &NodeConfig,
+    ephemeral_uids: &Mutex<BTreeMap<String, (u32, Instant)>>,
+) -> Result<(), NodeError> {
     let deadline = Instant::now() + VARLINK_CONN_LIFETIME;
     stream
         .set_nonblocking(false)
@@ -256,7 +277,7 @@ pub fn handle_connection(stream: UnixStream, cfg: &NodeConfig) -> Result<(), Nod
                 break;
             }
         };
-        let resp = dispatch_request(&req, cfg);
+        let resp = dispatch_request(&req, cfg, ephemeral_uids);
         if !req.oneway {
             write_varlink_frame(&mut writer, &resp)?;
         }
@@ -295,9 +316,15 @@ fn write_varlink_frame<W: Write>(writer: &mut W, value: &Value) -> Result<(), No
     Ok(())
 }
 
-fn dispatch_request(req: &VarlinkRequest, cfg: &NodeConfig) -> Value {
+fn dispatch_request(
+    req: &VarlinkRequest,
+    cfg: &NodeConfig,
+    ephemeral_uids: &Mutex<BTreeMap<String, (u32, Instant)>>,
+) -> Value {
     match req.method.as_str() {
-        "io.systemd.UserDatabase.GetUserRecord" => handle_get_user_record(&req.parameters, cfg),
+        "io.systemd.UserDatabase.GetUserRecord" => {
+            handle_get_user_record(&req.parameters, cfg, ephemeral_uids)
+        }
         "io.systemd.UserDatabase.GetGroupRecord" | "io.systemd.UserDatabase.GetMemberships" => {
             if let Err(resp) = check_service(&req.parameters, cfg) {
                 return resp;
@@ -323,7 +350,11 @@ fn check_service(params: &Value, cfg: &NodeConfig) -> Result<(), Value> {
     Ok(())
 }
 
-fn handle_get_user_record(params: &Value, cfg: &NodeConfig) -> Value {
+fn handle_get_user_record(
+    params: &Value,
+    cfg: &NodeConfig,
+    ephemeral_uids: &Mutex<BTreeMap<String, (u32, Instant)>>,
+) -> Value {
     if let Err(resp) = check_service(params, cfg) {
         return resp;
     }
@@ -338,39 +369,106 @@ fn handle_get_user_record(params: &Value, cfg: &NodeConfig) -> Value {
         if !is_valid_user(name) {
             return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let lock_path = cfg.state_dir.join(".lock");
-        let resolved = with_lock(&lock_path, || {
-            let stored = read_user_record(cfg, name)?;
-            let uid = match stored.as_ref() {
-                Some(rec) => rec.uid,
-                None => {
-                    let records = list_user_records(cfg)?;
-                    let host_uids = read_passwd_uids(&cfg.passwd_file)?;
-                    allocate_and_reserve_uid_locked(cfg, name, now, &records, &host_uids)?
-                }
-            };
-            Ok((uid, stored))
-        });
-        let (uid, stored) = match resolved {
-            Ok(pair) => pair,
+
+        // Fast read-only path: known users in `users/<name>.json` or `uid_map.json` never need
+        // write access to state or `.lock` (F5).
+        let stored = match read_user_record(cfg, name) {
+            Ok(rec) => rec,
             Err(_) => {
                 return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
             }
         };
+        if let Some(rec) = stored.as_ref() {
+            if req_uid.is_some_and(|expected| expected != rec.uid) {
+                return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+            }
+            return user_record_reply(name, rec.uid, Some(rec), cfg);
+        }
+
+        let uid_map = match read_uid_map(&cfg.state_dir) {
+            Ok(map) => map,
+            Err(_) => {
+                return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+            }
+        };
+        if let Some(res) = uid_map.get(name) {
+            if req_uid.is_some_and(|expected| expected != res.uid) {
+                return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+            }
+            return user_record_reply(name, res.uid, None, cfg);
+        }
+
+        // Unknown user: compute a collision-free UID read-only without mutating `uid_map.json`
+        // (F4, F5), while holding a bounded in-memory reservation so concurrent first logins
+        // with the same hash still receive distinct UIDs (M4).
+        let Ok((records, _)) = list_user_records_lenient(cfg) else {
+            return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+        };
+        let Ok(host_uids) = read_passwd_uids(&cfg.passwd_file) else {
+            return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+        };
+        let Ok((home_other_uids, home_target_uid)) = scan_home_dir_uids(cfg, name) else {
+            return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+        };
+
+        let mut used: BTreeSet<u32> = host_uids;
+        used.extend(home_other_uids);
+        for rec in &records {
+            used.insert(rec.uid);
+        }
+        // Respect EVERY retained entry in `uid_map.json` (never prune from `userdb`, F4).
+        for res in uid_map.values() {
+            used.insert(res.uid);
+        }
+
+        let uid = {
+            let Ok(mut cache) = ephemeral_uids.lock() else {
+                return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+            };
+            let now_inst = Instant::now();
+            cache.retain(|_, (_, ts)| now_inst.saturating_duration_since(*ts) < EPHEMERAL_UID_TTL);
+
+            if let Some(&(cached_uid, _)) = cache.get(name) {
+                if !used.contains(&cached_uid) {
+                    cached_uid
+                } else {
+                    cache.remove(name);
+                    match probe_free_uid(name, cfg, home_target_uid, &used, &cache) {
+                        Some(u) => {
+                            insert_ephemeral(&mut cache, name, u, now_inst);
+                            u
+                        }
+                        None => {
+                            return varlink_error(
+                                "io.systemd.UserDatabase.NoRecordFound",
+                                json!({}),
+                            );
+                        }
+                    }
+                }
+            } else {
+                match probe_free_uid(name, cfg, home_target_uid, &used, &cache) {
+                    Some(u) => {
+                        insert_ephemeral(&mut cache, name, u, now_inst);
+                        u
+                    }
+                    None => {
+                        return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
+                    }
+                }
+            }
+        };
+
         if let Some(expected_uid) = req_uid {
             if expected_uid != uid {
                 return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
             }
         }
-        return user_record_reply(name, uid, stored.as_ref(), cfg);
+        return user_record_reply(name, uid, None, cfg);
     }
 
     if let Some(uid) = req_uid {
-        if let Ok(records) = list_user_records(cfg) {
+        if let Ok((records, _)) = list_user_records_lenient(cfg) {
             for rec in records {
                 if is_valid_user(&rec.user) && rec.uid == uid {
                     return user_record_reply(&rec.user, uid, Some(&rec), cfg);
@@ -387,6 +485,46 @@ fn handle_get_user_record(params: &Value, cfg: &NodeConfig) -> Value {
     }
 
     varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}))
+}
+
+fn probe_free_uid(
+    name: &str,
+    cfg: &NodeConfig,
+    home_target_uid: Option<u32>,
+    used: &BTreeSet<u32>,
+    cache: &BTreeMap<String, (u32, Instant)>,
+) -> Option<u32> {
+    let mut all_used = used.clone();
+    for (other, &(u, _)) in cache {
+        if other != name {
+            all_used.insert(u);
+        }
+    }
+    if let Some(owner) = home_target_uid {
+        if !all_used.contains(&owner) {
+            return Some(owner);
+        }
+    }
+    let base_offset = uid_for(name, cfg) - cfg.uid_base;
+    for step in 0..cfg.uid_range {
+        let candidate = cfg.uid_base + ((base_offset + step) % cfg.uid_range);
+        if candidate > 0 && !all_used.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn insert_ephemeral(
+    cache: &mut BTreeMap<String, (u32, Instant)>,
+    name: &str,
+    uid: u32,
+    now: Instant,
+) {
+    if cache.len() >= MAX_EPHEMERAL_UID_CACHE {
+        cache.clear();
+    }
+    cache.insert(name.to_owned(), (uid, now));
 }
 
 fn user_record_reply(user: &str, uid: u32, stored: Option<&UserRecord>, cfg: &NodeConfig) -> Value {

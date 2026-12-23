@@ -17,7 +17,7 @@ use crate::config::NodeConfig;
 use crate::error::NodeError;
 use crate::identity::{is_valid_allocated_uid, is_valid_user, read_passwd_uids};
 use crate::state::{
-    atomic_write, bump_counter, list_user_records, read_attestation_state, read_counters,
+    atomic_write, bump_counter, list_user_records_lenient, read_attestation_state, read_counters,
     read_revocation_state, remove_user_record_if_expired, CounterKind, Counters,
 };
 
@@ -228,6 +228,15 @@ impl CommandSessionRuntime {
         Self::new("loginctl")
     }
 
+    /// Creates a runtime backed by the system `loginctl` and the configured `sshd` systemd unit.
+    #[must_use]
+    pub fn system_for_unit(sshd_unit: impl Into<String>) -> Self {
+        Self::with_serial_resolver(
+            "loginctl",
+            Arc::new(JournalSessionSerialResolver::new("journalctl", sshd_unit)),
+        )
+    }
+
     fn read_session_leader_pid(&self, session_id: &str) -> Option<u32> {
         let output = Command::new(&self.loginctl_bin)
             .args(["show-session", session_id, "-p", "Leader", "--value"])
@@ -242,6 +251,25 @@ impl CommandSessionRuntime {
             .ok()
             .filter(|&pid| pid > 1)
     }
+
+    fn read_session_class(&self, session_id: &str) -> Option<String> {
+        let output = Command::new(&self.loginctl_bin)
+            .args(["show-session", session_id, "-p", "Class", "--value"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let class = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!class.is_empty()).then_some(class)
+    }
+}
+
+/// Returns true for systemd 256+ user-manager sessions (`manager`, `manager-early`) that are not
+/// interactive SSH login sessions and must be ignored when choosing termination targets or
+/// verifying session exit (N4).
+fn is_ignored_session_class(class: &str) -> bool {
+    matches!(class, "manager" | "manager-early")
 }
 
 /// Production runtime using `loginctl`, `/proc` + `kill_process`, and `journalctl`.
@@ -278,8 +306,24 @@ impl SessionRuntime for CommandSessionRuntime {
             let Ok(uid) = uid_str.parse::<u32>() else {
                 continue;
             };
+            let _seat = cols.next();
+            let leader_col = cols.next();
+            let class_col = cols.next();
             if is_valid_user(user) {
-                let leader_pid = self.read_session_leader_pid(session_id);
+                if let Some(cls) = class_col {
+                    if is_ignored_session_class(cls) {
+                        continue;
+                    }
+                } else if let Some(cls) = self.read_session_class(session_id) {
+                    if is_ignored_session_class(&cls) {
+                        continue;
+                    }
+                }
+                let leader_pid = self.read_session_leader_pid(session_id).or_else(|| {
+                    leader_col
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|&p| p > 1)
+                });
                 let serial = self
                     .serial_resolver
                     .resolve_serial(user, session_id, leader_pid);
@@ -315,6 +359,16 @@ impl SessionRuntime for CommandSessionRuntime {
                 ))
             })?;
         if !output.status.success() {
+            // If the session already exited naturally between `list-sessions` and
+            // `terminate-session`, treat it as terminated instead of failing the tick (F2).
+            if let Ok(active) = self.list_active_sessions() {
+                let still_present = active
+                    .get(user)
+                    .is_some_and(|list| list.iter().any(|s| s.session_id == session_id));
+                if !still_present {
+                    return Ok(());
+                }
+            }
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(NodeError::Command(format!(
                 "loginctl terminate-session {session_id} exited with {}: {}",
@@ -605,13 +659,14 @@ pub fn is_accepted_agent_login_line(line: &str) -> bool {
     is_valid_user(user)
 }
 
-/// Executes `keywarden node reap` using the system clock and [`SystemSessionRuntime`].
+/// Executes `keywarden node reap` using the system clock and [`CommandSessionRuntime`].
 pub fn run_reap_live(cfg: &NodeConfig) -> Result<ReapSummary, NodeError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    run_reap(cfg, now, &SystemSessionRuntime)
+    let runtime = CommandSessionRuntime::system_for_unit(&cfg.sshd_unit);
+    run_reap(cfg, now, &runtime)
 }
 
 /// Executes one reap and metrics collection pass.
@@ -620,7 +675,7 @@ pub fn run_reap(
     now: u64,
     runtime: &dyn SessionRuntime,
 ) -> Result<ReapSummary, NodeError> {
-    let records = list_user_records(cfg)?;
+    let (records, record_errors) = list_user_records_lenient(cfg)?;
     let active_by_user = runtime.list_active_sessions()?;
     let rev_state = read_revocation_state(&cfg.state_dir)?;
     let host_uids = read_passwd_uids(&cfg.passwd_file)?;
@@ -645,6 +700,10 @@ pub fn run_reap(
     let mut leftovers_killed = 0u64;
     let mut pruned_records = 0u64;
     let mut reap_errors: Vec<String> = Vec::new();
+    for err in record_errors {
+        eprintln!("keywarden-node: reap skipping unreadable user record: {err}");
+        reap_errors.push(err);
+    }
 
     let empty_host_uids = BTreeSet::new();
     for rec in &records {
@@ -762,6 +821,7 @@ pub fn run_reap(
     };
     let sync_healthy = u64::from(
         !rev_state.last_sync_incomplete
+            && !rev_state.krl_dirty
             && rev_state.pending_terminations.is_empty()
             && rev_state.last_sync_ok_timestamp > 0
             && now.saturating_sub(rev_state.last_sync_ok_timestamp)

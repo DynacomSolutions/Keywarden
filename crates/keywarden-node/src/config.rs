@@ -64,6 +64,11 @@ pub struct NodeConfig {
     /// Path to the host passwd file checked during collision-free UID allocation (F-12).
     #[serde(default = "default_passwd_file")]
     pub passwd_file: PathBuf,
+    /// Grace window in seconds matching `sshd` `LoginGraceTime` during which a recent login with
+    /// a revoked serial continues to be re-checked on subsequent ticks if no OS session was
+    /// registered yet (N2).
+    #[serde(default = "default_login_grace_seconds")]
+    pub login_grace_seconds: u64,
 }
 
 fn default_group() -> String {
@@ -146,6 +151,10 @@ fn default_passwd_file() -> PathBuf {
     PathBuf::from("/etc/passwd")
 }
 
+const fn default_login_grace_seconds() -> u64 {
+    120
+}
+
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
@@ -170,6 +179,7 @@ impl Default for NodeConfig {
             max_revocation_sync_age_seconds: default_max_revocation_sync_age_seconds(),
             user_record_retention_seconds: default_user_record_retention_seconds(),
             passwd_file: default_passwd_file(),
+            login_grace_seconds: default_login_grace_seconds(),
         }
     }
 }

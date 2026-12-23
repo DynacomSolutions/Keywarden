@@ -42,11 +42,12 @@ pub use state::{
     allocate_and_reserve_uid_locked, atomic_write, bind_os_session_serial, bump_counter,
     cleanup_stale_state_tmp_files, cleanup_stale_state_tmp_files_older_than,
     cleanup_stale_tmp_files, cleanup_stale_tmp_files_older_than, list_user_records,
-    read_attestation_state, read_counters, read_revocation_state, read_uid_map, read_user_record,
-    remove_user_record_if_expired, with_lock, write_attestation_state, write_revocation_state,
-    write_uid_map, write_user_record, AttestationState, CounterKind, Counters, LoginSessionRecord,
-    PendingTermination, RevocationState, UidReservation, UserRecord, KEYWARDEN_TMP_PREFIX,
-    STALE_TMP_MIN_AGE, UID_RESERVATION_TTL_SECONDS,
+    list_user_records_lenient, read_attestation_state, read_counters, read_revocation_state,
+    read_uid_map, read_user_record, remove_user_record_if_expired, scan_home_dir_uids, with_lock,
+    write_attestation_state, write_revocation_state, write_uid_map, write_user_record,
+    AttestationState, CounterKind, Counters, LoginSessionRecord, PendingTermination,
+    RevocationState, UidReservation, UserRecord, KEYWARDEN_TMP_PREFIX, STALE_TMP_MIN_AGE,
+    UID_RESERVATION_TTL_SECONDS,
 };
 pub use userdb::{
     UserDbServer, MAX_CONNS, MAX_VARLINK_MESSAGE_BYTES, VARLINK_CONN_LIFETIME, VARLINK_CONN_TIMEOUT,

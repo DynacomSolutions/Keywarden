@@ -11,8 +11,8 @@ use crate::config::NodeConfig;
 use crate::error::NodeError;
 use crate::identity::{is_valid_user, parse_key_id, read_passwd_uids, uid_for};
 use crate::state::{
-    allocate_and_reserve_uid_locked, bump_counter, list_user_records, with_lock, write_user_record,
-    CounterKind, LoginSessionRecord, UserRecord,
+    allocate_and_reserve_uid_locked, bump_counter, list_user_records_lenient, read_user_record,
+    with_lock, write_user_record, CounterKind, LoginSessionRecord, UserRecord,
 };
 
 /// Grace window in seconds added to `maxMinutes * 60` when checking expiry upper bound.
@@ -157,8 +157,13 @@ pub fn run_principals(
 
     let lock_path = cfg.state_dir.join(".lock");
     let provision_err: Option<String> = with_lock(&lock_path, || {
-        let existing_records = list_user_records(cfg)?;
-        let existing = existing_records.iter().find(|r| r.user == user).cloned();
+        // Fail closed if the logging-in user's own record is corrupt, while tolerating corrupt
+        // records belonging to unrelated users (N3).
+        let existing = read_user_record(cfg, user)?;
+        let (existing_records, record_errors) = list_user_records_lenient(cfg)?;
+        for err in &record_errors {
+            eprintln!("keywarden-node: principals skipping unreadable user record: {err}");
+        }
         let host_uids = match read_passwd_uids(&cfg.passwd_file) {
             Ok(uids) => uids,
             Err(err) => return Ok(Some(err.to_string())),
@@ -203,15 +208,28 @@ pub fn run_principals(
             None => (now, parsed.expiry_epoch, Vec::new()),
         };
         if let Ok(serial_num) = serial.parse::<u64>() {
-            login_sessions.push(LoginSessionRecord {
-                serial: serial_num,
-                session: parsed.session.clone(),
-                approval: parsed.approval.clone(),
-                key_id: key_id.to_owned(),
-                login_at: now,
-                expires: parsed.expiry_epoch,
-                os_session_id: env_os_session_id.clone(),
-            });
+            // Deduplicate by serial so repeated `AuthorizedPrincipalsCommand` calls for the same
+            // certificate serial update the existing entry in place instead of growing unboundedly (F3).
+            if let Some(slot) = login_sessions.iter_mut().find(|ls| ls.serial == serial_num) {
+                slot.session.clone_from(&parsed.session);
+                slot.approval.clone_from(&parsed.approval);
+                slot.key_id = key_id.to_owned();
+                slot.login_at = now;
+                slot.expires = slot.expires.max(parsed.expiry_epoch);
+                if slot.os_session_id.is_none() {
+                    slot.os_session_id.clone_from(&env_os_session_id);
+                }
+            } else {
+                login_sessions.push(LoginSessionRecord {
+                    serial: serial_num,
+                    session: parsed.session.clone(),
+                    approval: parsed.approval.clone(),
+                    key_id: key_id.to_owned(),
+                    login_at: now,
+                    expires: parsed.expiry_epoch,
+                    os_session_id: env_os_session_id.clone(),
+                });
+            }
         }
 
         let record = UserRecord {
