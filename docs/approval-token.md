@@ -21,11 +21,11 @@ An approval token proves that an owner allowed one specific access. The agent ca
 | `iss` | string | The ID of the issuer, for example `approval-service` or `break-glass`. The verifier checks it against the trusted key list (section 5). |
 | `aud` | string | Must be `keywarden:<deployment id>`. A verifier accepts only its own deployment ID. |
 | `kind` | string | `ssh`, `ssh-extend`, `ssh-amend`, `db-read`, `cloudwarden-secret` or `gws-token`. |
-| `pod` | string | The unique ID of the agent pod that may use the token. |
-| `session` | string | The agent session that asked for the access. |
-| `nodes` | array of string | Required for SSH kinds only. The nodes that the owner approved. At least one. Each name is unique and not empty. |
+| `pod` | string | The unique ID of the agent pod that may use the token. For SSH kinds, 1 to 128 characters matching `[A-Za-z0-9._:-]`. |
+| `session` | string | The agent session that asked for the access. For SSH kinds, 1 to 128 characters matching `[A-Za-z0-9._:-]`. |
+| `nodes` | array of string | Required for SSH kinds only. The nodes that the owner approved. At least one. Each name is unique and uses 1 to 128 characters matching `[A-Za-z0-9._:-]` (the `+`-joined certificate key ID `n=` field is also capped at 128 characters). |
 | `minutes` | integer | The life of the grant in minutes. At least 1 for `ssh`, `ssh-extend`, `db-read`, `cloudwarden-secret` and `gws-token`. Must be 0 for `ssh-amend`. The limits are in section 4. |
-| `jti` | string | Single-use nonce. At least 22 URL-safe ASCII characters. Issuers generate it at random or derive it from a T3 SSH decision. |
+| `jti` | string | Single-use nonce. Between 22 and 128 URL-safe ASCII characters (`[A-Za-z0-9_-]`). Issuers generate it at random or derive it from a T3 SSH decision. |
 | `iat` | string | Issuance time or the original T3 SSH decision time. |
 | `exp` | string | Ten minutes after `iat` for standard tokens. T3 SSH tokens can expire sooner. |
 | `approver` | string | The ID of the owner who approved. |
@@ -115,7 +115,13 @@ For v2, the signer requires the RPC `request_id` to equal the signed claim. It a
 - The broker passes the signed attestation to the signer. The signer checks the node key, the age (at most 2 minutes), and that the CA fingerprint equals its own CA.
 - A compromised node can forge only its own attestation. A compromised broker cannot forge any.
 
-The signer state is local to the node. It is in a host folder on the node. The signer user owns the folder (mode 0700). The old and the new signer pod of a rollout share the folder. Each read-check-write holds an exclusive `flock` on a separate lock file in the same folder (`state.lock`). The lock file is never renamed or removed. Under the lock the signer opens the state file by path and reads it. The signer checks it and writes a temporary file. The signer calls `fsync` and renames the file over the state file. Only then does the signer release the lock. So two signers on one node, during a rollout, cannot both pass the same `jti` check. A restart or a rollout does not lose the state.
+The signer state is local to the node. It is in a host folder on the node. The signer user owns the folder (mode 0700). The old and the new signer pod of a rollout share the folder. Each read-check-write holds an exclusive `flock` on a separate lock file in the same folder (`state.lock`). The lock file is never renamed or removed. Under the lock the signer opens the state file by path and reads it. The signer checks it and writes a temporary file with a 128-bit random suffix. The signer calls `fsync` and renames the file over the state file. Only then does the signer release the lock. On startup, the signer acquires the exclusive lock and removes any stale temporary files left by a crashed process. So two signers on one node, during a rollout, cannot both pass the same `jti` check. A restart or a rollout does not lose the state.
+
+To keep the state file bounded without permitting replay or reopening expired grants via cross-node delegated fallback, each successful write prunes expired entries after a 300-second safety margin:
+
+- Spent `jti` entries are kept until `spent_at + TOKEN_LIFETIME_SECONDS + 2 * token_clock_skew_seconds + 300s` (strictly past the latest time the token can verify, including early spend at `iat - skew`).
+- Expired grant records (with their stored tokens and serials) are kept until `max(window_end, first_grant_at + TOKEN_LIFETIME_SECONDS + 2 * token_clock_skew_seconds + max_window_minutes) + 300s`.
+- Entries with unparseable timestamps are retained fail-safe.
 
 If the state is lost (for example the host folder is removed), the signer refuses re-signs and extends. A new grant then needs a new token. The central spend in the database still stops use of the same token on another node.
 

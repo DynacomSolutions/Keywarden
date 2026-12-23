@@ -330,7 +330,7 @@ fn validate_grant_scope(claims: &TokenClaims) -> Result<(), TokenError> {
             if let Some(ref tid) = claims.thread_id {
                 if !is_valid_thread_id(tid) {
                     return Err(TokenError::InvalidClaim(
-                        "thread_id must be 1..=128 printable ASCII characters without whitespace",
+                        "thread_id must be 1..=128 characters matching [A-Za-z0-9._:-]",
                     ));
                 }
             }
@@ -341,7 +341,7 @@ fn validate_grant_scope(claims: &TokenClaims) -> Result<(), TokenError> {
             ))?;
             if !is_valid_thread_id(tid) {
                 return Err(TokenError::InvalidClaim(
-                    "thread_id must be 1..=128 printable ASCII characters without whitespace",
+                    "thread_id must be 1..=128 characters matching [A-Za-z0-9._:-]",
                 ));
             }
             if claims.target_threads.is_some() {
@@ -356,7 +356,7 @@ fn validate_grant_scope(claims: &TokenClaims) -> Result<(), TokenError> {
             ))?;
             if !is_valid_thread_id(tid) {
                 return Err(TokenError::InvalidClaim(
-                    "thread_id must be 1..=128 printable ASCII characters without whitespace",
+                    "thread_id must be 1..=128 characters matching [A-Za-z0-9._:-]",
                 ));
             }
             let targets = claims
@@ -379,7 +379,7 @@ fn validate_grant_scope(claims: &TokenClaims) -> Result<(), TokenError> {
                 }
                 if !is_valid_thread_id(target) {
                     return Err(TokenError::InvalidClaim(
-                        "each target thread ID must be 1..=128 printable ASCII characters without whitespace",
+                        "each target thread ID must be 1..=128 characters matching [A-Za-z0-9._:-]",
                     ));
                 }
                 if !seen.insert(target.as_str()) {

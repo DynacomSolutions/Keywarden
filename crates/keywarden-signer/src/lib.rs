@@ -17,7 +17,7 @@ pub use attestation::{
 };
 pub use cert::{
     format_key_id, parse_ed25519_public_key, validate_extra_principal, validate_principal,
-    CaSigner, CertKeyId, SignedCert,
+    validate_request_key_id_fields, CaSigner, CertKeyId, SignedCert,
 };
 pub use error::SignerError;
 pub use metrics::SignerMetrics;

@@ -53,23 +53,39 @@ impl SignerState {
     /// and `exp - iat <= TOKEN_LIFETIME_SECONDS`, so the token cannot verify after
     /// `spent_at + TOKEN_LIFETIME_SECONDS + 2 * skew`. Adding `margin_seconds` ensures spent
     /// nonces are never pruned while their token could still verify.
+    ///
+    /// Similarly, `resign_delegated` falls back to offline cross-node verification when a grant
+    /// is absent from local state, trusting `parent_first_grant_at` up to `exp + skew` and
+    /// `win_end` up to `parent_first_grant_at + max_window_minutes`. Keeping each grant until
+    /// `max(window_end, first_grant_at + TOKEN_LIFETIME_SECONDS + 2 * skew + max_window_minutes) + margin`
+    /// guarantees expired local grants are never reopened via the cross-node fallback.
     pub fn prune(
         &mut self,
         now: OffsetDateTime,
         token_clock_skew_seconds: i64,
+        max_window_minutes: u32,
         margin_seconds: i64,
     ) -> PruneStats {
         let margin = Duration::seconds(margin_seconds.max(0));
         let skew = Duration::seconds(token_clock_skew_seconds.max(0));
         let jti_retention = Duration::seconds(TOKEN_LIFETIME_SECONDS) + skew + skew + margin;
+        let fallback_span = Duration::seconds(TOKEN_LIFETIME_SECONDS)
+            + skew
+            + skew
+            + Duration::minutes(i64::from(max_window_minutes));
 
         let grants_before = self.grants.len();
         self.grants.retain(|_, grant| {
-            match parse_utc_rfc3339(&grant.window_end, "window_end") {
-                Ok(window_end) => now <= window_end + margin,
+            let Ok(window_end) = parse_utc_rfc3339(&grant.window_end, "window_end") else {
                 // Fail safe: keep entries with unparseable timestamps rather than dropping them.
-                Err(_) => true,
-            }
+                return true;
+            };
+            let Ok(first_grant_at) = parse_utc_rfc3339(&grant.first_grant_at, "first_grant_at")
+            else {
+                return true;
+            };
+            let keep_until = window_end.max(first_grant_at + fallback_span) + margin;
+            now <= keep_until
         });
         let grants_removed = grants_before - self.grants.len();
 
@@ -249,18 +265,24 @@ fn cleanup_stale_tmp_files(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use keywarden_token::{format_utc_rfc3339, DEFAULT_CLOCK_SKEW_SECONDS};
+    use keywarden_token::{
+        format_utc_rfc3339, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_WINDOW_MINUTES,
+    };
 
     use super::*;
 
-    fn sample_grant(pod: &str, window_end: OffsetDateTime) -> GrantRecord {
+    fn sample_grant(
+        pod: &str,
+        first_grant_at: OffsetDateTime,
+        window_end: OffsetDateTime,
+    ) -> GrantRecord {
         GrantRecord {
             pod: pod.into(),
             session: "sess-1".into(),
             key_fingerprint: "SHA256:test".into(),
             approval_version: Some(1),
             approved_nodes: BTreeSet::from(["node-a".into()]),
-            first_grant_at: format_utc_rfc3339(window_end - Duration::minutes(30)).unwrap(),
+            first_grant_at: format_utc_rfc3339(first_grant_at).unwrap(),
             window_end: format_utc_rfc3339(window_end).unwrap(),
             tokens: vec!["tok-1".into(), "tok-2".into()],
             serials: vec![100, 101],
@@ -271,33 +293,45 @@ mod tests {
     fn prune_keeps_grants_and_nonces_through_exact_safety_boundary() {
         let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let skew = DEFAULT_CLOCK_SKEW_SECONDS;
+        let max_window = DEFAULT_MAX_WINDOW_MINUTES;
         let margin = DEFAULT_PRUNE_MARGIN_SECONDS;
 
         let mut state = SignerState::default();
-        // Grant expires at base + 60m.
+        // Grant starts at base and expires at base + 60m.
         let grant_end = base + Duration::minutes(60);
         state.grants.insert(
             grant_map_key("pod-1", "sess-1"),
-            sample_grant("pod-1", grant_end),
+            sample_grant("pod-1", base, grant_end),
         );
+        // Corrupt grant with unparseable first_grant_at must be kept fail-safe.
+        let mut corrupt_grant = sample_grant("pod-bad", base, grant_end);
+        corrupt_grant.first_grant_at = "not-a-timestamp".into();
+        state
+            .grants
+            .insert(grant_map_key("pod-bad", "sess-1"), corrupt_grant);
         // Nonce spent at base.
         state
             .spent_jti
             .insert("jti-1".into(), format_utc_rfc3339(base).unwrap());
-        // Corrupt entries must be kept fail-safe.
+        // Corrupt nonce must be kept fail-safe.
         state
             .spent_jti
             .insert("jti-bad".into(), "not-a-timestamp".into());
 
         // Right at the nonce retention boundary: still retained.
         let jti_boundary = base + Duration::seconds(TOKEN_LIFETIME_SECONDS + 2 * skew + margin);
-        let stats = state.prune(jti_boundary, skew, margin);
+        let stats = state.prune(jti_boundary, skew, max_window, margin);
         assert_eq!(stats, PruneStats::default());
         assert!(state.spent_jti.contains_key("jti-1"));
         assert!(state.grants.contains_key(&grant_map_key("pod-1", "sess-1")));
 
-        // 1 second past nonce retention boundary: nonce is pruned, active grant stays.
-        let stats = state.prune(jti_boundary + Duration::seconds(1), skew, margin);
+        // 1 second past nonce retention boundary: nonce is pruned, grant stays.
+        let stats = state.prune(
+            jti_boundary + Duration::seconds(1),
+            skew,
+            max_window,
+            margin,
+        );
         assert_eq!(
             stats,
             PruneStats {
@@ -309,14 +343,34 @@ mod tests {
         assert!(state.spent_jti.contains_key("jti-bad"));
         assert!(state.grants.contains_key(&grant_map_key("pod-1", "sess-1")));
 
-        // Right at grant retention boundary: still retained.
-        let grant_boundary = grant_end + Duration::seconds(margin);
-        let stats = state.prune(grant_boundary, skew, margin);
+        // Past window_end + margin, the grant MUST still remain until cross-node fallback
+        // can no longer accept its tokens.
+        let stats = state.prune(
+            grant_end + Duration::seconds(margin + 1),
+            skew,
+            max_window,
+            margin,
+        );
         assert_eq!(stats, PruneStats::default());
         assert!(state.grants.contains_key(&grant_map_key("pod-1", "sess-1")));
 
-        // 1 second past grant retention boundary: grant (with tokens & serials) is pruned.
-        let stats = state.prune(grant_boundary + Duration::seconds(1), skew, margin);
+        // Right at the full grant retention boundary (first_grant_at + TOKEN_LIFETIME + 2*skew + max_window + margin):
+        // still retained.
+        let grant_boundary = base
+            + Duration::seconds(TOKEN_LIFETIME_SECONDS + 2 * skew + margin)
+            + Duration::minutes(i64::from(max_window));
+        let stats = state.prune(grant_boundary, skew, max_window, margin);
+        assert_eq!(stats, PruneStats::default());
+        assert!(state.grants.contains_key(&grant_map_key("pod-1", "sess-1")));
+
+        // 1 second past grant retention boundary: grant (with tokens & serials) is pruned;
+        // corrupt grant remains fail-safe.
+        let stats = state.prune(
+            grant_boundary + Duration::seconds(1),
+            skew,
+            max_window,
+            margin,
+        );
         assert_eq!(
             stats,
             PruneStats {
@@ -324,7 +378,10 @@ mod tests {
                 spent_jti_removed: 0,
             }
         );
-        assert!(state.grants.is_empty());
+        assert!(!state.grants.contains_key(&grant_map_key("pod-1", "sess-1")));
+        assert!(state
+            .grants
+            .contains_key(&grant_map_key("pod-bad", "sess-1")));
         assert!(state.spent_jti.contains_key("jti-bad"));
     }
 
@@ -334,6 +391,7 @@ mod tests {
         // Earliest valid spend time under clock skew is t0 - skew.
         let t0 = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let skew = DEFAULT_CLOCK_SKEW_SECONDS;
+        let max_window = DEFAULT_MAX_WINDOW_MINUTES;
         let margin = DEFAULT_PRUNE_MARGIN_SECONDS;
         let earliest_spend = t0 - Duration::seconds(skew);
         let token_exp = t0 + Duration::seconds(TOKEN_LIFETIME_SECONDS);
@@ -347,12 +405,12 @@ mod tests {
 
         // Even at the exact last second the token could verify (exp + skew),
         // the nonce MUST remain in state.
-        let stats = state.prune(last_verifiable_moment, skew, margin);
+        let stats = state.prune(last_verifiable_moment, skew, max_window, margin);
         assert_eq!(stats.spent_jti_removed, 0);
         assert!(state.spent_jti.contains_key("early-jti"));
 
         // Even with margin = 0, the nonce is still retained at exp + skew.
-        let stats = state.prune(last_verifiable_moment, skew, 0);
+        let stats = state.prune(last_verifiable_moment, skew, max_window, 0);
         assert_eq!(stats.spent_jti_removed, 0);
         assert!(state.spent_jti.contains_key("early-jti"));
     }

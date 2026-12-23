@@ -485,6 +485,7 @@ impl SignerService {
             state.prune(
                 now,
                 self.cfg.token_clock_skew_seconds,
+                self.cfg.max_window_minutes,
                 DEFAULT_PRUNE_MARGIN_SECONDS,
             );
             Ok(resp)
@@ -561,6 +562,7 @@ impl SignerService {
             state.prune(
                 now,
                 self.cfg.token_clock_skew_seconds,
+                self.cfg.max_window_minutes,
                 DEFAULT_PRUNE_MARGIN_SECONDS,
             );
             Ok(resp)
@@ -670,6 +672,7 @@ impl SignerService {
                 state.prune(
                     now,
                     self.cfg.token_clock_skew_seconds,
+                    self.cfg.max_window_minutes,
                     DEFAULT_PRUNE_MARGIN_SECONDS,
                 );
                 return Ok(resp);
@@ -806,6 +809,7 @@ impl SignerService {
             state.prune(
                 now,
                 self.cfg.token_clock_skew_seconds,
+                self.cfg.max_window_minutes,
                 DEFAULT_PRUNE_MARGIN_SECONDS,
             );
             Ok(resp)

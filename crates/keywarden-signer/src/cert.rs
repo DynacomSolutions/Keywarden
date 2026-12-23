@@ -181,7 +181,7 @@ pub(crate) fn validate_key_id_segment(v: &str) -> Result<(), E> {
 }
 
 /// Validates the request-controlled key ID fields before any approval token nonce is spent.
-pub(crate) fn validate_request_key_id_fields(
+pub fn validate_request_key_id_fields(
     user: &str,
     thread: &str,
     pod: &str,
