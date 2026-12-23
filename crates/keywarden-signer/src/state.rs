@@ -5,9 +5,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use keywarden_token::{parse_utc_rfc3339, TOKEN_LIFETIME_SECONDS};
+use rand_core::{OsRng, RngCore};
 use rustix::fs::{flock, openat, FlockOperation, Mode, OFlags, CWD};
 use rustix::process::getuid;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use crate::error::SignerError;
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 /// Extra safety margin added after expiry before pruning grants or spent nonces.
 pub const DEFAULT_PRUNE_MARGIN_SECONDS: i64 = 300;
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+const STATE_TMP_PREFIX: &str = "state.json.tmp.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneStats {
@@ -143,7 +143,10 @@ impl StateStore {
         let dir = dir.into();
         check_dir_perms(&dir, 0o700, strict_perms)?;
         let (lock_path, state_path) = (dir.join("state.lock"), dir.join("state.json"));
-        let _ = open_lock(&lock_path)?;
+        let lock = open_lock(&lock_path)?;
+        flock(&lock, FlockOperation::LockExclusive).map_err(sio)?;
+        cleanup_stale_tmp_files(&dir);
+        let _ = flock(&lock, FlockOperation::Unlock);
         Ok(Self {
             dir,
             lock_path,
@@ -187,10 +190,13 @@ impl StateStore {
 
     fn write_atomic(&self, state: &SignerState) -> Result<(), SignerError> {
         let bytes = serde_json::to_vec_pretty(state).map_err(sio)?;
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .dir
-            .join(format!("state.json.tmp.{}.{seq}", std::process::id()));
+        let mut suffix = [0u8; 16];
+        OsRng.fill_bytes(&mut suffix);
+        let tmp = self.dir.join(format!(
+            "{STATE_TMP_PREFIX}{}.{}",
+            std::process::id(),
+            hex::encode(suffix)
+        ));
         let res = (|| {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -221,6 +227,24 @@ fn open_lock(path: &Path) -> Result<File, SignerError> {
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW;
     let fd = openat(CWD, path, flags, Mode::from_raw_mode(0o600)).map_err(sio)?;
     Ok(File::from(fd))
+}
+
+fn cleanup_stale_tmp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(STATE_TMP_PREFIX) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -332,5 +356,88 @@ mod tests {
         let stats = state.prune(last_verifiable_moment, skew, 0);
         assert_eq!(stats.spent_jti_removed, 0);
         assert!(state.spent_jti.contains_key("early-jti"));
+    }
+
+    #[test]
+    fn open_cleans_up_stale_temp_files_and_writes_succeed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("state");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Simulate leftover temp files from a crashed container (including same PID + counter 1).
+        let stale_same_pid = dir.join(format!("{STATE_TMP_PREFIX}{}.1", std::process::id()));
+        let stale_other_pid = dir.join(format!("{STATE_TMP_PREFIX}99999.deadbeef"));
+        let keep_unrelated = dir.join("keep.txt");
+        fs::write(&stale_same_pid, b"partial").unwrap();
+        fs::write(&stale_other_pid, b"partial").unwrap();
+        fs::write(&keep_unrelated, b"keep").unwrap();
+
+        let store = StateStore::open(&dir, true).expect("open cleans stale tmp files");
+        assert!(!stale_same_pid.exists());
+        assert!(!stale_other_pid.exists());
+        assert!(keep_unrelated.exists());
+
+        store
+            .transact(|state| {
+                state
+                    .spent_jti
+                    .insert("jti-after-crash".into(), "2026-12-23T00:00:00Z".into());
+                Ok(())
+            })
+            .expect("first write after crash succeeds");
+
+        let persisted: SignerState =
+            serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert!(persisted.spent_jti.contains_key("jti-after-crash"));
+    }
+
+    #[test]
+    fn concurrent_and_restarted_writes_never_collide() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("state");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::new();
+        for idx in 0..workers {
+            let dir_c = dir.clone();
+            let bar_c = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar_c.wait();
+                let store = StateStore::open(&dir_c, true).expect("concurrent open");
+                store
+                    .transact(|state| {
+                        state
+                            .spent_jti
+                            .insert(format!("jti-{idx}"), "2026-12-23T00:00:00Z".into());
+                        Ok(())
+                    })
+                    .expect("concurrent transact");
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker join");
+        }
+
+        let persisted: SignerState =
+            serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(persisted.spent_jti.len(), workers);
+        // No leftover temp files after concurrent writes.
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(STATE_TMP_PREFIX),
+                "unexpected leftover temp file: {name:?}"
+            );
+        }
     }
 }
