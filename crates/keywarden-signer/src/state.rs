@@ -290,8 +290,7 @@ mod tests {
             .insert("jti-bad".into(), "not-a-timestamp".into());
 
         // Right at the nonce retention boundary: still retained.
-        let jti_boundary =
-            base + Duration::seconds(TOKEN_LIFETIME_SECONDS + 2 * skew + margin);
+        let jti_boundary = base + Duration::seconds(TOKEN_LIFETIME_SECONDS + 2 * skew + margin);
         let stats = state.prune(jti_boundary, skew, margin);
         assert_eq!(stats, PruneStats::default());
         assert!(state.spent_jti.contains_key("jti-1"));

@@ -195,9 +195,7 @@ pub(crate) fn validate_request_key_id_fields(
     let mut sorted = nodes.to_vec();
     sorted.sort();
     sorted.dedup();
-    sorted
-        .iter()
-        .try_for_each(|n| validate_key_id_segment(n))?;
+    sorted.iter().try_for_each(|n| validate_key_id_segment(n))?;
     let joined = sorted.join("+");
     ensure(
         is_valid_key_id_value(&joined),
