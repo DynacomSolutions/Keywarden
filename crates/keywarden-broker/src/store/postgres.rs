@@ -319,6 +319,12 @@ impl PostgresStore {
             return BrokerError::StoreUnavailable(format!("postgres connection closed: {err}"));
         }
         if let Some(code) = err.code() {
+            if code.code().starts_with("22") {
+                return BrokerError::StoreData(format!(
+                    "postgres data error ({}): {err}",
+                    code.code()
+                ));
+            }
             let transient = matches!(
                 *code,
                 SqlState::CONNECTION_EXCEPTION
@@ -1119,14 +1125,33 @@ impl Store for PostgresStore {
     }
 
     async fn prune_revocations_before(&self, cutoff: OffsetDateTime) -> Result<u64, BrokerError> {
-        self.run_with_retry(|client| async move {
-            let deleted = client
-                .execute("DELETE FROM revocation WHERE created_at < $1", &[&cutoff])
-                .await
-                .map_err(|e| self.classify_pg_error(e))?;
-            Ok(deleted)
-        })
-        .await
+        const PRUNE_BATCH_SIZE: i64 = 1000;
+        const PRUNE_BATCH_SIZE_U64: u64 = 1000;
+        let mut total_deleted: u64 = 0;
+        loop {
+            let deleted = self
+                .run_with_retry(|client| async move {
+                    client
+                        .execute(
+                            "DELETE FROM revocation \
+                             WHERE id IN ( \
+                                 SELECT id FROM revocation \
+                                 WHERE created_at < $1 \
+                                 ORDER BY id ASC \
+                                 LIMIT $2 \
+                             )",
+                            &[&cutoff, &PRUNE_BATCH_SIZE],
+                        )
+                        .await
+                        .map_err(|e| self.classify_pg_error(e))
+                })
+                .await?;
+            total_deleted = total_deleted.saturating_add(deleted);
+            if deleted < PRUNE_BATCH_SIZE_U64 {
+                break;
+            }
+        }
+        Ok(total_deleted)
     }
 
     async fn upsert_node_attestation(

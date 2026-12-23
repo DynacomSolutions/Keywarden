@@ -107,10 +107,25 @@ impl RevokeSpool {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| BrokerError::Spool(format!("chmod spool dir '{}': {e}", dir.display())))?;
         let lock_path = dir.join("spool.lock");
+        let mut existing_quarantined: u64 = 0;
+        for entry in fs::read_dir(&dir)
+            .map_err(|e| BrokerError::Spool(format!("read spool dir '{}': {e}", dir.display())))?
+        {
+            let entry = entry.map_err(|e| {
+                BrokerError::Spool(format!("read spool entry '{}': {e}", dir.display()))
+            })?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".corrupt"))
+            {
+                existing_quarantined = existing_quarantined.saturating_add(1);
+            }
+        }
         let this = Self {
             dir,
             lock_path,
-            quarantined: Arc::new(AtomicU64::new(0)),
+            quarantined: Arc::new(AtomicU64::new(existing_quarantined)),
         };
         drop(this.open_lock_file()?);
         Ok(this)
@@ -334,14 +349,17 @@ impl RevokeSpool {
 
     /// Flushes all pending tombstones to `store`, returning `(flushed_count, remaining_depth)`.
     ///
-    /// Stops on the first retryable (transient) store error so failed tombstones remain safely
-    /// spooled for the next retry cycle. Permanent storage/data errors (non-retryable) quarantine
-    /// the offending spool item and continue flushing subsequent items.
+    /// Only genuine permanent data errors (PostgreSQL SQLSTATE class `22`, invalid UTF-8 / NUL
+    /// bytes, malformed data) quarantine the offending spool item. All other store errors
+    /// (`53100` disk full, `53200` OOM, `42501` permission denied, transient/network/timeout)
+    /// keep the item safely spooled, continue attempting subsequent items, and return the first
+    /// error once the pass finishes so callers can report remaining depth accurately.
     pub async fn flush_to_store(&self, store: &dyn Store) -> Result<(usize, usize), BrokerError> {
         let pending = self.list_async().await?;
         let total = pending.len();
         let mut flushed = 0usize;
         let mut quarantined_here = 0usize;
+        let mut first_err: Option<BrokerError> = None;
 
         for (path, item) in pending {
             let rev = NewRevocation {
@@ -376,13 +394,25 @@ impl RevokeSpool {
                     self.remove_async(path).await?;
                     flushed += 1;
                 }
-                Err(err) if !err.is_retryable() => {
-                    self.quarantine_async(path, format!("permanent store error: {err}"))
+                Err(err) if err.is_quarantinable_data_error() => {
+                    self.quarantine_async(path, format!("permanent data error: {err}"))
                         .await?;
                     quarantined_here += 1;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    eprintln!(
+                        "keywarden-broker: spool flush retained '{}' after store error: {err}",
+                        path.display()
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         Ok((flushed, total.saturating_sub(flushed + quarantined_here)))
@@ -604,6 +634,7 @@ mod tests {
     struct PoisonAwareStore {
         inner: InMemoryStore,
         permanent_tombstone_id: String,
+        disk_full_tombstone_id: Option<String>,
         transient_tombstone_id: String,
     }
 
@@ -689,8 +720,19 @@ mod tests {
             rev: &NewRevocation,
         ) -> Result<crate::store::RevocationRecord, BrokerError> {
             if rev.tombstone_id.as_deref() == Some(self.permanent_tombstone_id.as_str()) {
+                return Err(BrokerError::StoreData(
+                    "postgres data error (22021): invalid byte sequence for encoding UTF8"
+                        .to_owned(),
+                ));
+            }
+            if self
+                .disk_full_tombstone_id
+                .as_deref()
+                .is_some_and(|id| rev.tombstone_id.as_deref() == Some(id))
+            {
                 return Err(BrokerError::Store(
-                    "invalid byte sequence for encoding UTF8".to_owned(),
+                    "postgres error (53100): could not extend file: No space left on device"
+                        .to_owned(),
                 ));
             }
             if rev.tombstone_id.as_deref() == Some(self.transient_tombstone_id.as_str()) {
@@ -748,8 +790,19 @@ mod tests {
             rev: &NewRevocation,
         ) -> Result<crate::store::RevocationRecord, BrokerError> {
             if rev.tombstone_id.as_deref() == Some(self.permanent_tombstone_id.as_str()) {
+                return Err(BrokerError::StoreData(
+                    "postgres data error (22021): invalid byte sequence for encoding UTF8"
+                        .to_owned(),
+                ));
+            }
+            if self
+                .disk_full_tombstone_id
+                .as_deref()
+                .is_some_and(|id| rev.tombstone_id.as_deref() == Some(id))
+            {
                 return Err(BrokerError::Store(
-                    "invalid byte sequence for encoding UTF8".to_owned(),
+                    "postgres error (53100): could not extend file: No space left on device"
+                        .to_owned(),
                 ));
             }
             if rev.tombstone_id.as_deref() == Some(self.transient_tombstone_id.as_str()) {
@@ -784,6 +837,9 @@ mod tests {
 
         let poison_path = spool.enqueue(&item("rev-perm-fail")).expect("enqueue perm");
         let good_path = spool.enqueue(&item("rev-good-1")).expect("enqueue good 1");
+        let disk_full_path = spool
+            .enqueue(&item("rev-disk-full"))
+            .expect("enqueue disk full");
         let transient_path = spool
             .enqueue(&item("rev-transient"))
             .expect("enqueue transient");
@@ -792,34 +848,55 @@ mod tests {
         let store = PoisonAwareStore {
             inner: InMemoryStore::new(),
             permanent_tombstone_id: "rev-perm-fail".to_owned(),
+            disk_full_tombstone_id: Some("rev-disk-full".to_owned()),
             transient_tombstone_id: "rev-transient".to_owned(),
         };
 
-        let err = spool
-            .flush_to_store(&store)
-            .await
-            .expect_err("transient store error must pause flush and return retryable error");
-        assert!(err.is_retryable(), "expected retryable error, got: {err:?}");
-        assert_eq!(spool.quarantined_total(), 1);
+        let err = spool.flush_to_store(&store).await.expect_err(
+            "non-data operational/transient errors must fail flush and keep items spooled",
+        );
+        assert!(
+            !err.is_quarantinable_data_error(),
+            "operational error must not be quarantinable: {err:?}"
+        );
+        assert_eq!(
+            spool.quarantined_total(),
+            1,
+            "only SQLSTATE class 22 data error may be quarantined"
+        );
         assert!(
             !poison_path.exists(),
-            "permanent failure moved to quarantine"
+            "class 22 data failure moved to quarantine"
         );
         assert!(!good_path.exists(), "good-1 flushed and removed");
+        assert!(
+            disk_full_path.exists(),
+            "SQLSTATE 53100 disk full must stay in spool for retry, never quarantined"
+        );
         assert!(
             transient_path.exists(),
             "transient error must stay in spool for retry"
         );
         assert!(
-            after_transient_path.exists(),
-            "items after transient error wait for retry"
+            !after_transient_path.exists(),
+            "later healthy items must continue flushing past non-data errors"
+        );
+        assert_eq!(
+            spool.depth().expect("depth"),
+            2,
+            "remaining depth accurately reflects retained items"
         );
 
         let stored = store.inner.list_revocations_after(0).await.expect("list");
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].tombstone_id.as_deref(), Some("rev-good-1"));
+        assert_eq!(stored.len(), 2);
+        assert!(stored
+            .iter()
+            .any(|r| r.tombstone_id.as_deref() == Some("rev-good-1")));
+        assert!(stored
+            .iter()
+            .any(|r| r.tombstone_id.as_deref() == Some("rev-good-2")));
 
-        // Once the store recovers, the remaining two items flush cleanly.
+        // Once the store recovers, both retained items (53100 and transient) flush cleanly.
         let (flushed, remaining) = spool
             .flush_to_store(&store.inner)
             .await
@@ -827,6 +904,31 @@ mod tests {
         assert_eq!((flushed, remaining), (2, 0));
         assert_eq!(spool.quarantined_total(), 1);
         let stored_after = store.inner.list_revocations_after(0).await.expect("list");
-        assert_eq!(stored_after.len(), 3);
+        assert_eq!(stored_after.len(), 4);
+        assert!(stored_after
+            .iter()
+            .any(|r| r.tombstone_id.as_deref() == Some("rev-disk-full")));
+        assert!(stored_after
+            .iter()
+            .any(|r| r.tombstone_id.as_deref() == Some("rev-transient")));
+    }
+
+    #[test]
+    fn reopening_spool_initializes_quarantined_counter_from_existing_corrupt_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool_dir = dir.path().join("sp");
+        {
+            let spool = RevokeSpool::open(&spool_dir).expect("open spool");
+            let bad1 = spool.dir().join("00000000000000000000001-000000-bad1.json");
+            let bad2 = spool.dir().join("00000000000000000000002-000000-bad2.json");
+            fs::write(&bad1, b"{not json").expect("write bad1");
+            fs::write(&bad2, b"{still not json").expect("write bad2");
+            assert!(spool.list().expect("list quarantines both").is_empty());
+            assert_eq!(spool.quarantined_total(), 2);
+        }
+
+        // Reopening after a restart must preserve the persisted `.corrupt` file count.
+        let reopened = RevokeSpool::open(&spool_dir).expect("reopen spool");
+        assert_eq!(reopened.quarantined_total(), 2);
     }
 }

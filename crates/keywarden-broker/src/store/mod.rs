@@ -176,6 +176,7 @@ pub struct RevocationRecord {
     pub serial: Option<u64>,
     pub grant_id: String,
     pub pod: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,

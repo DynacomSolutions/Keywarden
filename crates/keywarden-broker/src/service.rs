@@ -90,6 +90,8 @@ pub const DEFAULT_ATTESTATION_CACHE_SECONDS: i64 = 15;
 const MAX_METRICS_REASON_CHARS: usize = 256;
 /// Maximum allowed character length for a `revoke` reason.
 pub const MAX_REVOKE_REASON_CHARS: usize = 256;
+/// Maximum allowed UTF-8 byte length for a `revoke` reason.
+pub const MAX_REVOKE_REASON_BYTES: usize = 512;
 /// Maximum allowed character length for a `revoke` session filter.
 pub const MAX_REVOKE_SESSION_CHARS: usize = 128;
 /// Maximum allowed character length for a `revoke` grant ID filter.
@@ -104,6 +106,8 @@ pub const MAX_OWNER_FIELD_CHARS: usize = 128;
 pub const DEFAULT_REVOKE_PER_MINUTE: usize = 30;
 /// Default retention window in hours for expired revocation tombstones.
 pub const DEFAULT_REVOCATION_RETENTION_HOURS: i64 = 24;
+/// Default timeout in milliseconds for pod lineage lookups during `revoke`.
+pub const DEFAULT_LINEAGE_LOOKUP_TIMEOUT_MS: u64 = 1_000;
 /// Default row limit for one paged node revocation feed response.
 pub const DEFAULT_REVOCATION_PAGE_ROWS: usize = 256;
 /// Upper bound on rows returned in one paged node revocation feed response.
@@ -143,6 +147,16 @@ struct DelegatedSerial {
     session: String,
     serial: u64,
     expires_at: OffsetDateTime,
+}
+
+/// Resolved revocation scope for an agent-socket `revoke` caller.
+struct CallerRevokeScope {
+    owned: Vec<LocalGrant>,
+    delegated: Vec<DelegatedSerial>,
+    caller_grant_sessions: BTreeSet<(String, String)>,
+    store_error: Option<BrokerError>,
+    lineage_error: Option<String>,
+    lineage_ambiguous_grants: BTreeSet<String>,
 }
 
 /// A ready node attestation held in the short-lived broker cache.
@@ -222,6 +236,8 @@ pub struct BrokerConfig {
     pub revoke_per_minute: usize,
     /// Retention window in hours before expired revocation tombstones are pruned.
     pub revocation_retention_hours: i64,
+    /// Timeout in milliseconds for pod lineage resolution during `revoke`.
+    pub lineage_lookup_timeout_ms: u64,
     /// Prefix used to construct per-grant Kubernetes pod access labels.
     pub access_label_prefix: String,
     /// Pod labeler hook that applies and removes per-grant access labels.
@@ -293,6 +309,7 @@ impl BrokerConfig {
             metrics_per_hour: DEFAULT_METRICS_PER_HOUR,
             revoke_per_minute: DEFAULT_REVOKE_PER_MINUTE,
             revocation_retention_hours: DEFAULT_REVOCATION_RETENTION_HOURS,
+            lineage_lookup_timeout_ms: DEFAULT_LINEAGE_LOOKUP_TIMEOUT_MS,
             access_label_prefix: DEFAULT_ACCESS_LABEL_PREFIX.to_owned(),
             pod_labeler: Arc::new(NoopPodLabeler),
             db_gate: None,
@@ -354,12 +371,19 @@ pub struct RevokeResponse {
     pub tombstone_id: String,
     pub flushed: bool,
     pub spool_depth: usize,
+    /// Confirmed grant IDs revoked by this call (owned grants only; empty for
+    /// child-only delegated certificate revokes or offline pod-wide fallbacks).
+    #[serde(default)]
+    pub revoked_grant_ids: Vec<String>,
 }
 
 /// Request payload for root/owner-authenticated `owner_revoke` on the node socket.
 ///
 /// Allows an authenticated owner or operator to revoke a single grant, all active grants of
 /// a pod, or a thread and (when `include_descendants` is set) its descendant thread tree.
+///
+/// Trust model: the caller's Unix peer UID is verified by the root-only node socket; `actor`
+/// is a self-reported operator identifier recorded alongside `auth_source: "root_node_socket_uid"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerRevokeRequest {
@@ -383,6 +407,13 @@ pub struct OwnerRevokeResponse {
     pub tombstone_ids: Vec<String>,
     pub flushed: bool,
     pub spool_depth: usize,
+    /// Set to `true` when one or more backing-store lookups failed during `owner_revoke`,
+    /// meaning additional matching grants may exist in the store and the caller should retry.
+    #[serde(default)]
+    pub incomplete: bool,
+    /// Diagnostic detail explaining why `incomplete` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
 }
 
 /// Paged revocation feed response for the node socket.
@@ -392,6 +423,10 @@ pub struct RevocationFeedPage {
     pub has_more: bool,
     pub next_cursor: i64,
     pub incomplete: bool,
+    /// Continuation cursor for locally spooled revocations when spooled entries span
+    /// multiple pages (for example during a backing-store outage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_spool_cursor: Option<String>,
 }
 
 /// Request payload for auto-approved `metrics-scrape` access.
@@ -783,6 +818,7 @@ pub struct BrokerService {
     clock: ClockFn,
     local_grants: Mutex<BTreeMap<String, Vec<LocalGrant>>>,
     delegated_serials: Mutex<BTreeMap<String, Vec<DelegatedSerial>>>,
+    revoked_delegated_serials: Mutex<BTreeMap<(String, u64), OffsetDateTime>>,
     metrics_rate: Mutex<BTreeMap<String, Vec<OffsetDateTime>>>,
     revoke_rate: Mutex<BTreeMap<String, Vec<OffsetDateTime>>>,
     attestation_cache: Mutex<BTreeMap<String, CachedAttestation>>,
@@ -832,6 +868,7 @@ impl BrokerService {
         if let Ok(depth) = spool.depth() {
             metrics.set_revoke_spool_depth(depth);
         }
+        metrics.set_spool_quarantined(spool.quarantined_total());
         let (revoke_tx, _) = broadcast::channel(256);
         Ok(Self {
             cfg,
@@ -843,6 +880,7 @@ impl BrokerService {
             clock,
             local_grants: Mutex::new(BTreeMap::new()),
             delegated_serials: Mutex::new(BTreeMap::new()),
+            revoked_delegated_serials: Mutex::new(BTreeMap::new()),
             metrics_rate: Mutex::new(BTreeMap::new()),
             revoke_rate: Mutex::new(BTreeMap::new()),
             attestation_cache: Mutex::new(BTreeMap::new()),
@@ -957,6 +995,35 @@ impl BrokerService {
                 !entries.is_empty()
             });
         }
+        if let Ok(mut revoked) = self.revoked_delegated_serials.lock() {
+            revoked.retain(|(gid, _), _| !grant_ids.contains(gid));
+        }
+    }
+
+    fn is_delegated_serial_revoked(
+        &self,
+        grant_id: &str,
+        serial: u64,
+        now: OffsetDateTime,
+    ) -> bool {
+        if let Ok(mut revoked) = self.revoked_delegated_serials.lock() {
+            revoked.retain(|_, exp| *exp >= now);
+            return revoked.contains_key(&(grant_id.to_owned(), serial));
+        }
+        false
+    }
+
+    fn mark_delegated_serial_revoked(
+        &self,
+        grant_id: &str,
+        serial: u64,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) {
+        if let Ok(mut revoked) = self.revoked_delegated_serials.lock() {
+            revoked.retain(|_, exp| *exp >= now);
+            revoked.insert((grant_id.to_owned(), serial), expires_at);
+        }
     }
 
     fn check_revoke_rate_limit(&self, pod: &str, now: OffsetDateTime) -> Result<(), BrokerError> {
@@ -1059,22 +1126,21 @@ impl BrokerService {
 
     /// Returns grants owned by `peer` (directly owned plus same-verified-thread grants for a
     /// resumed pod) and delegated certificate serials issued to `peer` as a child or cross-thread
-    /// grantee.
+    /// grantee, while keeping store and lineage lookup errors distinct from empty results.
     async fn resolve_caller_revoke_scope(
         &self,
         peer: &PeerIdentity,
         now: OffsetDateTime,
-    ) -> (
-        Vec<LocalGrant>,
-        Vec<DelegatedSerial>,
-        BTreeSet<(String, String)>,
-    ) {
+    ) -> CallerRevokeScope {
         let pod = peer.pod_uid.as_str();
         let mut owned: BTreeMap<String, LocalGrant> = BTreeMap::new();
         let mut delegated: BTreeMap<(String, u64), DelegatedSerial> = BTreeMap::new();
         // Tracks `(grant_id, session)` pairs where this caller pod received a delegated cert
         // so a resumed pod filtering by its own session can still match its thread's grant.
         let mut caller_grant_sessions: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut store_error: Option<BrokerError> = None;
+        let mut lineage_error: Option<String> = None;
+        let mut lineage_ambiguous_grants: BTreeSet<String> = BTreeSet::new();
 
         if let Ok(map) = self.local_grants.lock() {
             for g in map.get(pod).into_iter().flatten() {
@@ -1097,42 +1163,62 @@ impl BrokerService {
             self.store.list_active_grants_for_pod(pod, now),
         )
         .await;
-        if let Ok(Ok(grants)) = stored {
-            for g in grants.into_iter().filter(|g| g.pod == pod) {
-                let owner_thread_id = parse_scope_metadata(&g.metadata)
-                    .map(|m| m.owner_thread_id)
-                    .or_else(|| t3_ssh_owner_thread(&g).map(str::to_owned));
-                let entry = owned.entry(g.id.clone()).or_insert_with(|| LocalGrant {
-                    grant_id: g.id.clone(),
-                    owner_pod: g.pod.clone(),
-                    session: g.session.clone(),
-                    owner_thread_id,
-                    serials: Vec::new(),
-                    child_pods: Vec::new(),
-                    expires_at: g.expires_at,
-                });
-                for serial in g.serials {
-                    if !entry.serials.contains(&serial) {
-                        entry.serials.push(serial);
+        match stored {
+            Ok(Ok(grants)) => {
+                for g in grants.into_iter().filter(|g| g.pod == pod) {
+                    let owner_thread_id = parse_scope_metadata(&g.metadata)
+                        .map(|m| m.owner_thread_id)
+                        .or_else(|| t3_ssh_owner_thread(&g).map(str::to_owned));
+                    let entry = owned.entry(g.id.clone()).or_insert_with(|| LocalGrant {
+                        grant_id: g.id.clone(),
+                        owner_pod: g.pod.clone(),
+                        session: g.session.clone(),
+                        owner_thread_id,
+                        serials: Vec::new(),
+                        child_pods: Vec::new(),
+                        expires_at: g.expires_at,
+                    });
+                    for serial in g.serials {
+                        if !entry.serials.contains(&serial) {
+                            entry.serials.push(serial);
+                        }
                     }
-                }
-                for child in extract_child_pods(&g.metadata) {
-                    if !entry.child_pods.contains(&child.pod) {
-                        entry.child_pods.push(child.pod);
+                    for child in extract_child_pods(&g.metadata) {
+                        if !entry.child_pods.contains(&child.pod) {
+                            entry.child_pods.push(child.pod);
+                        }
                     }
                 }
             }
+            Ok(Err(e)) => {
+                self.metrics.record_store_error("list_active_grants");
+                store_error = Some(e);
+            }
+            Err(_) => {
+                self.metrics.record_store_error("list_active_grants");
+                store_error = Some(BrokerError::StoreUnavailable(
+                    "store lookup for pod grants timed out".to_owned(),
+                ));
+            }
         }
 
-        // Resolve verified thread lineage (best-effort within lookup timeout) to support:
-        // 1. Resumed pod on the same verified thread revoking its thread's grant.
+        // Resolve verified thread lineage to support:
+        // 1. Resumed pod on the same verified thread revoking its thread's grants (all kinds).
         // 2. Child / cross-thread pod revoking ONLY its own delegated certificates.
+        // Never silently downgrade a lineage failure to non-member when lineage is needed.
+        let lineage_timeout = StdDuration::from_millis(self.cfg.lineage_lookup_timeout_ms.max(1));
         let caller_lineage =
-            tokio::time::timeout(REVOKE_LOOKUP_TIMEOUT, self.resolve_peer_lineage(peer))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten();
+            match tokio::time::timeout(lineage_timeout, self.resolve_peer_lineage(peer)).await {
+                Ok(Ok(lineage)) => lineage,
+                Ok(Err(e)) => {
+                    lineage_error = Some(e.to_string());
+                    None
+                }
+                Err(_) => {
+                    lineage_error = Some("pod lineage lookup timed out".to_owned());
+                    None
+                }
+            };
 
         if let Some(ref lineage) = caller_lineage {
             if let Ok(map) = self.local_grants.lock() {
@@ -1148,52 +1234,67 @@ impl BrokerService {
             }
         }
 
-        let scoped_stored = tokio::time::timeout(
-            REVOKE_LOOKUP_TIMEOUT,
-            self.store.list_active_scoped_grants(GrantKind::Ssh, now),
-        )
-        .await;
-        if let Ok(Ok(scoped_grants)) = scoped_stored {
-            for g in scoped_grants {
-                if g.state != GrantState::Active || g.expires_at <= now {
-                    continue;
-                }
-                let Some(meta) = parse_scope_metadata(&g.metadata) else {
-                    continue;
-                };
-                let same_owner_thread = caller_lineage
-                    .as_ref()
-                    .is_some_and(|l| l.thread_id == meta.owner_thread_id);
-                if same_owner_thread {
-                    let entry = owned.entry(g.id.clone()).or_insert_with(|| LocalGrant {
-                        grant_id: g.id.clone(),
-                        owner_pod: g.pod.clone(),
-                        session: g.session.clone(),
-                        owner_thread_id: Some(meta.owner_thread_id.clone()),
-                        serials: Vec::new(),
-                        child_pods: Vec::new(),
-                        expires_at: g.expires_at,
-                    });
-                    for serial in &g.serials {
-                        if !entry.serials.contains(serial) {
-                            entry.serials.push(*serial);
-                        }
+        // Query all active grants across all kinds (SSH, db-read, aws-sso-read, etc.) so a
+        // resumed pod on the same verified thread can revoke non-SSH scoped grants too (M2).
+        let active_stored =
+            tokio::time::timeout(REVOKE_LOOKUP_TIMEOUT, self.store.list_active_grants(now)).await;
+        match active_stored {
+            Ok(Ok(all_active)) => {
+                for g in all_active {
+                    if g.state != GrantState::Active || g.expires_at <= now {
+                        continue;
                     }
-                    for child in extract_child_pods(&g.metadata) {
-                        if !entry.child_pods.contains(&child.pod) {
-                            entry.child_pods.push(child.pod);
+                    let scoped_meta = parse_scope_metadata(&g.metadata);
+                    let owner_tid = scoped_meta
+                        .as_ref()
+                        .map(|m| m.owner_thread_id.as_str())
+                        .or_else(|| t3_ssh_owner_thread(&g));
+                    let Some(owner_tid) = owner_tid else {
+                        continue;
+                    };
+                    let same_owner_thread = caller_lineage
+                        .as_ref()
+                        .is_some_and(|l| l.thread_id == owner_tid);
+                    if same_owner_thread {
+                        let entry = owned.entry(g.id.clone()).or_insert_with(|| LocalGrant {
+                            grant_id: g.id.clone(),
+                            owner_pod: g.pod.clone(),
+                            session: g.session.clone(),
+                            owner_thread_id: Some(owner_tid.to_owned()),
+                            serials: Vec::new(),
+                            child_pods: Vec::new(),
+                            expires_at: g.expires_at,
+                        });
+                        for serial in &g.serials {
+                            if !entry.serials.contains(serial) {
+                                entry.serials.push(*serial);
+                            }
                         }
-                    }
-                    for cs in extract_child_serials(&g.metadata) {
-                        if cs.pod == pod {
-                            caller_grant_sessions.insert((g.id.clone(), cs.session));
+                        for child in extract_child_pods(&g.metadata) {
+                            if !entry.child_pods.contains(&child.pod) {
+                                entry.child_pods.push(child.pod);
+                            }
                         }
-                    }
-                } else {
-                    // Child pod or cross-thread grantee: only expose its own issued serials,
-                    // never ownership of the parent grant.
-                    for cs in extract_child_serials(&g.metadata) {
-                        if cs.pod == pod {
+                        for cs in extract_child_serials(&g.metadata) {
+                            if cs.pod == pod {
+                                caller_grant_sessions.insert((g.id.clone(), cs.session));
+                            }
+                        }
+                    } else {
+                        // Child pod or cross-thread grantee: only expose its own issued serials,
+                        // never ownership of the parent grant. When lineage resolution failed,
+                        // check broker-recorded `cs.thread_id`: if it matches `owner_tid` (or is
+                        // missing), refuse to downgrade a resumed pod to child-only revoke.
+                        for cs in extract_child_serials(&g.metadata) {
+                            if cs.pod != pod {
+                                continue;
+                            }
+                            if lineage_error.is_some()
+                                && (cs.thread_id.is_empty() || cs.thread_id == owner_tid)
+                            {
+                                lineage_ambiguous_grants.insert(g.id.clone());
+                                continue;
+                            }
                             caller_grant_sessions.insert((g.id.clone(), cs.session.clone()));
                             delegated
                                 .entry((g.id.clone(), cs.serial))
@@ -1207,17 +1308,34 @@ impl BrokerService {
                     }
                 }
             }
+            Ok(Err(e)) => {
+                self.metrics.record_store_error("list_active_grants");
+                if store_error.is_none() {
+                    store_error = Some(e);
+                }
+            }
+            Err(_) => {
+                self.metrics.record_store_error("list_active_grants");
+                if store_error.is_none() {
+                    store_error = Some(BrokerError::StoreUnavailable(
+                        "store lookup for active grants timed out".to_owned(),
+                    ));
+                }
+            }
         }
 
         // Remove any delegated entries that belong to grants the caller actually owns
         // (same verified thread), so owned-grant revocation handles them uniformly.
         delegated.retain(|(gid, _), _| !owned.contains_key(gid));
 
-        (
-            owned.into_values().collect(),
-            delegated.into_values().collect(),
+        CallerRevokeScope {
+            owned: owned.into_values().collect(),
+            delegated: delegated.into_values().collect(),
             caller_grant_sessions,
-        )
+            store_error,
+            lineage_error,
+            lineage_ambiguous_grants,
+        }
     }
 
     fn forget_grants(&self, pod: &str, grant_ids: &BTreeSet<String>) {
@@ -4833,23 +4951,26 @@ impl BrokerService {
         // Never trust caller-supplied serials or grant ids: resolve ownership from
         // grants this broker issued to the caller pod or its verified thread, plus any
         // delegated certificates issued directly to this caller pod as a child grantee.
-        let (owned, own_delegated, caller_grant_sessions) =
-            self.resolve_caller_revoke_scope(&peer, now).await;
+        let scope = self.resolve_caller_revoke_scope(&peer, now).await;
 
-        let selected_owned: Vec<&LocalGrant> = owned
+        let selected_owned: Vec<&LocalGrant> = scope
+            .owned
             .iter()
             .filter(|g| {
                 req.session.as_deref().is_none_or(|s| {
                     g.session == s
                         || (g.owner_pod != peer.pod_uid
-                            && caller_grant_sessions.contains(&(g.grant_id.clone(), s.to_owned())))
+                            && scope
+                                .caller_grant_sessions
+                                .contains(&(g.grant_id.clone(), s.to_owned())))
                 })
             })
             .filter(|g| req.grant_id.as_deref().is_none_or(|id| g.grant_id == id))
             .filter(|g| req.serial.is_none_or(|s| g.serials.contains(&s)))
             .collect();
 
-        let selected_delegated: Vec<&DelegatedSerial> = own_delegated
+        let selected_delegated: Vec<&DelegatedSerial> = scope
+            .delegated
             .iter()
             .filter(|d| req.session.as_deref().is_none_or(|s| d.session == s))
             .filter(|d| req.grant_id.as_deref().is_none_or(|id| d.grant_id == id))
@@ -4858,18 +4979,63 @@ impl BrokerService {
 
         let filtered = req.grant_id.is_some() || req.serial.is_some();
 
-        if selected_owned.is_empty() && selected_delegated.is_empty() {
-            if filtered {
-                return Err(BrokerError::InvalidRequest(
-                    "grant_id or serial is not owned by the calling pod".to_owned(),
-                ));
+        // H4: Never silently downgrade a lineage resolver failure to a child-only revoke or
+        // non-retryable "no match" when lineage is needed to determine whether the caller is
+        // a resumed same-thread pod.
+        if let Some(ref lineage_err) = scope.lineage_error {
+            let ambiguous_targeted = !scope.lineage_ambiguous_grants.is_empty()
+                && (!filtered
+                    || req
+                        .grant_id
+                        .as_deref()
+                        .is_some_and(|id| scope.lineage_ambiguous_grants.contains(id))
+                    || selected_owned.is_empty());
+            if ambiguous_targeted || (selected_owned.is_empty() && selected_delegated.is_empty()) {
+                return Err(BrokerError::LineageUnavailable(lineage_err.clone()));
             }
-            return Err(BrokerError::GrantError(
-                "no matching active grant or certificate to revoke".to_owned(),
-            ));
         }
 
         let mut first_id: Option<String> = None;
+        let mut confirmed_revoked_grant_ids: BTreeSet<String> = BTreeSet::new();
+        let mut enqueued_any = false;
+
+        if selected_owned.is_empty() && selected_delegated.is_empty() {
+            // H3: Separate store outage from an actual empty grant set.
+            if let Some(store_err) = scope.store_error {
+                if filtered {
+                    return Err(BrokerError::StoreUnavailable(format!(
+                        "cannot verify grant ownership while store is unavailable: {store_err}"
+                    )));
+                }
+                // Unfiltered or session-scoped revoke during store outage: spool a pod-scoped
+                // revocation so it revokes all matching grants of this pod on flush.
+                let tombstone_id = RevokeSpool::new_tombstone_id();
+                let item = SpooledRevocation {
+                    tombstone_id: tombstone_id.clone(),
+                    serial: None,
+                    grant_id: format!("pod:{}", peer.pod_uid),
+                    pod: peer.pod_uid.clone(),
+                    session: req.session.clone(),
+                    nodes: req.nodes.clone(),
+                    reason: reason.clone(),
+                    created_at: now,
+                    record_only: false,
+                    grant_ids: Vec::new(),
+                };
+                self.spool.enqueue_async(item.clone()).await?;
+                let _ = self.revoke_tx.send(item);
+                first_id = Some(tombstone_id);
+                enqueued_any = true;
+            } else if filtered {
+                return Err(BrokerError::InvalidRequest(
+                    "grant_id or serial is not owned by the calling pod".to_owned(),
+                ));
+            } else {
+                return Err(BrokerError::GrantError(
+                    "no matching active grant or certificate to revoke".to_owned(),
+                ));
+            }
+        }
 
         if !selected_owned.is_empty() {
             // Caller owns these grants (directly or as a resumed pod on the same verified thread).
@@ -4913,6 +5079,7 @@ impl BrokerService {
                     self.spool.enqueue_async(item.clone()).await?;
                     let _ = self.revoke_tx.send(item);
                     first_id.get_or_insert(tombstone_id);
+                    enqueued_any = true;
                 }
                 revoked_by_owner
                     .entry(g.owner_pod.clone())
@@ -4945,6 +5112,7 @@ impl BrokerService {
                     };
                     self.spool.enqueue_async(item.clone()).await?;
                     let _ = self.revoke_tx.send(item);
+                    enqueued_any = true;
                 }
             }
 
@@ -4952,12 +5120,24 @@ impl BrokerService {
                 self.forget_grants(owner_pod, ids);
             }
             self.forget_delegated_for_grants(&all_revoked_ids);
-        } else {
+            confirmed_revoked_grant_ids.extend(all_revoked_ids);
+        }
+
+        // H5: Process delegated certificates independently of `selected_owned` so a pod holding
+        // both its own grant(s) and delegated certificate(s) revokes both sets.
+        if !selected_delegated.is_empty() {
             // Child pod or cross-thread grantee: revoke ONLY its own delegated certificate
             // serials (`record_only: true`) and never revoke the parent grant.
+            // H2: Deterministic tombstone ID `grant:<grant_id>:<serial>` plus already-revoked
+            // tracking ensures repeated child revokes are idempotent and cannot flood the feed.
             let mut revoked_serials = BTreeSet::new();
             for d in &selected_delegated {
-                let tombstone_id = RevokeSpool::new_tombstone_id();
+                let tombstone_id = format!("grant:{}:{}", d.grant_id, d.serial);
+                first_id.get_or_insert_with(|| tombstone_id.clone());
+                if self.is_delegated_serial_revoked(&d.grant_id, d.serial, now) {
+                    revoked_serials.insert(d.serial);
+                    continue;
+                }
                 let item = SpooledRevocation {
                     tombstone_id: tombstone_id.clone(),
                     serial: Some(d.serial),
@@ -4972,7 +5152,8 @@ impl BrokerService {
                 };
                 self.spool.enqueue_async(item.clone()).await?;
                 let _ = self.revoke_tx.send(item);
-                first_id.get_or_insert(tombstone_id);
+                enqueued_any = true;
+                self.mark_delegated_serial_revoked(&d.grant_id, d.serial, d.expires_at, now);
                 revoked_serials.insert(d.serial);
             }
             self.forget_delegated_serials(&peer.pod_uid, &revoked_serials);
@@ -4992,7 +5173,8 @@ impl BrokerService {
             Ok(Ok((count, remaining))) => {
                 self.metrics.set_revoke_spool_depth(remaining);
                 self.metrics.record_revoke("ok");
-                (count > 0 && remaining == 0, remaining)
+                let is_flushed = remaining == 0 && (count > 0 || !enqueued_any);
+                (is_flushed, remaining)
             }
             Ok(Err(_)) | Err(_) => {
                 self.metrics.record_store_error("flush_revocation");
@@ -5010,6 +5192,7 @@ impl BrokerService {
             tombstone_id,
             flushed,
             spool_depth,
+            revoked_grant_ids: confirmed_revoked_grant_ids.into_iter().collect(),
         })
     }
 
@@ -5030,6 +5213,7 @@ impl BrokerService {
             .clone()
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| format!("owner '{}' requested revoke", req.actor));
+        let attributed_actor = format!("root_socket:{}", req.actor);
 
         let mut matched: BTreeMap<String, GrantRecord> = BTreeMap::new();
         let mut target_threads: BTreeSet<String> = BTreeSet::new();
@@ -5039,9 +5223,11 @@ impl BrokerService {
 
         let mut store_error: Option<BrokerError> = None;
 
+        // L4: Bound all owner_revoke store reads with REVOKE_LOOKUP_TIMEOUT so local fallback
+        // and spooling never stall through full database retry loops during an outage.
         if let Some(ref gid) = req.grant_id {
-            match self.store.get_grant(gid).await {
-                Ok(Some(g)) if g.state == GrantState::Active => {
+            match tokio::time::timeout(REVOKE_LOOKUP_TIMEOUT, self.store.get_grant(gid)).await {
+                Ok(Ok(Some(g))) if g.state == GrantState::Active => {
                     if req.include_descendants {
                         if let Some(owner_tid) = grant_owner_thread(&g) {
                             target_threads.insert(owner_tid);
@@ -5049,17 +5235,28 @@ impl BrokerService {
                     }
                     matched.insert(g.id.clone(), g);
                 }
-                Ok(_) => {}
-                Err(e) => {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
                     self.metrics.record_store_error("get_grant");
                     store_error = Some(e);
+                }
+                Err(_) => {
+                    self.metrics.record_store_error("get_grant");
+                    store_error = Some(BrokerError::StoreUnavailable(
+                        "owner_revoke get_grant timed out".to_owned(),
+                    ));
                 }
             }
         }
 
         if let Some(ref pod) = req.pod {
-            match self.store.list_active_grants_for_pod(pod, now).await {
-                Ok(grants) => {
+            match tokio::time::timeout(
+                REVOKE_LOOKUP_TIMEOUT,
+                self.store.list_active_grants_for_pod(pod, now),
+            )
+            .await
+            {
+                Ok(Ok(grants)) => {
                     for g in grants {
                         if req.include_descendants {
                             if let Some(owner_tid) = grant_owner_thread(&g) {
@@ -5069,18 +5266,28 @@ impl BrokerService {
                         matched.insert(g.id.clone(), g);
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     self.metrics.record_store_error("list_active_grants");
                     if store_error.is_none() {
                         store_error = Some(e);
+                    }
+                }
+                Err(_) => {
+                    self.metrics.record_store_error("list_active_grants");
+                    if store_error.is_none() {
+                        store_error = Some(BrokerError::StoreUnavailable(
+                            "owner_revoke pod grant lookup timed out".to_owned(),
+                        ));
                     }
                 }
             }
         }
 
         if !target_threads.is_empty() {
-            match self.store.list_active_grants(now).await {
-                Ok(all_active) => {
+            match tokio::time::timeout(REVOKE_LOOKUP_TIMEOUT, self.store.list_active_grants(now))
+                .await
+            {
+                Ok(Ok(all_active)) => {
                     // Seed directly matching threads.
                     for g in &all_active {
                         if grant_owner_thread(g).is_some_and(|t| target_threads.contains(&t)) {
@@ -5088,15 +5295,20 @@ impl BrokerService {
                         }
                     }
                     if req.include_descendants {
-                        // Fixed-point expansion across child_pods thread_ids and recorded
-                        // owner_ancestor_thread_ids to cover the full thread tree.
+                        // Fixed-point expansion across verified parent->child ancestry only.
+                        // M3: Never expand `child_pods` for `ThreadToThread` grants because
+                        // cross-thread grantees are peers, not descendants of the owner thread.
                         loop {
                             let before_threads = target_threads.len();
                             let before_grants = matched.len();
                             for g in matched.values() {
-                                for child in extract_child_pods(&g.metadata) {
-                                    if !child.thread_id.is_empty() {
-                                        target_threads.insert(child.thread_id);
+                                let is_descendant_scope = parse_scope_metadata(&g.metadata)
+                                    .is_some_and(|m| m.scope == GrantScope::ThreadAndChildren);
+                                if is_descendant_scope {
+                                    for child in extract_child_pods(&g.metadata) {
+                                        if !child.thread_id.is_empty() {
+                                            target_threads.insert(child.thread_id);
+                                        }
                                     }
                                 }
                             }
@@ -5127,44 +5339,53 @@ impl BrokerService {
                         }
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     self.metrics.record_store_error("list_active_grants");
                     if store_error.is_none() {
                         store_error = Some(e);
                     }
                 }
+                Err(_) => {
+                    self.metrics.record_store_error("list_active_grants");
+                    if store_error.is_none() {
+                        store_error = Some(BrokerError::StoreUnavailable(
+                            "owner_revoke active grant listing timed out".to_owned(),
+                        ));
+                    }
+                }
             }
         }
 
-        // If the store was unreachable, fall back to in-memory local_grants so owner revokes
-        // still spool tombstones for locally tracked grants while PostgreSQL is down.
+        // H6: Whenever any store read failed (even if another query matched some grants),
+        // supplement with in-memory `local_grants` for any grant not already in `matched`,
+        // revoke everything matched, and surface `incomplete: true` + `incomplete_reason`.
         let mut local_targets: Vec<LocalGrant> = Vec::new();
-        if matched.is_empty() {
-            if let Some(err) = store_error {
-                if let Ok(map) = self.local_grants.lock() {
-                    for grants in map.values() {
-                        for g in grants {
-                            if g.expires_at < now {
-                                continue;
-                            }
-                            let id_match =
-                                req.grant_id.as_deref().is_some_and(|id| g.grant_id == id);
-                            let pod_match = req.pod.as_deref().is_some_and(|p| g.owner_pod == p);
-                            let thread_match = g
-                                .owner_thread_id
-                                .as_deref()
-                                .is_some_and(|t| target_threads.contains(t));
-                            if id_match || pod_match || thread_match {
-                                local_targets.push(g.clone());
-                            }
+        let (incomplete, incomplete_reason) = if let Some(err) = store_error {
+            if let Ok(map) = self.local_grants.lock() {
+                for grants in map.values() {
+                    for g in grants {
+                        if g.expires_at < now || matched.contains_key(&g.grant_id) {
+                            continue;
+                        }
+                        let id_match = req.grant_id.as_deref().is_some_and(|id| g.grant_id == id);
+                        let pod_match = req.pod.as_deref().is_some_and(|p| g.owner_pod == p);
+                        let thread_match = g
+                            .owner_thread_id
+                            .as_deref()
+                            .is_some_and(|t| target_threads.contains(t));
+                        if id_match || pod_match || thread_match {
+                            local_targets.push(g.clone());
                         }
                     }
                 }
-                if local_targets.is_empty() {
-                    return Err(err);
-                }
             }
-        }
+            if matched.is_empty() && local_targets.is_empty() {
+                return Err(err);
+            }
+            (true, Some(err.to_string()))
+        } else {
+            (false, None)
+        };
 
         if matched.is_empty() && local_targets.is_empty() {
             return Err(BrokerError::GrantError(
@@ -5177,106 +5398,104 @@ impl BrokerService {
         let mut revoked_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut all_revoked_ids: BTreeSet<String> = BTreeSet::new();
 
-        if !matched.is_empty() {
-            for g in matched.values() {
-                let serials: Vec<Option<u64>> = if g.serials.is_empty() {
-                    vec![None]
-                } else {
-                    g.serials.iter().copied().map(Some).collect()
+        for g in matched.values() {
+            let serials: Vec<Option<u64>> = if g.serials.is_empty() {
+                vec![None]
+            } else {
+                g.serials.iter().copied().map(Some).collect()
+            };
+            for serial in serials {
+                let tid = RevokeSpool::new_tombstone_id();
+                let item = SpooledRevocation {
+                    tombstone_id: tid.clone(),
+                    serial,
+                    grant_id: g.id.clone(),
+                    pod: g.pod.clone(),
+                    session: Some(g.session.clone()),
+                    nodes: g.nodes.clone(),
+                    reason: reason.clone(),
+                    created_at: now,
+                    record_only: false,
+                    grant_ids: vec![g.id.clone()],
                 };
-                for serial in serials {
-                    let tid = RevokeSpool::new_tombstone_id();
-                    let item = SpooledRevocation {
-                        tombstone_id: tid.clone(),
-                        serial,
-                        grant_id: g.id.clone(),
-                        pod: g.pod.clone(),
-                        session: Some(g.session.clone()),
-                        nodes: g.nodes.clone(),
-                        reason: reason.clone(),
-                        created_at: now,
-                        record_only: false,
-                        grant_ids: vec![g.id.clone()],
-                    };
-                    self.spool.enqueue_async(item.clone()).await?;
-                    let _ = self.revoke_tx.send(item);
-                    tombstone_ids.push(tid);
-                }
-                for child in extract_child_pods(&g.metadata) {
-                    let tid = format!("grant:{}:child-pod:{}", g.id, child.pod);
-                    let item = SpooledRevocation {
-                        tombstone_id: tid.clone(),
-                        serial: None,
-                        grant_id: g.id.clone(),
-                        pod: child.pod,
-                        session: None,
-                        nodes: g.nodes.clone(),
-                        reason: reason.clone(),
-                        created_at: now,
-                        record_only: true,
-                        grant_ids: Vec::new(),
-                    };
-                    self.spool.enqueue_async(item.clone()).await?;
-                    let _ = self.revoke_tx.send(item);
-                    tombstone_ids.push(tid);
-                }
-                revoked_grant_ids.push(g.id.clone());
-                revoked_by_owner
-                    .entry(g.pod.clone())
-                    .or_default()
-                    .insert(g.id.clone());
-                all_revoked_ids.insert(g.id.clone());
+                self.spool.enqueue_async(item.clone()).await?;
+                let _ = self.revoke_tx.send(item);
+                tombstone_ids.push(tid);
             }
-        } else {
-            for g in &local_targets {
-                let serials: Vec<Option<u64>> = if g.serials.is_empty() {
-                    vec![None]
-                } else {
-                    g.serials.iter().copied().map(Some).collect()
+            for child in extract_child_pods(&g.metadata) {
+                let tid = format!("grant:{}:child-pod:{}", g.id, child.pod);
+                let item = SpooledRevocation {
+                    tombstone_id: tid.clone(),
+                    serial: None,
+                    grant_id: g.id.clone(),
+                    pod: child.pod,
+                    session: None,
+                    nodes: g.nodes.clone(),
+                    reason: reason.clone(),
+                    created_at: now,
+                    record_only: true,
+                    grant_ids: Vec::new(),
                 };
-                for serial in serials {
-                    let tid = RevokeSpool::new_tombstone_id();
-                    let item = SpooledRevocation {
-                        tombstone_id: tid.clone(),
-                        serial,
-                        grant_id: g.grant_id.clone(),
-                        pod: g.owner_pod.clone(),
-                        session: Some(g.session.clone()),
-                        nodes: Vec::new(),
-                        reason: reason.clone(),
-                        created_at: now,
-                        record_only: false,
-                        grant_ids: vec![g.grant_id.clone()],
-                    };
-                    self.spool.enqueue_async(item.clone()).await?;
-                    let _ = self.revoke_tx.send(item);
-                    tombstone_ids.push(tid);
-                }
-                for child_pod in &g.child_pods {
-                    let tid = format!("grant:{}:child-pod:{child_pod}", g.grant_id);
-                    let item = SpooledRevocation {
-                        tombstone_id: tid.clone(),
-                        serial: None,
-                        grant_id: g.grant_id.clone(),
-                        pod: child_pod.clone(),
-                        session: None,
-                        nodes: Vec::new(),
-                        reason: reason.clone(),
-                        created_at: now,
-                        record_only: true,
-                        grant_ids: Vec::new(),
-                    };
-                    self.spool.enqueue_async(item.clone()).await?;
-                    let _ = self.revoke_tx.send(item);
-                    tombstone_ids.push(tid);
-                }
-                revoked_grant_ids.push(g.grant_id.clone());
-                revoked_by_owner
-                    .entry(g.owner_pod.clone())
-                    .or_default()
-                    .insert(g.grant_id.clone());
-                all_revoked_ids.insert(g.grant_id.clone());
+                self.spool.enqueue_async(item.clone()).await?;
+                let _ = self.revoke_tx.send(item);
+                tombstone_ids.push(tid);
             }
+            revoked_grant_ids.push(g.id.clone());
+            revoked_by_owner
+                .entry(g.pod.clone())
+                .or_default()
+                .insert(g.id.clone());
+            all_revoked_ids.insert(g.id.clone());
+        }
+
+        for g in &local_targets {
+            let serials: Vec<Option<u64>> = if g.serials.is_empty() {
+                vec![None]
+            } else {
+                g.serials.iter().copied().map(Some).collect()
+            };
+            for serial in serials {
+                let tid = RevokeSpool::new_tombstone_id();
+                let item = SpooledRevocation {
+                    tombstone_id: tid.clone(),
+                    serial,
+                    grant_id: g.grant_id.clone(),
+                    pod: g.owner_pod.clone(),
+                    session: Some(g.session.clone()),
+                    nodes: Vec::new(),
+                    reason: reason.clone(),
+                    created_at: now,
+                    record_only: false,
+                    grant_ids: vec![g.grant_id.clone()],
+                };
+                self.spool.enqueue_async(item.clone()).await?;
+                let _ = self.revoke_tx.send(item);
+                tombstone_ids.push(tid);
+            }
+            for child_pod in &g.child_pods {
+                let tid = format!("grant:{}:child-pod:{child_pod}", g.grant_id);
+                let item = SpooledRevocation {
+                    tombstone_id: tid.clone(),
+                    serial: None,
+                    grant_id: g.grant_id.clone(),
+                    pod: child_pod.clone(),
+                    session: None,
+                    nodes: Vec::new(),
+                    reason: reason.clone(),
+                    created_at: now,
+                    record_only: true,
+                    grant_ids: Vec::new(),
+                };
+                self.spool.enqueue_async(item.clone()).await?;
+                let _ = self.revoke_tx.send(item);
+                tombstone_ids.push(tid);
+            }
+            revoked_grant_ids.push(g.grant_id.clone());
+            revoked_by_owner
+                .entry(g.owner_pod.clone())
+                .or_default()
+                .insert(g.grant_id.clone());
+            all_revoked_ids.insert(g.grant_id.clone());
         }
 
         for (owner_pod, ids) in &revoked_by_owner {
@@ -5306,40 +5525,91 @@ impl BrokerService {
             }
         };
 
-        // Best-effort lifecycle event and audit records for each owner-revoked grant.
-        if flushed {
-            for g in matched.values() {
-                let event = NewGrantEvent {
-                    grant_id: g.id.clone(),
-                    event_type: "owner_revoke".to_owned(),
-                    actor: req.actor.clone(),
-                    details: json!({
+        // M4: Always record lifecycle event and audit records for every owner-revoked grant
+        // (even when `flushed` is false during a store outage), clearly distinguishing the
+        // root-socket UID auth source from the self-reported `actor`. Fall back to structured
+        // stderr logging and increment `audit_write_failure` if the store rejects the write.
+        let audit_result = if flushed && !incomplete {
+            "ok"
+        } else {
+            "spooled_or_incomplete"
+        };
+        let audit_targets: Vec<(String, String, String, String)> = matched
+            .values()
+            .map(|g| {
+                (
+                    g.id.clone(),
+                    g.kind.as_str().to_owned(),
+                    g.pod.clone(),
+                    g.session.clone(),
+                )
+            })
+            .chain(local_targets.iter().map(|g| {
+                (
+                    g.grant_id.clone(),
+                    "unknown".to_owned(),
+                    g.owner_pod.clone(),
+                    g.session.clone(),
+                )
+            }))
+            .collect();
+
+        for (gid, kind, pod, session) in audit_targets {
+            let details = json!({
+                "grant_id": gid,
+                "reason": reason,
+                "include_descendants": req.include_descendants,
+                "self_reported_actor": req.actor,
+                "auth_source": "root_node_socket_uid",
+                "flushed": flushed,
+                "incomplete": incomplete,
+            });
+            let event = NewGrantEvent {
+                grant_id: gid.clone(),
+                event_type: "owner_revoke".to_owned(),
+                actor: attributed_actor.clone(),
+                details: details.clone(),
+                created_at: now,
+            };
+            let event_ok = matches!(
+                tokio::time::timeout(REVOKE_LOOKUP_TIMEOUT, self.store.append_grant_event(&event))
+                    .await,
+                Ok(Ok(_))
+            );
+            if !event_ok {
+                self.metrics.record_audit_write_failure("grant_event");
+            }
+            let audit = NewAuditRecord {
+                kind,
+                action: "owner_revoke".to_owned(),
+                pod: Some(pod.clone()),
+                session: Some(session),
+                issuer: Some("root_node_socket".to_owned()),
+                approver: Some(attributed_actor.clone()),
+                result: audit_result.to_owned(),
+                details: details.clone(),
+                created_at: now,
+            };
+            let audit_ok = matches!(
+                tokio::time::timeout(REVOKE_LOOKUP_TIMEOUT, self.store.append_audit(&audit)).await,
+                Ok(Ok(_))
+            );
+            if !audit_ok {
+                self.metrics.record_audit_write_failure("audit");
+                eprintln!(
+                    "keywarden-broker: owner_revoke audit fallback: {}",
+                    json!({
+                        "action": "owner_revoke",
+                        "grant_id": gid,
+                        "pod": pod,
+                        "approver": attributed_actor,
+                        "self_reported_actor": req.actor,
+                        "auth_source": "root_node_socket_uid",
                         "reason": reason,
-                        "include_descendants": req.include_descendants,
-                    }),
-                    created_at: now,
-                };
-                if self.store.append_grant_event(&event).await.is_err() {
-                    self.metrics.record_audit_write_failure("grant_event");
-                }
-                let audit = NewAuditRecord {
-                    kind: g.kind.as_str().to_owned(),
-                    action: "owner_revoke".to_owned(),
-                    pod: Some(g.pod.clone()),
-                    session: Some(g.session.clone()),
-                    issuer: Some("owner".to_owned()),
-                    approver: Some(req.actor.clone()),
-                    result: "ok".to_owned(),
-                    details: json!({
-                        "grant_id": g.id,
-                        "reason": reason,
-                        "include_descendants": req.include_descendants,
-                    }),
-                    created_at: now,
-                };
-                if self.store.append_audit(&audit).await.is_err() {
-                    self.metrics.record_audit_write_failure("audit");
-                }
+                        "flushed": flushed,
+                        "incomplete": incomplete,
+                    })
+                );
             }
         }
 
@@ -5351,6 +5621,8 @@ impl BrokerService {
             tombstone_ids,
             flushed,
             spool_depth,
+            incomplete,
+            incomplete_reason,
         })
     }
 
@@ -5658,14 +5930,28 @@ impl BrokerService {
     }
 
     /// Handles node-socket `list_revocations` (root-only) with row and byte paging, omitted
-    /// free-text `reason`, and an explicit `incomplete` degraded flag when the backing store
-    /// or spool read fails.
+    /// free-text `reason` and `nodes`, and an explicit `incomplete` degraded flag when the
+    /// backing store or spool read fails.
     pub async fn list_revocations_page(
         &self,
         after_id: i64,
         node: Option<&str>,
         limit: Option<usize>,
         max_bytes: Option<usize>,
+    ) -> Result<RevocationFeedPage, BrokerError> {
+        self.list_revocations_page_with_spool(after_id, node, limit, max_bytes, None)
+            .await
+    }
+
+    /// Paged `list_revocations` supporting continuation across locally spooled entries via
+    /// `spool_cursor` (M1) so clients never loop when spooled entries exceed one page.
+    pub async fn list_revocations_page_with_spool(
+        &self,
+        after_id: i64,
+        node: Option<&str>,
+        limit: Option<usize>,
+        max_bytes: Option<usize>,
+        spool_cursor: Option<&str>,
     ) -> Result<RevocationFeedPage, BrokerError> {
         let t0 = Instant::now();
         let now = self.now();
@@ -5700,9 +5986,10 @@ impl BrokerService {
 
         // Populate the derived SSH principal for stored child-pod tombstones so nodes
         // terminate active child SSH sessions immediately, and omit free-text `reason`
-        // from the node feed (F-02).
+        // and `nodes` from the node feed (F-02, H2).
         for rec in &mut db_records {
             rec.reason.clear();
+            rec.nodes.clear();
             if rec.serial.is_none()
                 && rec.user.is_none()
                 && !rec.pod.is_empty()
@@ -5735,13 +6022,24 @@ impl BrokerService {
         }
 
         // Include locally spooled tombstones not yet flushed to PostgreSQL so the local node
-        // applies revocations even while PostgreSQL is down, still respecting the page budget.
+        // applies revocations even while PostgreSQL is down, still respecting the page budget
+        // and advancing `next_spool_cursor` cleanly across pages (M1).
+        let mut last_spool_cursor: Option<String> = None;
+        let mut spool_truncated = false;
         let spooled = self.spool.list_async().await;
         self.metrics
             .set_spool_quarantined(self.spool.quarantined_total());
         match spooled {
             Ok(pending) => {
-                for (_, item) in pending {
+                for (path, item) in pending {
+                    let file_key = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(item.tombstone_id.as_str())
+                        .to_owned();
+                    if spool_cursor.is_some_and(|cursor| file_key.as_str() <= cursor) {
+                        continue;
+                    }
                     if seen_tids.contains(item.tombstone_id.as_str()) {
                         continue;
                     }
@@ -5759,7 +6057,7 @@ impl BrokerService {
                         serial: item.serial,
                         grant_id: item.grant_id,
                         pod: item.pod,
-                        nodes: item.nodes,
+                        nodes: Vec::new(),
                         reason: String::new(),
                         created_at: item.created_at,
                         user,
@@ -5770,11 +6068,13 @@ impl BrokerService {
                             || used_bytes.saturating_add(rec_bytes) > byte_budget)
                     {
                         has_more = true;
+                        spool_truncated = true;
                         break;
                     }
                     if let Some(ref tid) = rec.tombstone_id {
                         seen_tids.insert(tid.clone());
                     }
+                    last_spool_cursor = Some(file_key);
                     used_bytes = used_bytes.saturating_add(rec_bytes);
                     page.push(rec);
                 }
@@ -5783,6 +6083,11 @@ impl BrokerService {
                 incomplete = true;
             }
         }
+        let next_spool_cursor = if spool_truncated {
+            last_spool_cursor
+        } else {
+            None
+        };
 
         if let Some(node_name) = node.map(str::trim).filter(|n| !n.is_empty()) {
             if !incomplete || !page.is_empty() {
@@ -5801,6 +6106,7 @@ impl BrokerService {
             has_more,
             next_cursor,
             incomplete,
+            next_spool_cursor,
         })
     }
 }
@@ -5911,6 +6217,7 @@ fn validate_bounded_text(
     field: &str,
     value: &str,
     max_chars: usize,
+    max_bytes: usize,
     allow_empty: bool,
 ) -> Result<(), BrokerError> {
     if !allow_empty && value.trim().is_empty() {
@@ -5923,9 +6230,9 @@ fn validate_bounded_text(
             "{field} must not contain NUL or control characters"
         )));
     }
-    if value.chars().count() > max_chars {
+    if value.chars().count() > max_chars || value.len() > max_bytes {
         return Err(BrokerError::InvalidRequest(format!(
-            "{field} exceeds maximum length of {max_chars} characters"
+            "{field} exceeds maximum length ({max_chars} chars / {max_bytes} bytes)"
         )));
     }
     Ok(())
@@ -5933,13 +6240,31 @@ fn validate_bounded_text(
 
 fn validate_revoke_request(req: &RevokeRequest) -> Result<(), BrokerError> {
     if let Some(ref reason) = req.reason {
-        validate_bounded_text("reason", reason, MAX_REVOKE_REASON_CHARS, true)?;
+        validate_bounded_text(
+            "reason",
+            reason,
+            MAX_REVOKE_REASON_CHARS,
+            MAX_REVOKE_REASON_BYTES,
+            true,
+        )?;
     }
     if let Some(ref session) = req.session {
-        validate_bounded_text("session", session, MAX_REVOKE_SESSION_CHARS, false)?;
+        validate_bounded_text(
+            "session",
+            session,
+            MAX_REVOKE_SESSION_CHARS,
+            MAX_REVOKE_SESSION_CHARS,
+            false,
+        )?;
     }
     if let Some(ref grant_id) = req.grant_id {
-        validate_bounded_text("grant_id", grant_id, MAX_REVOKE_GRANT_ID_CHARS, false)?;
+        validate_bounded_text(
+            "grant_id",
+            grant_id,
+            MAX_REVOKE_GRANT_ID_CHARS,
+            MAX_REVOKE_GRANT_ID_CHARS,
+            false,
+        )?;
     }
     if req.nodes.len() > MAX_REVOKE_NODES {
         return Err(BrokerError::InvalidRequest(format!(
@@ -5947,29 +6272,65 @@ fn validate_revoke_request(req: &RevokeRequest) -> Result<(), BrokerError> {
         )));
     }
     for node in &req.nodes {
-        validate_bounded_text("node", node, MAX_REVOKE_NODE_NAME_CHARS, false)?;
+        validate_bounded_text(
+            "node",
+            node,
+            MAX_REVOKE_NODE_NAME_CHARS,
+            MAX_REVOKE_NODE_NAME_CHARS,
+            false,
+        )?;
     }
     Ok(())
 }
 
 fn validate_owner_revoke_request(req: &OwnerRevokeRequest) -> Result<(), BrokerError> {
-    validate_bounded_text("actor", &req.actor, MAX_OWNER_FIELD_CHARS, false)?;
+    validate_bounded_text(
+        "actor",
+        &req.actor,
+        MAX_OWNER_FIELD_CHARS,
+        MAX_OWNER_FIELD_CHARS,
+        false,
+    )?;
     if req.grant_id.is_none() && req.pod.is_none() && req.thread_id.is_none() {
         return Err(BrokerError::InvalidRequest(
             "owner_revoke requires at least one of grant_id, pod, or thread_id".to_owned(),
         ));
     }
     if let Some(ref grant_id) = req.grant_id {
-        validate_bounded_text("grant_id", grant_id, MAX_REVOKE_GRANT_ID_CHARS, false)?;
+        validate_bounded_text(
+            "grant_id",
+            grant_id,
+            MAX_REVOKE_GRANT_ID_CHARS,
+            MAX_REVOKE_GRANT_ID_CHARS,
+            false,
+        )?;
     }
     if let Some(ref pod) = req.pod {
-        validate_bounded_text("pod", pod, MAX_OWNER_FIELD_CHARS, false)?;
+        validate_bounded_text(
+            "pod",
+            pod,
+            MAX_OWNER_FIELD_CHARS,
+            MAX_OWNER_FIELD_CHARS,
+            false,
+        )?;
     }
     if let Some(ref thread_id) = req.thread_id {
-        validate_bounded_text("thread_id", thread_id, MAX_OWNER_FIELD_CHARS, false)?;
+        validate_bounded_text(
+            "thread_id",
+            thread_id,
+            MAX_OWNER_FIELD_CHARS,
+            MAX_OWNER_FIELD_CHARS,
+            false,
+        )?;
     }
     if let Some(ref reason) = req.reason {
-        validate_bounded_text("reason", reason, MAX_REVOKE_REASON_CHARS, true)?;
+        validate_bounded_text(
+            "reason",
+            reason,
+            MAX_REVOKE_REASON_CHARS,
+            MAX_REVOKE_REASON_BYTES,
+            true,
+        )?;
     }
     Ok(())
 }

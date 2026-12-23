@@ -208,6 +208,8 @@ pub enum NodeRequest {
         limit: Option<usize>,
         #[serde(default)]
         max_bytes: Option<usize>,
+        #[serde(default)]
+        spool_cursor: Option<String>,
     },
     OwnerRevoke(OwnerRevokeRequest),
 }
@@ -229,6 +231,8 @@ pub enum NodeResponse {
         next_cursor: i64,
         #[serde(default)]
         incomplete: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_spool_cursor: Option<String>,
     },
     OwnerRevoke {
         ok: bool,
@@ -1109,9 +1113,16 @@ async fn dispatch_node(line: &str, service: &BrokerService) -> NodeResponse {
             node,
             limit,
             max_bytes,
+            spool_cursor,
         } => {
             match service
-                .list_revocations_page(after_id, node.as_deref(), limit, max_bytes)
+                .list_revocations_page_with_spool(
+                    after_id,
+                    node.as_deref(),
+                    limit,
+                    max_bytes,
+                    spool_cursor.as_deref(),
+                )
                 .await
             {
                 Ok(page) => NodeResponse::ListRevocations {
@@ -1120,6 +1131,7 @@ async fn dispatch_node(line: &str, service: &BrokerService) -> NodeResponse {
                     has_more: page.has_more,
                     next_cursor: page.next_cursor,
                     incomplete: page.incomplete,
+                    next_spool_cursor: page.next_spool_cursor,
                 },
                 Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
             }
