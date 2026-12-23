@@ -724,7 +724,10 @@ fn unix_socket_broker_client_round_trip() {
     assert_eq!(status.grants.len(), 1);
     assert_eq!(status.grants[0].grant_id, "grant-1");
     assert_eq!(status.grants[0].kind, AccessKind::Ssh);
-    assert_eq!(status.grants[0].target.nodes, Some(vec!["node-a".to_owned()]));
+    assert_eq!(
+        status.grants[0].target.nodes,
+        Some(vec!["node-a".to_owned()])
+    );
     assert!(status.grants[0].remaining_seconds > 0);
 
     let revoked_one = client
@@ -1917,7 +1920,9 @@ fn web_approval_grant_scope_selection_and_validation() {
             ("Authorization", TEST_WEB_AUTH_HEADER),
             ("Origin", &same_origin),
         ],
-        Some(r#"{"grant_scope":"thread_to_thread","target_threads":["thread-peer-a","thread-peer-b"]}"#),
+        Some(
+            r#"{"grant_scope":"thread_to_thread","target_threads":["thread-peer-a","thread-peer-b"]}"#,
+        ),
     );
     assert_eq!(status, 200);
     let approve2: Value = serde_json::from_str(&approve2_body).expect("approve2 JSON");
@@ -2446,9 +2451,7 @@ fn web_blocks_unauth_dns_rebinding_origin_mismatch_and_forged_approver() {
     // + Sec-Fetch-Site: same-origin (and even a valid Bearer token). Must be rejected with 403.
     let rebind_host = format!("evil.example:{}", addr.port());
     let rebind_origin = format!("http://{rebind_host}");
-    let rebind_get = format!(
-        "GET / HTTP/1.1\r\nHost: {rebind_host}\r\nConnection: close\r\n\r\n"
-    );
+    let rebind_get = format!("GET / HTTP/1.1\r\nHost: {rebind_host}\r\nConnection: close\r\n\r\n");
     let (status, _, _) = send_raw_http_bytes(addr, rebind_get.as_bytes());
     assert_eq!(status, 403);
 

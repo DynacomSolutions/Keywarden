@@ -815,7 +815,9 @@ fn validate_bearer_token(token: &str) -> Result<(), &'static str> {
             .chars()
             .any(|c| c.is_ascii_control() || c.is_whitespace())
     {
-        return Err("web UI bearer token must be non-empty without whitespace or control characters");
+        return Err(
+            "web UI bearer token must be non-empty without whitespace or control characters",
+        );
     }
     Ok(())
 }
@@ -825,7 +827,9 @@ fn validate_owner_principal(principal: &str) -> Result<(), &'static str> {
         || principal.trim() != principal
         || principal.chars().any(char::is_control)
     {
-        return Err("web UI owner principal must be non-empty, trimmed and without control characters");
+        return Err(
+            "web UI owner principal must be non-empty, trimmed and without control characters",
+        );
     }
     Ok(())
 }
@@ -906,10 +910,7 @@ fn check_allowed_host(
 }
 
 /// Verifies the owner bearer token using constant-time SHA-256 digest comparison.
-fn check_bearer_auth(
-    req: &HttpRequest,
-    security: &WebSecurityPolicy,
-) -> Result<(), &'static str> {
+fn check_bearer_auth(req: &HttpRequest, security: &WebSecurityPolicy) -> Result<(), &'static str> {
     let Some(raw_auth) = req.headers.get("authorization") else {
         return Err("missing Authorization Bearer token");
     };
@@ -1171,14 +1172,14 @@ fn read_http_request(
         if let Some((name, value)) = trimmed.split_once(':') {
             let key = name.trim().to_ascii_lowercase();
             if key == "transfer-encoding" {
+                return Err((400, "Bad Request", "Transfer-Encoding is not supported"));
+            }
+            if is_single_value_security_header(&key) && headers.contains_key(&key) {
                 return Err((
                     400,
                     "Bad Request",
-                    "Transfer-Encoding is not supported",
+                    "duplicate security-critical HTTP header",
                 ));
-            }
-            if is_single_value_security_header(&key) && headers.contains_key(&key) {
-                return Err((400, "Bad Request", "duplicate security-critical HTTP header"));
             }
             headers.insert(key, value.trim().to_owned());
         } else {

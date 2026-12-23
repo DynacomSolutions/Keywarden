@@ -1134,12 +1134,13 @@ fn convert_broker_status(wire: BrokerStatusWire, session_filter: Option<&str>) -
         else {
             continue;
         };
-        let remaining_seconds = parse_utc_rfc3339(&g.expires_at, "expires_at")
-            .ok()
-            .map_or(0, |exp| {
-                let diff = (exp - now).whole_seconds();
-                u64::try_from(diff).unwrap_or(0)
-            });
+        let remaining_seconds =
+            parse_utc_rfc3339(&g.expires_at, "expires_at")
+                .ok()
+                .map_or(0, |exp| {
+                    let diff = (exp - now).whole_seconds();
+                    u64::try_from(diff).unwrap_or(0)
+                });
         grants.push(ActiveGrant {
             grant_id: g.id,
             kind,
