@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use keywarden_token::accept::{
+    classify_tcp_accept_error, sleep_interruptible, AcceptBackoff, AcceptErrorClass,
+};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -308,8 +311,7 @@ impl WebServer {
     /// Runs the HTTP server in the foreground until an unrecoverable accept error occurs.
     pub fn serve(self) -> std::io::Result<()> {
         let stop = Arc::new(AtomicBool::new(false));
-        self.serve_until(stop);
-        Ok(())
+        self.serve_until(stop)
     }
 
     /// Spawns the HTTP server on a background thread and returns a shutdown handle.
@@ -319,7 +321,9 @@ impl WebServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
         let join = thread::spawn(move || {
-            self.serve_until(stop_clone);
+            if let Err(err) = self.serve_until(stop_clone) {
+                eprintln!("keywarden-mcp: error: web server exited on fatal accept error: {err}");
+            }
         });
         WebServerHandle {
             local_addr,
@@ -328,17 +332,42 @@ impl WebServer {
         }
     }
 
-    fn serve_until(self, stop: Arc<AtomicBool>) {
+    fn serve_until(self, stop: Arc<AtomicBool>) -> io::Result<()> {
         let active_conns = Arc::new(AtomicUsize::new(0));
-        for incoming in self.listener.incoming() {
+        let mut backoff = AcceptBackoff::new();
+        loop {
             if stop.load(Ordering::SeqCst) {
-                break;
+                return Ok(());
             }
-            let Ok(mut stream) = incoming else {
-                continue;
+            let mut stream = match self.listener.accept() {
+                Ok((stream, _)) => {
+                    backoff.reset();
+                    stream
+                }
+                Err(err) => {
+                    if stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    match classify_tcp_accept_error(&err) {
+                        AcceptErrorClass::Transient => {
+                            let delay = backoff.next_delay();
+                            eprintln!(
+                                "keywarden-mcp: warning: web transient accept error ({err}); backing off {}ms",
+                                delay.as_millis()
+                            );
+                            sleep_interruptible(&stop, delay);
+                            continue;
+                        }
+                        AcceptErrorClass::Fatal => {
+                            eprintln!("keywarden-mcp: error: web fatal accept error: {err}");
+                            stop.store(true, Ordering::SeqCst);
+                            return Err(err);
+                        }
+                    }
+                }
             };
             if stop.load(Ordering::SeqCst) {
-                break;
+                return Ok(());
             }
             let Some(guard) = ConnectionGuard::try_acquire(&active_conns, MAX_CONNS) else {
                 let resp = json_response(

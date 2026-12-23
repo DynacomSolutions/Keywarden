@@ -3,9 +3,13 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use keywarden_token::accept::{
+    classify_unix_accept_error, AcceptBackoff, AcceptErrorClass, FATAL_DRAIN_GRACE,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
@@ -36,6 +40,8 @@ pub struct ShadowServer {
     allowed_uid: u32,
     service: Arc<BrokerService>,
     compare_timeout: Duration,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
+    fatal_drain_grace: Duration,
 }
 
 impl std::fmt::Debug for ShadowServer {
@@ -80,7 +86,30 @@ impl ShadowServer {
             allowed_uid,
             service,
             compare_timeout: DEFAULT_COMPARE_TIMEOUT,
+            fatal_shutdown: None,
+            fatal_drain_grace: FATAL_DRAIN_GRACE,
         })
+    }
+
+    /// Configures a shared shutdown sender, readiness flag, and fatal-shutdown
+    /// flag updated immediately upon a fatal listener `accept()` error (before
+    /// draining open connections) so sibling listeners also apply a bounded drain.
+    #[must_use]
+    pub fn with_fatal_shutdown(
+        mut self,
+        shutdown_tx: watch::Sender<bool>,
+        ready: Arc<AtomicBool>,
+        fatal_flag: Arc<AtomicBool>,
+    ) -> Self {
+        self.fatal_shutdown = Some((shutdown_tx, ready, fatal_flag));
+        self
+    }
+
+    /// Overrides the bounded drain grace period used after a fatal `accept()` error.
+    #[must_use]
+    pub fn with_fatal_drain_grace(mut self, grace: Duration) -> Self {
+        self.fatal_drain_grace = grace;
+        self
     }
 
     /// Overrides the per-compare timeout (default 5 s).
@@ -100,18 +129,23 @@ impl ShadowServer {
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let mut tasks = JoinSet::new();
         let sem = Arc::new(Semaphore::new(MAX_SHADOW_CONNS));
+        let mut backoff = AcceptBackoff::new();
 
-        loop {
+        let result = loop {
+            if *shutdown.borrow_and_update() {
+                break Ok(());
+            }
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break Ok(());
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
+                            backoff.reset();
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                                 self.service.metrics().record_shadow_dropped();
                                 continue;
@@ -124,21 +158,62 @@ impl ShadowServer {
                                 handle_shadow_conn(stream, allowed_uid, svc, compare_timeout).await;
                             });
                         }
-                        Err(e) => return Err(BrokerError::Io(format!("shadow accept error: {e}"))),
+                        Err(e) => match classify_unix_accept_error(&e) {
+                            AcceptErrorClass::Transient => {
+                                let delay = backoff.next_delay();
+                                eprintln!(
+                                    "keywarden-broker: warning: shadow transient accept error ({e}); backing off {}ms",
+                                    delay.as_millis()
+                                );
+                                tokio::select! {
+                                    changed = shutdown.changed() => {
+                                        if changed.is_err() || *shutdown.borrow() {
+                                            break Ok(());
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            AcceptErrorClass::Fatal => {
+                                if let Some((tx, ready, flag)) = &self.fatal_shutdown {
+                                    flag.store(true, Ordering::Release);
+                                    ready.store(false, Ordering::Release);
+                                    let _ = tx.send(true);
+                                }
+                                eprintln!("keywarden-broker: error: shadow fatal accept error: {e}");
+                                break Err(BrokerError::Io(format!("shadow accept error: {e}")));
+                            }
+                        }
                     }
                 }
             }
-        }
+        };
 
         drop(self.listener);
-        while tasks.join_next().await.is_some() {}
+        let is_fatal_shutdown = result.is_err()
+            || self
+                .fatal_shutdown
+                .as_ref()
+                .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire));
+        if is_fatal_shutdown {
+            let _ = tokio::time::timeout(self.fatal_drain_grace, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if !tasks.is_empty() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
+        } else {
+            while tasks.join_next().await.is_some() {}
+        }
         // Remove the path only when it still matches the inode this server created.
         if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
             if (meta.dev(), meta.ino()) == self.socket_id {
                 let _ = fs::remove_file(&self.socket_path);
             }
         }
-        Ok(())
+        result
     }
 }
 
