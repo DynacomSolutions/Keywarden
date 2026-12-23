@@ -9,25 +9,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
-use futures_util::{pin_mut, TryStreamExt};
 use keywarden_token::format_utc_rfc3339;
 use rustls::RootCertStore;
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{Client, Config as PgConfig, NoTls, Row};
+use tokio_postgres::{CancelToken, Client, Config as PgConfig, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::backend::{DbBackend, DbQueryResult};
 use crate::error::DbGateError;
 use crate::role::{parse_role_name, validate_group_name, validate_tenant};
+use crate::sql_guard::strip_trailing_semicolon;
 
 /// Connect timeout applied to PostgreSQL connections.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded timeout for query cancellation and rollback cleanup.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum number of rows fetched per server-side portal round-trip.
+const PORTAL_FETCH_BATCH: i32 = 64;
 /// Default outer timeout for mint, list, drop, and ping operations.
 pub const DEFAULT_MINT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default outer timeout for read-only query operations.
@@ -187,6 +188,10 @@ impl PgDbBackend {
     }
 
     async fn dial(&self, pg_cfg: &PgConfig) -> Result<Arc<Client>, DbGateError> {
+        self.dial_raw(pg_cfg).await.map(Arc::new)
+    }
+
+    async fn dial_raw(&self, pg_cfg: &PgConfig) -> Result<Client, DbGateError> {
         let connect_err = |e: tokio_postgres::Error| classify_pg_error(e, "postgres connect");
         let timeout_err =
             || DbGateError::BackendUnavailable("postgres connect timed out".to_owned());
@@ -212,7 +217,16 @@ impl PgDbBackend {
             });
             client
         };
-        Ok(Arc::new(client))
+        Ok(client)
+    }
+
+    async fn cancel_query(&self, cancel_token: CancelToken) {
+        if let Some(ref tls) = self.tls_connector {
+            let _ =
+                tokio::time::timeout(CANCEL_TIMEOUT, cancel_token.cancel_query(tls.clone())).await;
+        } else {
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel_token.cancel_query(NoTls)).await;
+        }
     }
 
     fn build_ro_pg_config(&self, role: &str, password: &str, tenant: &str) -> PgConfig {
@@ -314,65 +328,123 @@ impl DbBackend for PgDbBackend {
             ));
         }
         validate_tenant(tenant)?;
+        let inner_sql = strip_trailing_semicolon(sql)?;
 
         let ro_cfg = self.build_ro_pg_config(role, password, tenant);
         let stmt_timeout_ms = self.cfg.statement_timeout.as_millis();
+        let cancel_slot: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
+        let cancel_slot_inner = Arc::clone(&cancel_slot);
 
-        let outcome = tokio::time::timeout(self.cfg.query_timeout, async {
-            let client = self.dial(&ro_cfg).await?;
+        let outcome = tokio::time::timeout(self.cfg.query_timeout, async move {
+            let mut client = self.dial_raw(&ro_cfg).await?;
+            let cancel_token = client.cancel_token();
+            *cancel_slot_inner.lock().await = Some(cancel_token.clone());
 
-            client
-                .batch_execute(&format!(
-                    "BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = '{stmt_timeout_ms}ms';"
-                ))
+            let tx = client
+                .build_transaction()
+                .read_only(true)
+                .start()
                 .await
                 .map_err(|e| classify_pg_error(e, "start read-only transaction"))?;
 
-            let stmt = client
-                .prepare(sql)
+            tx.batch_execute(&format!(
+                "SET LOCAL statement_timeout = '{stmt_timeout_ms}ms';"
+            ))
+            .await
+            .map_err(|e| classify_pg_error(e, "set statement_timeout"))?;
+
+            // Prepare the caller's statement first so syntax/permission errors
+            // reference it directly and we preserve exact column names even on
+            // empty or truncated results.
+            let orig_stmt = tx
+                .prepare(inner_sql)
                 .await
                 .map_err(|e| classify_pg_error(e, "prepare query"))?;
-            let columns: Vec<String> = stmt
+            let columns: Vec<String> = orig_stmt
                 .columns()
                 .iter()
                 .map(|c| c.name().to_owned())
                 .collect();
 
+            // Enforce row-size and row-count caps on the server via a portal so
+            // oversized rows (e.g. `SELECT repeat('x', 500000000)`) are never
+            // transferred over the wire into keywarden-db-gate memory.
+            let wrapped_sql = format!(
+                "SELECT octet_length(_kw_j)::bigint AS _kw_len, \
+                        CASE WHEN octet_length(_kw_j)::bigint <= $1 THEN _kw_j ELSE NULL END AS _kw_row \
+                 FROM ( \
+                     SELECT row_to_json(_kw_q)::text AS _kw_j \
+                     FROM (\n{inner_sql}\n) AS _kw_q \
+                     LIMIT $2 \
+                 ) AS _kw_s"
+            );
+            let wrapped_stmt = tx
+                .prepare(&wrapped_sql)
+                .await
+                .map_err(|e| classify_pg_error(e, "prepare bounded query"))?;
+
+            let max_bytes_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+            let fetch_limit_i64 = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
+
+            let portal = tx
+                .bind(&wrapped_stmt, &[&max_bytes_i64, &fetch_limit_i64])
+                .await
+                .map_err(|e| classify_pg_error(e, "bind query portal"))?;
+
             let mut rows = Vec::new();
             let mut total_bytes = 0usize;
             let mut truncated = false;
 
-            {
-                let params: [&(dyn ToSql + Sync); 0] = [];
-                let stream = client
-                    .query_raw(&stmt, params)
+            loop {
+                let remaining_plus_one = max_rows.saturating_sub(rows.len()).saturating_add(1);
+                let batch_limit = i32::try_from(remaining_plus_one)
+                    .unwrap_or(i32::MAX)
+                    .min(PORTAL_FETCH_BATCH);
+                let batch = tx
+                    .query_portal(&portal, batch_limit)
                     .await
-                    .map_err(|e| classify_pg_error(e, "execute query"))?;
-                pin_mut!(stream);
-
-                while let Some(row) = stream
-                    .try_next()
-                    .await
-                    .map_err(|e| classify_pg_error(e, "read query row"))?
-                {
+                    .map_err(|e| classify_pg_error(e, "read query row"))?;
+                if batch.is_empty() {
+                    break;
+                }
+                for row in batch {
                     if rows.len() >= max_rows {
                         truncated = true;
                         break;
                     }
-                    let json_row = row_to_json(&row);
-                    let encoded_len = serde_json::to_vec(&json_row)
-                        .map_err(|e| DbGateError::Backend(format!("serialise row: {e}")))?
-                        .len();
+                    let encoded_len_i64: i64 = row.get(0);
+                    let encoded_len = usize::try_from(encoded_len_i64).unwrap_or(usize::MAX);
+                    let raw_json: Option<String> = row.get(1);
+                    let Some(raw_json) = raw_json else {
+                        truncated = true;
+                        break;
+                    };
                     if total_bytes.saturating_add(encoded_len) > max_bytes {
                         truncated = true;
                         break;
                     }
+                    let json_row: serde_json::Value = serde_json::from_str(&raw_json)
+                        .map_err(|e| DbGateError::Backend(format!("parse row json: {e}")))?;
                     total_bytes = total_bytes.saturating_add(encoded_len);
                     rows.push(json_row);
                 }
+                if truncated {
+                    break;
+                }
             }
 
-            let _ = client.batch_execute("ROLLBACK").await;
+            drop(portal);
+            *cancel_slot_inner.lock().await = None;
+
+            if truncated {
+                // Cancel any residual server-side work and close the dedicated
+                // read-only connection instead of letting ROLLBACK drain rows.
+                self.cancel_query(cancel_token).await;
+                drop(tx);
+                drop(client);
+            } else {
+                let _ = tokio::time::timeout(CANCEL_TIMEOUT, tx.rollback()).await;
+            }
 
             let row_count = rows.len();
             Ok(DbQueryResult {
@@ -386,9 +458,14 @@ impl DbBackend for PgDbBackend {
 
         match outcome {
             Ok(res) => res,
-            Err(_) => Err(DbGateError::BackendUnavailable(
-                "query operation timed out".to_owned(),
-            )),
+            Err(_) => {
+                if let Some(token) = cancel_slot.lock().await.take() {
+                    self.cancel_query(token).await;
+                }
+                Err(DbGateError::BackendUnavailable(
+                    "query operation timed out".to_owned(),
+                ))
+            }
         }
     }
 
@@ -574,86 +651,6 @@ fn classify_pg_error(err: tokio_postgres::Error, context: &str) -> DbGateError {
         ));
     }
     DbGateError::BackendUnavailable(format!("{context}: postgres transport error"))
-}
-
-fn row_to_json(row: &Row) -> serde_json::Value {
-    let mut map = serde_json::Map::with_capacity(row.len());
-    for (idx, col) in row.columns().iter().enumerate() {
-        let val = column_to_json(row, idx, col.type_());
-        map.insert(col.name().to_owned(), val);
-    }
-    serde_json::Value::Object(map)
-}
-
-fn column_to_json(row: &Row, idx: usize, ty: &Type) -> serde_json::Value {
-    match *ty {
-        Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
-            Ok(Some(v)) => serde_json::Value::Bool(v),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
-            Ok(Some(v)) => serde_json::Value::from(v),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
-            Ok(Some(v)) => serde_json::Value::from(v),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
-            Ok(Some(v)) => serde_json::Value::from(v),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
-            Ok(Some(v)) => serde_json::Number::from_f64(f64::from(v))
-                .map_or(serde_json::Value::Null, serde_json::Value::Number),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
-            Ok(Some(v)) => serde_json::Number::from_f64(v)
-                .map_or(serde_json::Value::Null, serde_json::Value::Number),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::JSON | Type::JSONB => match row.try_get::<_, Option<serde_json::Value>>(idx) {
-            Ok(Some(v)) => v,
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::TIMESTAMPTZ => match row.try_get::<_, Option<OffsetDateTime>>(idx) {
-            Ok(Some(dt)) => {
-                format_utc_rfc3339(dt).map_or(serde_json::Value::Null, serde_json::Value::String)
-            }
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::TIMESTAMP => match row.try_get::<_, Option<PrimitiveDateTime>>(idx) {
-            Ok(Some(dt)) => serde_json::Value::String(dt.to_string()),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::BYTEA => match row.try_get::<_, Option<Vec<u8>>>(idx) {
-            Ok(Some(bytes)) => serde_json::Value::String(BASE64_STANDARD.encode(bytes)),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::Null,
-        },
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-            match row.try_get::<_, Option<String>>(idx) {
-                Ok(Some(s)) => serde_json::Value::String(s),
-                Ok(None) => serde_json::Value::Null,
-                Err(_) => serde_json::Value::Null,
-            }
-        }
-        _ => match row.try_get::<_, Option<String>>(idx) {
-            Ok(Some(s)) => serde_json::Value::String(s),
-            Ok(None) => serde_json::Value::Null,
-            Err(_) => serde_json::Value::String(format!("<unsupported type: {}>", ty.name())),
-        },
-    }
 }
 
 fn build_rustls_connector(ca_cert_path: &PathBuf) -> Result<MakeRustlsConnect, DbGateError> {
