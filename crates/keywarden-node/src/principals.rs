@@ -1,5 +1,6 @@
 //! `sshd` `AuthorizedPrincipalsCommand` implementation (`keywarden node principals`).
 
+use std::env;
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, PermissionsExt};
@@ -8,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{is_valid_user, parse_key_id, uid_for};
+use crate::identity::{is_valid_user, parse_key_id, read_passwd_uids, uid_for};
 use crate::state::{
-    bump_counter, read_user_record, with_lock, write_user_record, CounterKind, UserRecord,
+    allocate_and_reserve_uid_locked, bump_counter, list_user_records_lenient, read_user_record,
+    with_lock, write_user_record, CounterKind, LoginSessionRecord, UserRecord,
 };
 
 /// Grace window in seconds added to `maxMinutes * 60` when checking expiry upper bound.
@@ -93,11 +95,32 @@ pub fn run_principals_live(
     key_id: &str,
     serial: &str,
 ) -> Result<Option<String>, NodeError> {
+    run_principals_live_with_expected_uid(cfg, user, key_id, serial, None)
+}
+
+/// Executes `keywarden node principals [--uid <uid>] <user> <key_id> <serial>` using the system
+/// clock and [`RealHomeProvisioner`], rejecting the login if `expected_uid` (`%U`) disagrees with
+/// the allocated UID (R2).
+pub fn run_principals_live_with_expected_uid(
+    cfg: &NodeConfig,
+    user: &str,
+    key_id: &str,
+    serial: &str,
+    expected_uid: Option<u32>,
+) -> Result<Option<String>, NodeError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    run_principals(cfg, user, key_id, serial, now, &RealHomeProvisioner)
+    run_principals_with_expected_uid(
+        cfg,
+        user,
+        key_id,
+        serial,
+        expected_uid,
+        now,
+        &RealHomeProvisioner,
+    )
 }
 
 /// Evaluates an `AuthorizedPrincipalsCommand` invocation.
@@ -109,6 +132,20 @@ pub fn run_principals(
     user: &str,
     key_id: &str,
     serial: &str,
+    now: u64,
+    provisioner: &dyn HomeProvisioner,
+) -> Result<Option<String>, NodeError> {
+    run_principals_with_expected_uid(cfg, user, key_id, serial, None, now, provisioner)
+}
+
+/// Evaluates an `AuthorizedPrincipalsCommand` invocation with an optional `expected_uid` supplied
+/// by `sshd` (`%U`). Rejects the login if `expected_uid` does not match the allocated UID (R2).
+pub fn run_principals_with_expected_uid(
+    cfg: &NodeConfig,
+    user: &str,
+    key_id: &str,
+    serial: &str,
+    expected_uid: Option<u32>,
     now: u64,
     provisioner: &dyn HomeProvisioner,
 ) -> Result<Option<String>, NodeError> {
@@ -147,20 +184,96 @@ pub fn run_principals(
         return Ok(None);
     }
 
-    let uid = uid_for(user, cfg);
     let home = cfg.home_dir_for(user);
-    if let Err(err) = provisioner.ensure_home(&home, uid, cfg.gid) {
-        reject(cfg, user, &err.to_string());
-        return Ok(None);
-    }
+    let env_os_session_id = env::var("XDG_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let lock_path = cfg.state_dir.join(".lock");
-    with_lock(&lock_path, || {
+    let provision_err: Option<String> = with_lock(&lock_path, || {
+        // Fail closed if the logging-in user's own record is corrupt, while tolerating corrupt
+        // records belonging to unrelated users (N3).
         let existing = read_user_record(cfg, user)?;
-        let (first_seen, expires) = match existing {
-            Some(old) => (old.first_seen, old.expires.max(parsed.expiry_epoch)),
-            None => (now, parsed.expiry_epoch),
+        let (existing_records, record_errors) = list_user_records_lenient(cfg)?;
+        for err in &record_errors {
+            eprintln!("keywarden-node: principals skipping unreadable user record: {err}");
+        }
+        let host_uids = match read_passwd_uids(&cfg.passwd_file) {
+            Ok(uids) => uids,
+            Err(err) => return Ok(Some(err.to_string())),
         };
+        let uid =
+            match allocate_and_reserve_uid_locked(cfg, user, now, &existing_records, &host_uids) {
+                Ok(uid) => uid,
+                Err(err) => return Ok(Some(err.to_string())),
+            };
+        if let Some(expected) = expected_uid {
+            if uid != expected {
+                return Ok(Some(format!(
+                    "expected sshd UID {expected} does not match allocated UID {uid}"
+                )));
+            }
+        }
+        if let Err(err) = provisioner.ensure_home(&home, uid, cfg.gid) {
+            return Ok(Some(err.to_string()));
+        }
+
+        let uid_probed = existing.as_ref().map_or(uid != uid_for(user, cfg), |old| {
+            old.uid_probed || old.uid != uid_for(user, cfg)
+        });
+        let (first_seen, expires, mut login_sessions) = match existing {
+            Some(old) => {
+                // Keep ALL login sessions while the user record is alive (do NOT drop at first
+                // cert expiry because an extended grant can keep the shell open) and seed legacy
+                // records from `old.serial` on upgrade (B1, F-08).
+                let mut retained = old.login_sessions;
+                if retained.is_empty() {
+                    if let Ok(old_serial) = old.serial.parse::<u64>() {
+                        retained.push(LoginSessionRecord {
+                            serial: old_serial,
+                            session: old.session.clone(),
+                            approval: old.approval.clone(),
+                            key_id: old.key_id.clone(),
+                            login_at: old.last_login,
+                            expires: old.expires,
+                            os_session_id: None,
+                        });
+                    }
+                }
+                (
+                    old.first_seen,
+                    old.expires.max(parsed.expiry_epoch),
+                    retained,
+                )
+            }
+            None => (now, parsed.expiry_epoch, Vec::new()),
+        };
+        if let Ok(serial_num) = serial.parse::<u64>() {
+            // Deduplicate by serial so repeated `AuthorizedPrincipalsCommand` calls for the same
+            // certificate serial update the existing entry in place instead of growing unboundedly (F3).
+            if let Some(slot) = login_sessions.iter_mut().find(|ls| ls.serial == serial_num) {
+                slot.session.clone_from(&parsed.session);
+                slot.approval.clone_from(&parsed.approval);
+                slot.key_id = key_id.to_owned();
+                slot.login_at = now;
+                slot.expires = slot.expires.max(parsed.expiry_epoch);
+                if slot.os_session_id.is_none() {
+                    slot.os_session_id.clone_from(&env_os_session_id);
+                }
+            } else {
+                login_sessions.push(LoginSessionRecord {
+                    serial: serial_num,
+                    session: parsed.session.clone(),
+                    approval: parsed.approval.clone(),
+                    key_id: key_id.to_owned(),
+                    login_at: now,
+                    expires: parsed.expiry_epoch,
+                    os_session_id: env_os_session_id.clone(),
+                });
+            }
+        }
+
         let record = UserRecord {
             user: user.to_owned(),
             uid,
@@ -174,9 +287,17 @@ pub fn run_principals(
             first_seen,
             last_login: now,
             expires,
+            login_sessions,
+            uid_probed,
         };
-        write_user_record(cfg, &record)
+        write_user_record(cfg, &record)?;
+        Ok(None)
     })?;
+
+    if let Some(reason) = provision_err {
+        reject(cfg, user, &reason);
+        return Ok(None);
+    }
 
     Ok(Some(user.to_owned()))
 }
