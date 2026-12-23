@@ -2110,3 +2110,70 @@ fn rv_p4b_revoked_live_grant_must_not_sign_delegated() {
         r.map(|r| r.serial)
     );
 }
+
+/// N3/N5: direct verification of `expected_jti` binding on re-sign and revoke, plus
+/// refusal of `SshExtend` and `SshAmend` after a grant is revoked.
+#[test]
+fn n5_revoked_record_refuses_extend_and_amend_and_wrong_jti() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let t = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        30,
+        "jti_n5_initial_pad_000001",
+        false,
+    );
+    svc.sign(&h.base_req(&["node-a"], Some(30), Some(t)))
+        .unwrap();
+    // expected_jti binding on direct re-sign
+    let mut r = h.base_req(&["node-a"], None, None);
+    r.expected_jti = Some("jti_n5_other_pad_0000001".into());
+    assert!(
+        matches!(svc.sign(&r), Err(SignerError::GrantNotFound)),
+        "wrong expected_jti accepted"
+    );
+    r.expected_jti = Some("jti_n5_initial_pad_000001".into());
+    svc.sign(&r).expect("right expected_jti");
+    // wrong-jti revoke is a no-op
+    let rv = |j: &str| keywarden_signer::RevokeGrantRequest {
+        pod: "pod-123".into(),
+        session: Some("sess-abc".into()),
+        expected_jti: Some(j.into()),
+    };
+    assert_eq!(
+        svc.revoke_grant(&rv("jti_n5_other_pad_0000001"))
+            .unwrap()
+            .removed,
+        0
+    );
+    svc.sign(&r).expect("still active");
+    assert_eq!(
+        svc.revoke_grant(&rv("jti_n5_initial_pad_000001"))
+            .unwrap()
+            .removed,
+        1
+    );
+    let e = h.token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        10,
+        "jti_n5_extend_pad_0000001",
+        false,
+    );
+    assert!(matches!(
+        svc.sign(&h.base_req(&["node-a"], Some(10), Some(e))),
+        Err(SignerError::GrantNotFound)
+    ));
+    let m = h.token(
+        TokenKind::SshAmend,
+        &["node-b"],
+        0,
+        "jti_n5_amend_pad_00000001",
+        false,
+    );
+    assert!(matches!(
+        svc.sign(&h.base_req(&["node-a", "node-b"], None, Some(m))),
+        Err(SignerError::GrantNotFound)
+    ));
+}

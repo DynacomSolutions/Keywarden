@@ -4648,10 +4648,30 @@ async fn rv_p2_revoke_replaced_grant_keeps_new_grant() {
         .unwrap()
         .len();
     assert_eq!(n, 1, "only replacement grant must remain active");
-    fx.service
+    // Superseded grant A is already revoked and tombstoned atomically on replacement.
+    assert_eq!(
+        fx.store
+            .get_grant(&a.grant_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        GrantState::Revoked
+    );
+    assert!(
+        fx.store
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.serial == Some(a.sign.serial)),
+        "superseded grant serial must be tombstoned on replacement"
+    );
+    // Attempting to revoke the already-superseded grant ID must not affect the newer grant B.
+    let _ = fx
+        .service
         .revoke(peer_for(pod), revoke_req(None, Some(&a.grant_id), None))
-        .await
-        .unwrap();
+        .await;
     let res = fx
         .service
         .request_ssh(peer_for(pod), resign_req(pod, "s1", &fx.user_key))
@@ -4909,5 +4929,240 @@ async fn rv_p6_one_dead_node_blocks_renewal() {
         n, 1,
         "grant {} not renewed for healthy node-a because node-b is down",
         init.grant_id
+    );
+}
+
+fn n_fresh_broker(fx: &Fixture, dir: &std::path::Path) -> BrokerService {
+    BrokerService::new(
+        BrokerConfig::new(
+            fx.deployment_id,
+            fx.signer.issuer_keys.clone(),
+            fx.signer.node_keys.clone(),
+        ),
+        Arc::clone(&fx.store) as Arc<dyn Store>,
+        SignerClient::new(&fx.signer.socket_path, current_uid()),
+        RevokeSpool::open(dir.join("sp")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn n_owner(grant: Option<String>, pod: Option<&str>) -> OwnerRevokeRequest {
+    OwnerRevokeRequest {
+        actor: "o".into(),
+        grant_id: grant,
+        pod: pod.map(str::to_owned),
+        thread_id: None,
+        include_descendants: false,
+        reason: None,
+    }
+}
+
+async fn n_tombstoned(fx: &Fixture) -> Vec<u64> {
+    fx.store
+        .list_revocations_after(0)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.serial)
+        .collect()
+}
+
+/// N1: A{node-a,node-b} replaced by B{node-a}; the owner revokes the POD on the SAME broker.
+#[tokio::test]
+async fn n1_owner_pod_revoke_covers_superseded_cert() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-9999999999a1";
+    let a = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        60,
+        "jti-n1a-0123456789abcdef",
+    )
+    .await;
+    let b = rv_issue(&fx, pod, "s1", &["node-a"], 60, "jti-n1b-0123456789abcdef").await;
+    let r = fx
+        .service
+        .owner_revoke(n_owner(None, Some(pod)))
+        .await
+        .unwrap();
+    assert!(r.flushed && !r.incomplete);
+    let t = n_tombstoned(&fx).await;
+    assert!(t.contains(&b.sign.serial), "control");
+    assert!(
+        t.contains(&a.sign.serial),
+        "superseded cert serial {} has NO tombstone; revoked={:?} incomplete={}",
+        a.sign.serial,
+        r.revoked_grant_ids,
+        r.incomplete
+    );
+}
+
+/// N1b: superseding an SSH grant atomically tombstones both its own serials and any `child_serials`.
+#[tokio::test]
+async fn n1b_superseded_grant_serials_and_child_serials_tombstoned_on_replace() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-9999999999a2";
+    let a = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        60,
+        "jti-n1c-0123456789abcdef",
+    )
+    .await;
+    // Record a delegated child serial on grant A before replacement.
+    let mut rec_a = fx.store.get_grant(&a.grant_id).await.unwrap().unwrap();
+    rec_a.metadata["child_serials"] = serde_json::json!([
+        { "serial": 424242_u64, "pod": "child-pod", "thread_id": "thr-child" }
+    ]);
+    fx.store.update_grant(&rec_a).await.unwrap();
+
+    let b = rv_issue(&fx, pod, "s1", &["node-a"], 60, "jti-n1d-0123456789abcdef").await;
+    assert_eq!(
+        fx.store
+            .get_grant(&a.grant_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        GrantState::Revoked
+    );
+    assert_eq!(
+        fx.store
+            .get_grant(&b.grant_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        GrantState::Active
+    );
+    let t = n_tombstoned(&fx).await;
+    assert!(
+        t.contains(&a.sign.serial),
+        "superseded parent serial {} not tombstoned",
+        a.sign.serial
+    );
+    assert!(
+        t.contains(&424242_u64),
+        "superseded child serial 424242 not tombstoned"
+    );
+    assert!(
+        !t.contains(&b.sign.serial),
+        "active replacement serial {} must not be tombstoned",
+        b.sign.serial
+    );
+}
+
+/// N1c: the pod revokes everything after a broker restart (no in-memory grants).
+#[tokio::test]
+async fn n1c_pod_revoke_after_restart_covers_superseded_cert() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-9999999999a3";
+    let a = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        60,
+        "jti-n1e-0123456789abcdef",
+    )
+    .await;
+    rv_issue(&fx, pod, "s1", &["node-a"], 60, "jti-n1f-0123456789abcdef").await;
+    let w = TempDir::new().unwrap();
+    let svc = n_fresh_broker(&fx, w.path());
+    svc.revoke(peer_for(pod), revoke_req(None, None, None))
+        .await
+        .unwrap();
+    assert!(
+        n_tombstoned(&fx).await.contains(&a.sign.serial),
+        "superseded cert not tombstoned"
+    );
+}
+
+/// N1 control: with no replacement, owner revoke covers A.
+#[tokio::test]
+async fn n1_control_no_replacement() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-9999999999a4";
+    let a = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        60,
+        "jti-n1g-0123456789abcdef",
+    )
+    .await;
+    fx.service
+        .owner_revoke(n_owner(None, Some(pod)))
+        .await
+        .unwrap();
+    assert!(n_tombstoned(&fx).await.contains(&a.sign.serial));
+}
+
+/// N2: partial renewal must extend healthy node-a without extending unready node-b.
+#[tokio::test]
+async fn n2_partial_renewal_does_not_extend_unready_node() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-9999999999a5";
+    let nodes = vec!["node-a".to_owned(), "node-b".to_owned()];
+    rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        30,
+        "jti-n2a-0123456789abcdef",
+    )
+    .await;
+    let tok = make_token(
+        &fx.signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        fx.deployment_id,
+        TokenKind::SshExtend,
+        pod,
+        "s1",
+        nodes.clone(),
+        60,
+        "jti-n2b-0123456789abcdef",
+        OffsetDateTime::now_utc(),
+    );
+    let mut r = resign_req(pod, "s1", &fx.user_key);
+    r.nodes = nodes;
+    r.minutes = Some(60);
+    r.token = Some(tok);
+    fx.service.request_ssh(peer_for(pod), r).await.unwrap();
+    let mut att = fx
+        .store
+        .get_node_attestation("node-b")
+        .await
+        .unwrap()
+        .unwrap();
+    att.sshd_config_ok = false;
+    fx.store.upsert_node_attestation(&att).await.unwrap();
+    let w = TempDir::new().unwrap();
+    let svc = n_fresh_broker(&fx, w.path());
+    let before_a = svc.list_grant_expiries("node-a").await.unwrap()[0].expires_at;
+    let before_b = svc.list_grant_expiries("node-b").await.unwrap()[0].expires_at;
+    tokio::time::sleep(StdDuration::from_millis(2100)).await;
+    assert_eq!(
+        svc.resign_expiring_ssh_grants(StdDuration::from_secs(70 * 60))
+            .await
+            .unwrap(),
+        1
+    );
+    let after_a = svc.list_grant_expiries("node-a").await.unwrap()[0].expires_at;
+    let after_b = svc.list_grant_expiries("node-b").await.unwrap()[0].expires_at;
+    assert!(
+        after_a > before_a,
+        "healthy node-a did not receive renewed expiry ({before_a} -> {after_a})"
+    );
+    assert_eq!(
+        after_b, before_b,
+        "node-b (failed attestation) got a renewal"
     );
 }

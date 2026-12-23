@@ -971,6 +971,28 @@ impl BrokerService {
         }
     }
 
+    /// Drops stale local cache entries for any prior SSH grant superseded by `new_grant_id`
+    /// on the same `(pod, session)` (N1).
+    fn forget_superseded_ssh_grants(&self, pod: &str, session: &str, new_grant_id: &str) {
+        let mut removed_ids = BTreeSet::new();
+        if let Ok(mut map) = self.local_grants.lock() {
+            if let Some(grants) = map.get_mut(pod) {
+                grants.retain(|g| {
+                    let superseded = g.kind == GrantKind::Ssh
+                        && g.session == session
+                        && g.grant_id != new_grant_id;
+                    if superseded {
+                        removed_ids.insert(g.grant_id.clone());
+                    }
+                    !superseded
+                });
+            }
+        }
+        if !removed_ids.is_empty() {
+            self.forget_delegated_for_grants(&removed_ids);
+        }
+    }
+
     /// Best-effort notifies `keywarden-signer` for revoked SSH grants under ONE shared
     /// short wall-clock budget so a hung signer never stalls revocation or store flush (B1, B4).
     async fn notify_signer_revocations(&self, targets: &[(String, String, Option<String>)]) {
@@ -2120,6 +2142,7 @@ impl BrokerService {
                         "jti": claims.jti,
                         "public_key": req.public_key,
                         "cert_expires_at": sign_resp.valid_before,
+                        "node_cert_expires_at": node_cert_expires_map(&sign_resp.approved_nodes, sign_resp.valid_before),
                         "approval_tokens": [raw_token],
                     });
                     if let Some(ref scoped) = scoped_meta {
@@ -2157,6 +2180,10 @@ impl BrokerService {
                     record.serials.push(sign_resp.serial);
                     if let Some(obj) = record.metadata.as_object_mut() {
                         obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
+                        obj.insert(
+                            "node_cert_expires_at".to_owned(),
+                            node_cert_expires_map(&req.nodes, sign_resp.valid_before),
+                        );
                     }
                     record_approval_token(&mut record.metadata, raw_token);
                     record.updated_at = now;
@@ -2211,6 +2238,10 @@ impl BrokerService {
                         },
                     );
                 })?;
+
+            if claims.kind == TokenKind::Ssh {
+                self.forget_superseded_ssh_grants(&peer.pod_uid, &req.session, &grant_id);
+            }
 
             self.metrics.record_grant(GrantKind::Ssh.as_str(), action);
             Ok(SshAccessResponse {
@@ -2297,6 +2328,10 @@ impl BrokerService {
             record.serials.push(sign_resp.serial);
             if let Some(obj) = record.metadata.as_object_mut() {
                 obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
+                obj.insert(
+                    "node_cert_expires_at".to_owned(),
+                    node_cert_expires_map(&req.nodes, sign_resp.valid_before),
+                );
             }
             record.updated_at = now;
             let event = NewGrantEvent {
@@ -6484,11 +6519,17 @@ impl BrokerService {
                 continue;
             }
             let grant_expires_epoch = u64::try_from(g.expires_at.unix_timestamp()).unwrap_or(0);
-            let Some(cert_expires_at) = g
+            let fallback_cert_exp = g
                 .metadata
                 .get("cert_expires_at")
-                .and_then(serde_json::Value::as_u64)
-            else {
+                .and_then(serde_json::Value::as_u64);
+            let min_node_cert_exp = g
+                .nodes
+                .iter()
+                .filter_map(|n| node_cert_expiry(&g.metadata, n, fallback_cert_exp))
+                .min()
+                .or(fallback_cert_exp);
+            let Some(cert_expires_at) = min_node_cert_exp else {
                 continue;
             };
             if cert_expires_at >= grant_expires_epoch || cert_expires_at > renew_cutoff {
@@ -6523,12 +6564,18 @@ impl BrokerService {
                     continue;
                 }
             };
-            // B5 (F-07): Filter to the ready subset of nodes (static targets plus nodes
-            // with fresh healthy attestations) so one unready node never blocks renewal
-            // for sessions on healthy nodes.
+            // B5 + N2 (F-07): Filter to the ready subset of nodes whose certificate actually
+            // needs renewal (static targets plus nodes with fresh healthy attestations) so one
+            // unready node never blocks renewal for healthy nodes, and unready nodes never receive
+            // a renewed expiry.
             let mut ready_nodes = Vec::with_capacity(g.nodes.len());
             let mut att_tokens = Vec::with_capacity(attested_nodes.len());
             for node in &g.nodes {
+                let node_exp = node_cert_expiry(&g.metadata, node, fallback_cert_exp)
+                    .unwrap_or(cert_expires_at);
+                if node_exp >= grant_expires_epoch || node_exp > renew_cutoff {
+                    continue;
+                }
                 if self.cfg.static_targets.contains(node) {
                     ready_nodes.push(node.clone());
                     continue;
@@ -6604,6 +6651,10 @@ impl BrokerService {
             g.serials.push(sign_resp.serial);
             if let Some(obj) = g.metadata.as_object_mut() {
                 obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
+                obj.insert(
+                    "node_cert_expires_at".to_owned(),
+                    node_cert_expires_map(&ready_nodes, sign_resp.valid_before),
+                );
             }
             g.updated_at = now;
 
@@ -6717,10 +6768,11 @@ impl BrokerService {
                 continue;
             }
             let grant_expires = u64::try_from(g.expires_at.unix_timestamp()).unwrap_or(0);
-            let expires_at = g
+            let fallback_cert_exp = g
                 .metadata
                 .get("cert_expires_at")
-                .and_then(serde_json::Value::as_u64)
+                .and_then(serde_json::Value::as_u64);
+            let expires_at = node_cert_expiry(&g.metadata, node, fallback_cert_exp)
                 .map(|c| c.min(grant_expires))
                 .unwrap_or(grant_expires);
 
@@ -7327,6 +7379,30 @@ fn extract_child_pods(meta: &serde_json::Value) -> Vec<ChildPodEntry> {
         }
     }
     out
+}
+
+/// Build the per-node certificate expiry metadata map for a newly signed certificate.
+fn node_cert_expires_map(nodes: &[String], valid_before: u64) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(nodes.len());
+    for node in nodes {
+        map.insert(node.clone(), serde_json::Value::from(valid_before));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Look up the latest certificate expiry timestamp for a specific node on a grant, falling back
+/// to the grant-wide `cert_expires_at` (or grant expiry) for legacy records without per-node tracking.
+fn node_cert_expiry(
+    metadata: &serde_json::Value,
+    node: &str,
+    fallback: Option<u64>,
+) -> Option<u64> {
+    metadata
+        .get("node_cert_expires_at")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|m| m.get(node))
+        .and_then(serde_json::Value::as_u64)
+        .or(fallback)
 }
 
 #[cfg(test)]

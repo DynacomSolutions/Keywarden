@@ -177,6 +177,31 @@ fn merge_grant_metadata(
             serde_json::Value::from(old_exp.max(new_exp)),
         );
     }
+    if let Some(old_map) = stored
+        .get("node_cert_expires_at")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut combined_nodes = old_map.clone();
+        if let Some(new_map) = incoming_obj
+            .get("node_cert_expires_at")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (node, val) in new_map {
+                let merged_val = match (
+                    combined_nodes.get(node).and_then(serde_json::Value::as_u64),
+                    val.as_u64(),
+                ) {
+                    (Some(old_v), Some(new_v)) => serde_json::Value::from(old_v.max(new_v)),
+                    _ => val.clone(),
+                };
+                combined_nodes.insert(node.clone(), merged_val);
+            }
+        }
+        merged.insert(
+            "node_cert_expires_at".to_owned(),
+            serde_json::Value::Object(combined_nodes),
+        );
+    }
     serde_json::Value::Object(merged)
 }
 
@@ -229,10 +254,11 @@ fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerE
                     grant.id
                 )));
             }
-            // B2 (F-06): A new active SSH grant for (pod, session) atomically supersedes any
-            // prior active SSH grant for the same (pod, session) so two active SSH grants can
-            // never coexist for the same pod+session.
+            // B2 + N1 (F-06): A new active SSH grant for (pod, session) atomically supersedes any
+            // prior active SSH grant for the same (pod, session) and writes revocation tombstones
+            // for all of its serials and child_serials so superseded certs cannot remain live.
             if grant.kind == GrantKind::Ssh && grant.state == GrantState::Active {
+                let mut superseded_tombstones: Vec<NewRevocation> = Vec::new();
                 for existing in g.grants.values_mut() {
                     if existing.kind == GrantKind::Ssh
                         && existing.pod == grant.pod
@@ -242,7 +268,84 @@ fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerE
                     {
                         existing.state = GrantState::Revoked;
                         existing.updated_at = existing.updated_at.max(grant.updated_at);
+                        let mut wrote_any = false;
+                        for &serial in &existing.serials {
+                            superseded_tombstones.push(NewRevocation {
+                                tombstone_id: Some(format!("grant:{}:{serial}", existing.id)),
+                                serial: Some(serial),
+                                grant_id: existing.id.clone(),
+                                pod: existing.pod.clone(),
+                                nodes: existing.nodes.clone(),
+                                reason: "superseded by new SSH approval".to_owned(),
+                                created_at: grant.updated_at,
+                            });
+                            wrote_any = true;
+                        }
+                        if let Some(child_serials) = existing
+                            .metadata
+                            .get("child_serials")
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            for cs in child_serials {
+                                if let Some(serial) =
+                                    cs.get("serial").and_then(serde_json::Value::as_u64)
+                                {
+                                    let child_pod = cs
+                                        .get("pod")
+                                        .and_then(serde_json::Value::as_str)
+                                        .filter(|p| !p.is_empty())
+                                        .unwrap_or(&existing.pod)
+                                        .to_owned();
+                                    superseded_tombstones.push(NewRevocation {
+                                        tombstone_id: Some(format!(
+                                            "grant:{}:{serial}",
+                                            existing.id
+                                        )),
+                                        serial: Some(serial),
+                                        grant_id: existing.id.clone(),
+                                        pod: child_pod,
+                                        nodes: existing.nodes.clone(),
+                                        reason: "superseded by new SSH approval".to_owned(),
+                                        created_at: grant.updated_at,
+                                    });
+                                    wrote_any = true;
+                                }
+                            }
+                        }
+                        if !wrote_any {
+                            superseded_tombstones.push(NewRevocation {
+                                tombstone_id: Some(format!("grant:{}:superseded", existing.id)),
+                                serial: None,
+                                grant_id: existing.id.clone(),
+                                pod: existing.pod.clone(),
+                                nodes: existing.nodes.clone(),
+                                reason: "superseded by new SSH approval".to_owned(),
+                                created_at: grant.updated_at,
+                            });
+                        }
                     }
+                }
+                for rev in superseded_tombstones {
+                    if let Some(ref tid) = rev.tombstone_id {
+                        if g.revocations
+                            .iter()
+                            .any(|r| r.tombstone_id.as_deref() == Some(tid.as_str()))
+                        {
+                            continue;
+                        }
+                    }
+                    g.next_revocation_id += 1;
+                    g.revocations.push(RevocationRecord {
+                        user: None,
+                        id: g.next_revocation_id,
+                        tombstone_id: rev.tombstone_id,
+                        serial: rev.serial,
+                        grant_id: rev.grant_id,
+                        pod: rev.pod,
+                        nodes: rev.nodes,
+                        reason: rev.reason,
+                        created_at: rev.created_at,
+                    });
                 }
             }
         }

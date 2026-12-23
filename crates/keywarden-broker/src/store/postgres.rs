@@ -97,6 +97,21 @@ macro_rules! merge_grant_metadata_sql {
             "       AND jsonb_typeof(", $param, "::jsonb->'cert_expires_at') = 'number' ",
             "     THEN jsonb_build_object('cert_expires_at', GREATEST((metadata->>'cert_expires_at')::bigint, (", $param, "::jsonb->>'cert_expires_at')::bigint)) ",
             "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'node_cert_expires_at') = 'object' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'node_cert_expires_at') = 'object' ",
+            "     THEN jsonb_build_object('node_cert_expires_at', COALESCE( ",
+            "       (SELECT jsonb_object_agg(k, to_jsonb(max_v)) FROM ( ",
+            "         SELECT k, max(v::bigint) AS max_v FROM ( ",
+            "           SELECT key AS k, value AS v FROM jsonb_each_text(metadata->'node_cert_expires_at') ",
+            "           UNION ALL ",
+            "           SELECT key AS k, value AS v FROM jsonb_each_text(", $param, "::jsonb->'node_cert_expires_at') ",
+            "         ) u WHERE v ~ '^[0-9]+$' GROUP BY k ",
+            "       ) d), '{}'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'node_cert_expires_at') = 'object' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'node_cert_expires_at') ",
+            "     THEN jsonb_build_object('node_cert_expires_at', metadata->'node_cert_expires_at') ",
+            "     ELSE '{}'::jsonb END ",
             ") ELSE ", $param, "::jsonb END"
         )
     };
@@ -1325,17 +1340,24 @@ impl Store for PostgresStore {
         let serials = serials_to_i64(&grant.serials);
         let mut sql = String::from("WITH ");
         let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
+        let mut supersede_ssh = false;
         match change.write {
             GrantWrite::Insert => {
-                // B2 (F-06): A new active SSH grant for (pod, session) atomically supersedes any
-                // prior active SSH grant for the same (pod, session) in the same statement.
+                // B2 + N1 (F-06): A new active SSH grant for (pod, session) atomically supersedes
+                // any prior active SSH grant for the same (pod, session) and writes revocation
+                // tombstones for all of its serials and child_serials under the revocation order
+                // lock in the same statement.
                 if grant.kind == GrantKind::Ssh && grant.state == GrantState::Active {
-                    sql.push_str(
-                        "superseded AS (\
+                    supersede_ssh = true;
+                    sql.push_str(concat!(
+                        revocation_order_lock_cte!(),
+                        ", superseded AS (\
                          UPDATE \"grant\" SET state = 'revoked', updated_at = GREATEST(updated_at, $16) \
-                         WHERE kind = 'ssh' AND pod = $3 AND session = $4 AND state = 'active' AND id <> $1 \
-                         RETURNING 1), ",
-                    );
+                         WHERE EXISTS (SELECT 1 FROM lk) \
+                           AND kind = 'ssh' AND pod = $3 AND session = $4 \
+                           AND state = 'active' AND id <> $1 \
+                         RETURNING id, pod, nodes, serials, metadata), "
+                    ));
                 }
                 sql.push_str(
                     "g AS (INSERT INTO \"grant\" \
@@ -1409,6 +1431,51 @@ impl Store for PostgresStore {
             }
         }
         sql.push(')');
+        if supersede_ssh {
+            sql.push_str(
+                ", sr AS (INSERT INTO revocation \
+                 (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                 SELECT DISTINCT ON (rows.tid) \
+                        rows.tid, rows.ser, rows.gid, rows.pod, rows.nodes, \
+                        'superseded by new SSH approval', $16 \
+                 FROM ( \
+                     SELECT 'grant:' || s.id || ':' || ser::text AS tid, \
+                            ser::bigint AS ser, \
+                            s.id AS gid, \
+                            s.pod AS pod, \
+                            s.nodes AS nodes \
+                     FROM superseded s, unnest(s.serials) AS ser \
+                     UNION ALL \
+                     SELECT 'grant:' || s.id || ':' || (cs->>'serial') AS tid, \
+                            (cs->>'serial')::bigint AS ser, \
+                            s.id AS gid, \
+                            COALESCE(NULLIF(cs->>'pod', ''), s.pod) AS pod, \
+                            s.nodes AS nodes \
+                     FROM superseded s, \
+                          jsonb_array_elements( \
+                              CASE WHEN jsonb_typeof(s.metadata->'child_serials') = 'array' \
+                                   THEN s.metadata->'child_serials' \
+                                   ELSE '[]'::jsonb \
+                              END \
+                          ) AS cs \
+                     WHERE (cs->>'serial') ~ '^[0-9]+$' \
+                     UNION ALL \
+                     SELECT 'grant:' || s.id || ':superseded' AS tid, \
+                            NULL::bigint AS ser, \
+                            s.id AS gid, \
+                            s.pod AS pod, \
+                            s.nodes AS nodes \
+                     FROM superseded s \
+                     WHERE cardinality(s.serials) = 0 \
+                       AND (jsonb_typeof(s.metadata->'child_serials') <> 'array' \
+                            OR jsonb_array_length(s.metadata->'child_serials') = 0) \
+                 ) AS rows \
+                 CROSS JOIN lk \
+                 WHERE EXISTS (SELECT 1 FROM g) \
+                 ON CONFLICT (tombstone_id) DO NOTHING \
+                 RETURNING 1)",
+            );
+        }
         if let Some(ref event) = change.event {
             let n = params.len();
             sql.push_str(&format!(
@@ -2071,6 +2138,101 @@ mod tests {
         assert_eq!(
             classify_spend_conflict(false, None, false, "grt-1", true),
             SpendOutcome::AlreadySpent
+        );
+    }
+
+    /// N1 + N4: PostgreSQL supersede atomically revokes the prior active SSH grant for the same
+    /// `(pod, session)`, leaves other grant kinds and sessions untouched, writes revocation
+    /// tombstones for all serials and `child_serials` on the superseded grant, and rolls back
+    /// cleanly if the insert itself fails.
+    #[tokio::test]
+    async fn n4_pg_supersede_semantics() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let pg = PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn))
+            .await
+            .unwrap();
+        let p = format!("n4-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+        let now = OffsetDateTime::now_utc();
+        let mk = |id: &str, kind: GrantKind, sess: &str| GrantRecord {
+            id: format!("{p}-{id}"),
+            kind,
+            pod: p.clone(),
+            session: sess.to_owned(),
+            principal: Some(format!("kw-{p}")),
+            key_fingerprint: None,
+            nodes: vec!["node-a".to_owned()],
+            first_grant_at: now,
+            expires_at: now + time::Duration::minutes(30),
+            state: GrantState::Active,
+            approver: "owner".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: vec![7],
+            metadata: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let ins = |g: GrantRecord| GrantChange {
+            write: GrantWrite::Insert,
+            grant: g,
+            event: None,
+            audit: None,
+        };
+        let mut a = mk("a", GrantKind::Ssh, "s1");
+        a.serials = vec![701, 702];
+        a.metadata = serde_json::json!({
+            "child_serials": [
+                { "serial": 703_u64, "pod": format!("{p}-child"), "thread_id": "thr-c" }
+            ]
+        });
+        let db = mk("db", GrantKind::DbRead, "s1");
+        let other = mk("o", GrantKind::Ssh, "s2");
+        for g in [&a, &db, &other] {
+            pg.write_grant_change(&ins(g.clone())).await.unwrap();
+        }
+        let b = mk("b", GrantKind::Ssh, "s1");
+        pg.write_grant_change(&ins(b.clone())).await.unwrap();
+        for (g, want) in [
+            (&a, GrantState::Revoked),
+            (&db, GrantState::Active),
+            (&other, GrantState::Active),
+            (&b, GrantState::Active),
+        ] {
+            assert_eq!(
+                pg.get_grant(&g.id).await.unwrap().unwrap().state,
+                want,
+                "{}",
+                g.id
+            );
+        }
+        // All serials and child_serials on superseded grant A must have revocation tombstones.
+        let tombstones: Vec<u64> = pg
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.grant_id == a.id)
+            .filter_map(|r| r.serial)
+            .collect();
+        for want_serial in [701_u64, 702, 703] {
+            assert!(
+                tombstones.contains(&want_serial),
+                "superseded grant serial {want_serial} missing tombstone: {tombstones:?}"
+            );
+        }
+        // A failed insert must leave the active row alone (atomicity).
+        let mut dup = a.clone();
+        dup.state = GrantState::Active;
+        assert!(pg.write_grant_change(&ins(dup)).await.is_err());
+        assert_eq!(
+            pg.get_grant(&b.id).await.unwrap().unwrap().state,
+            GrantState::Active,
+            "not atomic"
         );
     }
 }
