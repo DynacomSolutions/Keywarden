@@ -254,8 +254,13 @@ pub struct NewAuditRecord {
 pub enum GrantWrite {
     /// Insert a new grant row.
     Insert,
-    /// Update an existing grant row.
+    /// Update an existing grant row (extend, amend, or state change).
     Update,
+    /// Append-only re-sign / delegated-sign update: merges `serials`, `metadata`
+    /// (`child_pods`, `child_serials`, `approval_tokens`, monotonic `cert_expires_at`),
+    /// and `updated_at` without overwriting `nodes`, `expires_at`, `principal`,
+    /// `key_fingerprint`, or `state` (F-10).
+    AppendResign,
 }
 
 /// One grant write with its lifecycle event and audit entry.
@@ -279,7 +284,7 @@ pub async fn write_grant_change_stepwise<S: Store + ?Sized>(
 ) -> Result<(), BrokerError> {
     match change.write {
         GrantWrite::Insert => store.insert_grant(&change.grant).await?,
-        GrantWrite::Update => store.update_grant(&change.grant).await?,
+        GrantWrite::Update | GrantWrite::AppendResign => store.update_grant(&change.grant).await?,
     }
     if let Some(ref event) = change.event {
         store.append_grant_event(event).await?;

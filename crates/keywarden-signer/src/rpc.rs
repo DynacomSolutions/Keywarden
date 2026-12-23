@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SignerError as E;
 use crate::seccomp::apply_af_unix_only_filter;
-use crate::service::{SignRequest, SignResponse, SignerService};
+use crate::service::{
+    RevokeGrantRequest, RevokeGrantResponse, SignRequest, SignResponse, SignerService,
+};
 use crate::state::check_dir_perms;
 
 const MAX_REQ_BYTES: u64 = 256 * 1024;
@@ -37,6 +39,7 @@ pub enum RpcRequest {
     Healthz,
     Metrics,
     Sign(Box<SignRequest>),
+    Revoke(RevokeGrantRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +62,10 @@ pub enum RpcResponse {
     Sign {
         ok: bool,
         sign: SignResponse,
+    },
+    Revoke {
+        ok: bool,
+        revoke: RevokeGrantResponse,
     },
     Error {
         ok: bool,
@@ -296,6 +303,18 @@ fn dispatch(line: &str, svc: &SignerService) -> RpcResponse {
         RpcRequest::Sign(req) => match svc.sign(&req) {
             Ok(sign) => RpcResponse::Sign { ok: true, sign },
             Err(e) => err_resp(e.code(), e.to_string()),
+        },
+        RpcRequest::Revoke(req) => match svc.revoke_grant(&req) {
+            Ok(revoke) => {
+                svc.metrics()
+                    .observe_request("revoke", true, t.elapsed().as_secs_f64());
+                RpcResponse::Revoke { ok: true, revoke }
+            }
+            Err(e) => {
+                svc.metrics()
+                    .observe_request("revoke", false, t.elapsed().as_secs_f64());
+                err_resp(e.code(), e.to_string())
+            }
         },
     }
 }

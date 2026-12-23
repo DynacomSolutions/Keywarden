@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use async_trait::async_trait;
 use keywarden_token::SpendOutcome;
 use rustls::RootCertStore;
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
@@ -40,54 +41,109 @@ macro_rules! revocation_order_lock_cte {
 /// concurrent grant updates (`$8::jsonb` is the incoming metadata).
 macro_rules! merge_grant_metadata_sql {
     () => {
-        "CASE WHEN jsonb_typeof($8::jsonb) = 'object' THEN ($8::jsonb \
-           || CASE \
-                WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                  AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
-                THEN jsonb_build_object('child_pods', COALESCE( \
-                  (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                    SELECT elem, min(ord) AS first_ord FROM ( \
-                      SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
-                      UNION ALL \
-                      SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
-                    ) u GROUP BY elem \
-                  ) d), '[]'::jsonb)) \
-                WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                  AND NOT jsonb_exists($8::jsonb, 'child_pods') \
-                THEN jsonb_build_object('child_pods', metadata->'child_pods') \
-                ELSE '{}'::jsonb END \
-           || CASE \
-                WHEN jsonb_typeof(metadata->'child_serials') = 'array' \
-                  AND jsonb_typeof($8::jsonb->'child_serials') = 'array' \
-                THEN jsonb_build_object('child_serials', COALESCE( \
-                  (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                    SELECT elem, min(ord) AS first_ord FROM ( \
-                      SELECT elem, ord FROM jsonb_array_elements(metadata->'child_serials') WITH ORDINALITY AS a(elem, ord) \
-                      UNION ALL \
-                      SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_serials') WITH ORDINALITY AS b(elem, ord) \
-                    ) u GROUP BY elem \
-                  ) d), '[]'::jsonb)) \
-                WHEN jsonb_typeof(metadata->'child_serials') = 'array' \
-                  AND NOT jsonb_exists($8::jsonb, 'child_serials') \
-                THEN jsonb_build_object('child_serials', metadata->'child_serials') \
-                ELSE '{}'::jsonb END \
-           || CASE \
-                WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
-                  AND jsonb_typeof($8::jsonb->'approval_tokens') = 'array' \
-                THEN jsonb_build_object('approval_tokens', COALESCE( \
-                  (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                    SELECT elem, min(ord) AS first_ord FROM ( \
-                      SELECT elem, ord FROM jsonb_array_elements(metadata->'approval_tokens') WITH ORDINALITY AS a(elem, ord) \
-                      UNION ALL \
-                      SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'approval_tokens') WITH ORDINALITY AS b(elem, ord) \
-                    ) u GROUP BY elem \
-                  ) d), '[]'::jsonb)) \
-                WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
-                  AND NOT jsonb_exists($8::jsonb, 'approval_tokens') \
-                THEN jsonb_build_object('approval_tokens', metadata->'approval_tokens') \
-                ELSE '{}'::jsonb END \
-         ) ELSE $8::jsonb END"
+        merge_grant_metadata_sql!("$8")
     };
+    ($param:literal) => {
+        concat!(
+            "CASE WHEN jsonb_typeof(", $param, "::jsonb) = 'object' THEN (",
+            "CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END || ",
+            $param, "::jsonb",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'child_pods') = 'array' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'child_pods') = 'array' ",
+            "     THEN jsonb_build_object('child_pods', COALESCE( ",
+            "       (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( ",
+            "         SELECT elem, min(ord) AS first_ord FROM ( ",
+            "           SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) ",
+            "           UNION ALL ",
+            "           SELECT elem, ord + 1000000 FROM jsonb_array_elements(", $param, "::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) ",
+            "         ) u GROUP BY elem ",
+            "       ) d), '[]'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'child_pods') = 'array' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'child_pods') ",
+            "     THEN jsonb_build_object('child_pods', metadata->'child_pods') ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'child_serials') = 'array' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'child_serials') = 'array' ",
+            "     THEN jsonb_build_object('child_serials', COALESCE( ",
+            "       (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( ",
+            "         SELECT elem, min(ord) AS first_ord FROM ( ",
+            "           SELECT elem, ord FROM jsonb_array_elements(metadata->'child_serials') WITH ORDINALITY AS a(elem, ord) ",
+            "           UNION ALL ",
+            "           SELECT elem, ord + 1000000 FROM jsonb_array_elements(", $param, "::jsonb->'child_serials') WITH ORDINALITY AS b(elem, ord) ",
+            "         ) u GROUP BY elem ",
+            "       ) d), '[]'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'child_serials') = 'array' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'child_serials') ",
+            "     THEN jsonb_build_object('child_serials', metadata->'child_serials') ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'approval_tokens') = 'array' ",
+            "     THEN jsonb_build_object('approval_tokens', COALESCE( ",
+            "       (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( ",
+            "         SELECT elem, min(ord) AS first_ord FROM ( ",
+            "           SELECT elem, ord FROM jsonb_array_elements(metadata->'approval_tokens') WITH ORDINALITY AS a(elem, ord) ",
+            "           UNION ALL ",
+            "           SELECT elem, ord + 1000000 FROM jsonb_array_elements(", $param, "::jsonb->'approval_tokens') WITH ORDINALITY AS b(elem, ord) ",
+            "         ) u GROUP BY elem ",
+            "       ) d), '[]'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'approval_tokens') ",
+            "     THEN jsonb_build_object('approval_tokens', metadata->'approval_tokens') ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'cert_expires_at') = 'number' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'cert_expires_at') = 'number' ",
+            "     THEN jsonb_build_object('cert_expires_at', GREATEST((metadata->>'cert_expires_at')::bigint, (", $param, "::jsonb->>'cert_expires_at')::bigint)) ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'node_cert_expires_at') = 'object' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'node_cert_expires_at') = 'object' ",
+            "     THEN jsonb_build_object('node_cert_expires_at', COALESCE( ",
+            "       (SELECT jsonb_object_agg(k, to_jsonb(max_v)) FROM ( ",
+            "         SELECT k, max(v::bigint) AS max_v FROM ( ",
+            "           SELECT key AS k, value AS v FROM jsonb_each_text(metadata->'node_cert_expires_at') ",
+            "           UNION ALL ",
+            "           SELECT key AS k, value AS v FROM jsonb_each_text(", $param, "::jsonb->'node_cert_expires_at') ",
+            "         ) u WHERE v ~ '^[0-9]+$' GROUP BY k ",
+            "       ) d), '{}'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'node_cert_expires_at') = 'object' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'node_cert_expires_at') ",
+            "     THEN jsonb_build_object('node_cert_expires_at', metadata->'node_cert_expires_at') ",
+            "     ELSE '{}'::jsonb END ",
+            ") ELSE ", $param, "::jsonb END"
+        )
+    };
+}
+
+/// Classifies a central nonce spend conflict (F-15).
+///
+/// On a retry after a transient database error (`is_retry == true`), an existing row whose
+/// `grant_id` matches this attempt's `expected_grant_id` proves our earlier attempt committed
+/// before the connection dropped and returns [`SpendOutcome::Spent`]. Any conflict with a
+/// different `grant_id` or on a first attempt returns [`SpendOutcome::AlreadySpent`].
+pub(crate) fn classify_spend_conflict(
+    inserted: bool,
+    prior_grant_id: Option<&str>,
+    cancelled: bool,
+    expected_grant_id: &str,
+    is_retry: bool,
+) -> SpendOutcome {
+    if inserted {
+        return SpendOutcome::Spent;
+    }
+    if let Some(existing_gid) = prior_grant_id {
+        if is_retry && existing_gid == expected_grant_id {
+            return SpendOutcome::Spent;
+        }
+        return SpendOutcome::AlreadySpent;
+    }
+    if cancelled {
+        return SpendOutcome::Cancelled;
+    }
+    SpendOutcome::AlreadySpent
 }
 use crate::store::{
     AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
@@ -171,6 +227,12 @@ pub struct PostgresStore {
     pg_config: PgConfig,
     tls_connector: Option<MakeRustlsConnect>,
     client: Mutex<Option<Arc<Client>>>,
+    /// Coordinates single-statement queries (shared read lock) with explicit multi-statement
+    /// transactions (exclusive write lock) on the shared connection.
+    tx_lock: RwLock<()>,
+    /// Set while an explicit transaction is open on `client`; if a task is cancelled before
+    /// `COMMIT`/`ROLLBACK` completes, `get_client` discards the dirty connection.
+    tx_dirty: AtomicBool,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -210,6 +272,8 @@ impl PostgresStore {
             pg_config,
             tls_connector,
             client: Mutex::new(None),
+            tx_lock: RwLock::new(()),
+            tx_dirty: AtomicBool::new(false),
         })
     }
 
@@ -258,6 +322,9 @@ impl PostgresStore {
 
     async fn get_client(&self) -> Result<Arc<Client>, BrokerError> {
         let mut guard = self.client.lock().await;
+        if self.tx_dirty.swap(false, Ordering::AcqRel) {
+            *guard = None;
+        }
         if let Some(ref existing) = *guard {
             if !existing.is_closed() {
                 return Ok(Arc::clone(existing));
@@ -371,14 +438,92 @@ impl PostgresStore {
         F: FnMut(Arc<Client>) -> Fut,
         Fut: std::future::Future<Output = Result<T, BrokerError>>,
     {
+        self.run_with_retry_attempt(|client, _attempt| f(client))
+            .await
+    }
+
+    async fn run_with_retry_attempt<T, F, Fut>(&self, mut f: F) -> Result<T, BrokerError>
+    where
+        F: FnMut(Arc<Client>, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BrokerError>>,
+    {
         let attempts = self.cfg.max_retries.max(1);
         for attempt in 1..=attempts {
-            let client = self.get_client().await?;
-            let outcome = match tokio::time::timeout(QUERY_TIMEOUT, f(client)).await {
-                Ok(res) => res,
-                Err(_) => Err(BrokerError::StoreUnavailable(
-                    "postgres query timed out".to_owned(),
-                )),
+            let outcome = {
+                let _tx_read = self.tx_lock.read().await;
+                let client = self.get_client().await?;
+                match tokio::time::timeout(QUERY_TIMEOUT, f(client, attempt)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(BrokerError::StoreUnavailable(
+                        "postgres query timed out".to_owned(),
+                    )),
+                }
+            };
+            match outcome {
+                Ok(v) => return Ok(v),
+                Err(err) if err.is_retryable() && attempt < attempts => {
+                    self.reset_client().await;
+                    let shift = u32::try_from(attempt - 1).unwrap_or(4).min(4);
+                    tokio::time::sleep(self.cfg.retry_base_delay.saturating_mul(1u32 << shift))
+                        .await;
+                }
+                Err(err) => {
+                    if err.is_retryable() {
+                        self.reset_client().await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(BrokerError::StoreUnavailable(
+            "postgres retry budget exhausted".to_owned(),
+        ))
+    }
+
+    /// Runs an explicit transaction under `tx_lock.write()`, acquiring `keywarden_revocation_order`
+    /// in an earlier statement of the transaction so the subsequent DML sees a fresh MVCC snapshot
+    /// after any racing writer commits (R4).
+    async fn run_with_retry_revocation_tx<T, F, Fut>(&self, mut f: F) -> Result<T, BrokerError>
+    where
+        F: FnMut(Arc<Client>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BrokerError>>,
+    {
+        let attempts = self.cfg.max_retries.max(1);
+        for attempt in 1..=attempts {
+            let outcome = {
+                let _tx_write = self.tx_lock.write().await;
+                let client = self.get_client().await?;
+                self.tx_dirty.store(true, Ordering::Release);
+                let tx_fut = async {
+                    client
+                        .batch_execute(
+                            "BEGIN; SELECT pg_advisory_xact_lock(hashtext('keywarden_revocation_order'))",
+                        )
+                        .await
+                        .map_err(|e| self.classify_pg_error(e))?;
+                    match f(Arc::clone(&client)).await {
+                        Ok(val) => {
+                            client
+                                .batch_execute("COMMIT")
+                                .await
+                                .map_err(|e| self.classify_pg_error(e))?;
+                            self.tx_dirty.store(false, Ordering::Release);
+                            Ok(val)
+                        }
+                        Err(err) => {
+                            if client.batch_execute("ROLLBACK").await.is_ok() {
+                                self.tx_dirty.store(false, Ordering::Release);
+                            }
+                            Err(err)
+                        }
+                    }
+                };
+                match tokio::time::timeout(QUERY_TIMEOUT, tx_fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(BrokerError::StoreUnavailable(
+                        "postgres transaction timed out".to_owned(),
+                    )),
+                }
             };
             match outcome {
                 Ok(v) => return Ok(v),
@@ -410,38 +555,64 @@ impl PostgresStore {
     ) -> Result<SpendOutcome, BrokerError> {
         // Single atomic statement on the pooled client: insert unless cancelled,
         // and report what was already there, so no per-call connection is needed.
+        // On a retry after a transient connection drop (attempt > 1), compare the
+        // stored grant_id against this attempt's grant_id so an already-committed
+        // insert is treated as Spent rather than AlreadySpent (F-15).
         let sql = format!(
             "WITH cancelled AS (SELECT 1 FROM approval_cancel WHERE jti = $1), \
-             prior AS (SELECT 1 FROM {table} WHERE jti = $1), \
+             prior AS (SELECT grant_id FROM {table} WHERE jti = $1), \
              ins AS ( \
                INSERT INTO {table} (jti, grant_id, spent_at) \
                SELECT $1, $2, $3 \
                WHERE NOT EXISTS (SELECT 1 FROM cancelled) \
                ON CONFLICT (jti) DO NOTHING RETURNING 1) \
              SELECT (SELECT count(*) FROM ins) AS inserted, \
-                    EXISTS (SELECT 1 FROM prior) AS prior, \
+                    (SELECT grant_id FROM prior LIMIT 1) AS prior_grant_id, \
                     EXISTS (SELECT 1 FROM cancelled) AS cancelled"
         );
-        self.run_with_retry(|client| {
+        let lookup_sql = format!("SELECT grant_id FROM {table} WHERE jti = $1");
+        self.run_with_retry_attempt(|client, attempt| {
             let sql = sql.clone();
+            let lookup_sql = lookup_sql.clone();
             async move {
                 let row = client
                     .query_one(&sql, &[&jti, &grant_id, &at])
                     .await
                     .map_err(|e| self.classify_pg_error(e))?;
                 let inserted: i64 = row.get("inserted");
-                let prior: bool = row.get("prior");
+                let prior_grant_id: Option<String> = row.get("prior_grant_id");
                 let cancelled: bool = row.get("cancelled");
-                Ok(if inserted > 0 {
-                    SpendOutcome::Spent
-                } else if prior {
-                    SpendOutcome::AlreadySpent
-                } else if cancelled {
-                    SpendOutcome::Cancelled
-                } else {
-                    // Lost a concurrent insert race on the same jti.
-                    SpendOutcome::AlreadySpent
-                })
+                let is_retry = attempt > 1;
+                if inserted > 0 {
+                    return Ok(SpendOutcome::Spent);
+                }
+                if let Some(ref existing_gid) = prior_grant_id {
+                    return Ok(classify_spend_conflict(
+                        false,
+                        Some(existing_gid.as_str()),
+                        cancelled,
+                        grant_id,
+                        is_retry,
+                    ));
+                }
+                if cancelled {
+                    return Ok(SpendOutcome::Cancelled);
+                }
+                if is_retry {
+                    let existing = client
+                        .query_opt(&lookup_sql, &[&jti])
+                        .await
+                        .map_err(|e| self.classify_pg_error(e))?
+                        .map(|r| r.get::<_, String>("grant_id"));
+                    return Ok(classify_spend_conflict(
+                        false,
+                        existing.as_deref(),
+                        false,
+                        grant_id,
+                        true,
+                    ));
+                }
+                Ok(SpendOutcome::AlreadySpent)
             }
         })
         .await
@@ -584,7 +755,7 @@ impl Store for PostgresStore {
         grant_id: &str,
         at: OffsetDateTime,
     ) -> Result<SpendOutcome, BrokerError> {
-        self.run_with_retry(|client| async move {
+        self.run_with_retry_attempt(|client, attempt| async move {
             // The upsert locks the scope row and returns its latest committed value,
             // even if a denial committed after the snapshot of this statement.
             let row = client
@@ -617,16 +788,26 @@ impl Store for PostgresStore {
             if row.get("spent") {
                 return Ok(SpendOutcome::Spent);
             }
+            let is_retry = attempt > 1;
+            let prior = client
+                .query_opt(
+                    "SELECT grant_id FROM approval_spent WHERE jti = $1",
+                    &[&jti],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?
+                .map(|r| r.get::<_, String>("grant_id"));
+            if prior.is_some() {
+                return Ok(classify_spend_conflict(
+                    false,
+                    prior.as_deref(),
+                    false,
+                    grant_id,
+                    is_retry,
+                ));
+            }
             if row.get::<_, bool>("cancelled") {
-                // A spend that held the scope lock can commit after our statement
-                // took its snapshot. Use a fresh snapshot to detect that spent nonce.
-                let prior = client
-                    .query_opt("SELECT 1 FROM approval_spent WHERE jti = $1", &[&jti])
-                    .await
-                    .map_err(|e| self.classify_pg_error(e))?;
-                if prior.is_none() {
-                    return Ok(SpendOutcome::Cancelled);
-                }
+                return Ok(SpendOutcome::Cancelled);
             }
             Ok(SpendOutcome::AlreadySpent)
         })
@@ -1238,12 +1419,28 @@ impl Store for PostgresStore {
         let kind = grant.kind.as_str();
         let state = grant.state.as_str();
         let serials = serials_to_i64(&grant.serials);
-        let mut sql = String::from("WITH g AS (");
+        let mut sql = String::from("WITH ");
         let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
+        let mut supersede_ssh = false;
         match change.write {
             GrantWrite::Insert => {
+                // B2 + N1 + R4 (F-06): A new active SSH grant for (pod, session) runs inside an
+                // explicit transaction that acquires `keywarden_revocation_order` first so this
+                // statement takes a fresh MVCC snapshot after any concurrent writer commits,
+                // atomically supersedes prior active SSH grants for (pod, session), and writes
+                // revocation tombstones for all of their serials and child_serials.
+                if grant.kind == GrantKind::Ssh && grant.state == GrantState::Active {
+                    supersede_ssh = true;
+                    sql.push_str(
+                        "superseded AS (\
+                         UPDATE \"grant\" SET state = 'revoked', updated_at = GREATEST(updated_at, $16) \
+                         WHERE kind = 'ssh' AND pod = $3 AND session = $4 \
+                           AND state = 'active' AND id <> $1 \
+                         RETURNING id, pod, nodes, serials, metadata), ",
+                    );
+                }
                 sql.push_str(
-                    "INSERT INTO \"grant\" \
+                    "g AS (INSERT INTO \"grant\" \
                      (id, kind, pod, session, principal, key_fingerprint, nodes, \
                       first_grant_at, expires_at, state, approver, issuer, serials, \
                       metadata, created_at, updated_at) \
@@ -1271,14 +1468,14 @@ impl Store for PostgresStore {
             }
             GrantWrite::Update => {
                 sql.push_str(concat!(
-                    "UPDATE \"grant\" \
+                    "g AS (UPDATE \"grant\" \
                      SET principal = $2, key_fingerprint = $3, nodes = $4, \
-                         expires_at = $5, state = $6, \
+                         expires_at = GREATEST(expires_at, $5), state = $6, \
                          serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
                              WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
                          metadata = ",
-                    merge_grant_metadata_sql!(),
-                    ", updated_at = $9 \
+                    merge_grant_metadata_sql!("$8"),
+                    ", updated_at = GREATEST(updated_at, $9) \
                      WHERE id = $1 AND (state = 'active' OR $6 = 'revoked') \
                      RETURNING 1"
                 ));
@@ -1294,8 +1491,78 @@ impl Store for PostgresStore {
                     &grant.updated_at,
                 ]);
             }
+            GrantWrite::AppendResign => {
+                sql.push_str(concat!(
+                    "g AS (UPDATE \"grant\" \
+                     SET serials = ARRAY(SELECT x FROM unnest(serials || $2::bigint[]) \
+                             WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
+                         metadata = ",
+                    merge_grant_metadata_sql!("$3"),
+                    ", updated_at = GREATEST(updated_at, $4) \
+                     WHERE id = $1 AND state = 'active' \
+                     RETURNING 1"
+                ));
+                params.extend_from_slice(&[
+                    &grant.id,
+                    &serials,
+                    &grant.metadata,
+                    &grant.updated_at,
+                ]);
+            }
         }
         sql.push(')');
+        if supersede_ssh {
+            sql.push_str(
+                ", sr AS (INSERT INTO revocation \
+                 (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+                 SELECT DISTINCT ON (rows.tid) \
+                        rows.tid, rows.ser, rows.gid, rows.pod, rows.nodes, \
+                        'superseded by new SSH approval', $16 \
+                 FROM ( \
+                     SELECT 'grant:' || s.id || ':' || \
+                            (CASE WHEN ser < 0 \
+                                  THEN ser::numeric + 18446744073709551616 \
+                                  ELSE ser::numeric END)::text AS tid, \
+                            ser::bigint AS ser, \
+                            s.id AS gid, \
+                            s.pod AS pod, \
+                            s.nodes AS nodes \
+                     FROM superseded s, unnest(s.serials) AS ser \
+                     UNION ALL \
+                     SELECT 'grant:' || s.id || ':' || (cs->>'serial') AS tid, \
+                            (CASE WHEN (cs->>'serial')::numeric > 9223372036854775807 \
+                                  THEN (cs->>'serial')::numeric - 18446744073709551616 \
+                                  ELSE (cs->>'serial')::numeric END)::bigint AS ser, \
+                            s.id AS gid, \
+                            COALESCE(NULLIF(cs->>'pod', ''), s.pod) AS pod, \
+                            s.nodes AS nodes \
+                     FROM superseded s, \
+                          jsonb_array_elements( \
+                              CASE WHEN jsonb_typeof(s.metadata->'child_serials') = 'array' \
+                                   THEN s.metadata->'child_serials' \
+                                   ELSE '[]'::jsonb \
+                              END \
+                          ) AS cs \
+                     WHERE (cs->>'serial') ~ '^[0-9]+$' \
+                       AND (cs->>'serial')::numeric <= 18446744073709551615 \
+                     UNION ALL \
+                     SELECT 'grant:' || s.id || ':superseded' AS tid, \
+                            NULL::bigint AS ser, \
+                            s.id AS gid, \
+                            s.pod AS pod, \
+                            s.nodes AS nodes \
+                     FROM superseded s \
+                     WHERE cardinality(s.serials) = 0 \
+                       AND (jsonb_typeof(s.metadata->'child_serials') IS DISTINCT FROM 'array' \
+                            OR CASE WHEN jsonb_typeof(s.metadata->'child_serials') = 'array' \
+                                    THEN jsonb_array_length(s.metadata->'child_serials') = 0 \
+                                    ELSE true END) \
+                 ) AS rows \
+                 WHERE EXISTS (SELECT 1 FROM g) \
+                 ON CONFLICT (tombstone_id) DO NOTHING \
+                 RETURNING 1)",
+            );
+        }
         if let Some(ref event) = change.event {
             let n = params.len();
             sql.push_str(&format!(
@@ -1349,20 +1616,37 @@ impl Store for PostgresStore {
         }
         sql.push_str(" SELECT (SELECT count(*) FROM g)::BIGINT AS n");
         let (sql, params) = (&sql, &params);
-        self.run_with_retry(|client| async move {
-            let row = client
-                .query_one(sql.as_str(), params)
-                .await
-                .map_err(|e| self.classify_pg_error(e))?;
-            let n: i64 = row.get("n");
-            if n == 0 {
-                return Err(self
-                    .missing_or_conflict(Arc::clone(&client), &grant.id)
-                    .await);
-            }
-            Ok(())
-        })
-        .await
+        if supersede_ssh {
+            self.run_with_retry_revocation_tx(|client| async move {
+                let row = client
+                    .query_one(sql.as_str(), params)
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                let n: i64 = row.get("n");
+                if n == 0 {
+                    return Err(self
+                        .missing_or_conflict(Arc::clone(&client), &grant.id)
+                        .await);
+                }
+                Ok(())
+            })
+            .await
+        } else {
+            self.run_with_retry(|client| async move {
+                let row = client
+                    .query_one(sql.as_str(), params)
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                let n: i64 = row.get("n");
+                if n == 0 {
+                    return Err(self
+                        .missing_or_conflict(Arc::clone(&client), &grant.id)
+                        .await);
+                }
+                Ok(())
+            })
+            .await
+        }
     }
 
     async fn revoke_grant(
@@ -1914,5 +2198,353 @@ mod tests {
         let after = store.get_client().await.expect("client after migrate");
         assert_eq!(show(&after, "lock_timeout").await, want_lock);
         assert_eq!(show(&after, "statement_timeout").await, want_stmt);
+    }
+
+    #[test]
+    fn f15_classify_spend_conflict_checks_grant_id_and_retry() {
+        // Inserted row is always Spent.
+        assert_eq!(
+            classify_spend_conflict(true, None, false, "grt-1", false),
+            SpendOutcome::Spent
+        );
+
+        // First attempt conflict is always AlreadySpent when a prior spend exists,
+        // even if a later cancel was also recorded (spend takes precedence over cancel).
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-1"), false, "grt-1", false),
+            SpendOutcome::AlreadySpent
+        );
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-1"), true, "grt-1", false),
+            SpendOutcome::AlreadySpent
+        );
+        // Unspent cancelled nonce returns Cancelled on both first attempt and retry.
+        assert_eq!(
+            classify_spend_conflict(false, None, true, "grt-1", false),
+            SpendOutcome::Cancelled
+        );
+        assert_eq!(
+            classify_spend_conflict(false, None, true, "grt-1", true),
+            SpendOutcome::Cancelled
+        );
+
+        // Retry after post-commit connection drop: matching grant_id is idempotent Spent.
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-1"), false, "grt-1", true),
+            SpendOutcome::Spent
+        );
+
+        // Retry with a different stored grant_id must still reject as AlreadySpent.
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-other"), false, "grt-1", true),
+            SpendOutcome::AlreadySpent
+        );
+        assert_eq!(
+            classify_spend_conflict(false, None, false, "grt-1", true),
+            SpendOutcome::AlreadySpent
+        );
+    }
+
+    /// N1 + N4: PostgreSQL supersede atomically revokes the prior active SSH grant for the same
+    /// `(pod, session)`, leaves other grant kinds and sessions untouched, writes revocation
+    /// tombstones for all serials and `child_serials` on the superseded grant, and rolls back
+    /// cleanly if the insert itself fails.
+    #[tokio::test]
+    async fn n4_pg_supersede_semantics() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let pg = PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn))
+            .await
+            .unwrap();
+        let p = format!("n4-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+        let now = OffsetDateTime::now_utc();
+        let mk = |id: &str, kind: GrantKind, sess: &str| GrantRecord {
+            id: format!("{p}-{id}"),
+            kind,
+            pod: p.clone(),
+            session: sess.to_owned(),
+            principal: Some(format!("kw-{p}")),
+            key_fingerprint: None,
+            nodes: vec!["node-a".to_owned()],
+            first_grant_at: now,
+            expires_at: now + time::Duration::minutes(30),
+            state: GrantState::Active,
+            approver: "owner".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: vec![7],
+            metadata: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let ins = |g: GrantRecord| GrantChange {
+            write: GrantWrite::Insert,
+            grant: g,
+            event: None,
+            audit: None,
+        };
+        let mut a = mk("a", GrantKind::Ssh, "s1");
+        a.serials = vec![701, 702];
+        a.metadata = serde_json::json!({
+            "child_serials": [
+                { "serial": 703_u64, "pod": format!("{p}-child"), "thread_id": "thr-c" }
+            ]
+        });
+        let db = mk("db", GrantKind::DbRead, "s1");
+        let other = mk("o", GrantKind::Ssh, "s2");
+        for g in [&a, &db, &other] {
+            pg.write_grant_change(&ins(g.clone())).await.unwrap();
+        }
+        let b = mk("b", GrantKind::Ssh, "s1");
+        pg.write_grant_change(&ins(b.clone())).await.unwrap();
+        for (g, want) in [
+            (&a, GrantState::Revoked),
+            (&db, GrantState::Active),
+            (&other, GrantState::Active),
+            (&b, GrantState::Active),
+        ] {
+            assert_eq!(
+                pg.get_grant(&g.id).await.unwrap().unwrap().state,
+                want,
+                "{}",
+                g.id
+            );
+        }
+        // All serials and child_serials on superseded grant A must have revocation tombstones.
+        let tombstones: Vec<u64> = pg
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.grant_id == a.id)
+            .filter_map(|r| r.serial)
+            .collect();
+        for want_serial in [701_u64, 702, 703] {
+            assert!(
+                tombstones.contains(&want_serial),
+                "superseded grant serial {want_serial} missing tombstone: {tombstones:?}"
+            );
+        }
+        // A failed insert must leave the active row alone (atomicity).
+        let mut dup = a.clone();
+        dup.state = GrantState::Active;
+        assert!(pg.write_grant_change(&ins(dup)).await.is_err());
+        assert_eq!(
+            pg.get_grant(&b.id).await.unwrap().unwrap().state,
+            GrantState::Active,
+            "not atomic"
+        );
+    }
+
+    /// R1 + R2: PostgreSQL supersede wraps `child_serials >= 2^63` without `bigint` overflow and
+    /// writes the `:superseded` fallback tombstone when `serials` is empty and `child_serials` is
+    /// absent.
+    #[tokio::test]
+    async fn r1_r2_pg_supersede_high_bit_child_serial_and_empty_fallback() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let pg = PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn))
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let mk = |p: &str, id: &str, serials: Vec<u64>, meta: serde_json::Value| GrantChange {
+            write: GrantWrite::Insert,
+            event: None,
+            audit: None,
+            grant: GrantRecord {
+                id: format!("{p}-{id}"),
+                kind: GrantKind::Ssh,
+                pod: p.to_owned(),
+                session: "s1".to_owned(),
+                principal: None,
+                key_fingerprint: None,
+                nodes: vec!["node-a".to_owned()],
+                first_grant_at: now,
+                expires_at: now + time::Duration::minutes(30),
+                state: GrantState::Active,
+                approver: "owner".to_owned(),
+                issuer: "approval-service".to_owned(),
+                serials,
+                metadata: meta,
+                created_at: now,
+                updated_at: now,
+            },
+        };
+
+        // R1: child serial >= 2^63 must wrap to i64 without SQLSTATE 22003.
+        let high_child: u64 = (1_u64 << 63) + 7;
+        let p_high = format!("r1-high-{}", now.unix_timestamp_nanos());
+        let meta = serde_json::json!({
+            "child_serials": [
+                { "pod": "child", "serial": high_child, "thread_id": "t", "session": "c" }
+            ]
+        });
+        pg.write_grant_change(&mk(&p_high, "a", vec![5, high_child], meta))
+            .await
+            .unwrap();
+        pg.write_grant_change(&mk(&p_high, "b", vec![6], serde_json::json!({})))
+            .await
+            .expect("replacement with high-bit child serial must succeed");
+        assert_eq!(
+            pg.get_grant(&format!("{p_high}-a"))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            GrantState::Revoked
+        );
+        assert_eq!(
+            pg.get_grant(&format!("{p_high}-b"))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            GrantState::Active
+        );
+        let tombstones: Vec<u64> = pg
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.grant_id == format!("{p_high}-a"))
+            .filter_map(|r| r.serial)
+            .collect();
+        assert!(tombstones.contains(&5), "parent serial 5 missing");
+        assert!(
+            tombstones.contains(&high_child),
+            "high-bit child serial {high_child} missing: {tombstones:?}"
+        );
+
+        // R2: empty serials + absent child_serials must still write the `:superseded` sentinel.
+        let p_empty = format!("r2-empty-{}", now.unix_timestamp_nanos());
+        pg.write_grant_change(&mk(&p_empty, "a", vec![], serde_json::json!({})))
+            .await
+            .unwrap();
+        pg.write_grant_change(&mk(&p_empty, "b", vec![6], serde_json::json!({})))
+            .await
+            .unwrap();
+        let empty_tombstones: Vec<_> = pg
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.grant_id == format!("{p_empty}-a"))
+            .collect();
+        assert_eq!(
+            empty_tombstones.len(),
+            1,
+            "expected 1 fallback tombstone, got {empty_tombstones:?}"
+        );
+        assert!(
+            empty_tombstones[0]
+                .tombstone_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with(":superseded")),
+            "unexpected tombstone id: {:?}",
+            empty_tombstones[0].tombstone_id
+        );
+    }
+
+    /// R4: concurrent SSH grant replacements across separate PostgreSQL connections plus
+    /// concurrent revokes must never leave two active grants or deadlock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r4_pg_concurrent_multi_connection_supersede() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let mut stores = Vec::with_capacity(4);
+        for _ in 0..4 {
+            stores.push(Arc::new(
+                PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn.clone()))
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let mk = |p: &str, id: &str, serial: u64| {
+            let now = OffsetDateTime::now_utc();
+            GrantChange {
+                write: GrantWrite::Insert,
+                event: None,
+                audit: None,
+                grant: GrantRecord {
+                    id: format!("{p}-{id}"),
+                    kind: GrantKind::Ssh,
+                    pod: p.to_owned(),
+                    session: "s1".to_owned(),
+                    principal: None,
+                    key_fingerprint: None,
+                    nodes: vec!["node-a".to_owned()],
+                    first_grant_at: now,
+                    expires_at: now + time::Duration::minutes(30),
+                    state: GrantState::Active,
+                    approver: "owner".to_owned(),
+                    issuer: "approval-service".to_owned(),
+                    serials: vec![serial],
+                    metadata: serde_json::json!({}),
+                    created_at: now,
+                    updated_at: now,
+                },
+            }
+        };
+        for i in 0..20 {
+            let p = format!(
+                "r4-m{i}-{}",
+                OffsetDateTime::now_utc().unix_timestamp_nanos()
+            );
+            stores[0].write_grant_change(&mk(&p, "a", 9)).await.unwrap();
+            let mut hs = Vec::new();
+            for k in 0..3_u64 {
+                let s = Arc::clone(&stores[k as usize]);
+                let c = mk(&p, &format!("n{k}"), 100 + k);
+                hs.push(tokio::spawn(async move { s.write_grant_change(&c).await }));
+            }
+            {
+                let s = Arc::clone(&stores[3]);
+                let p_rev = p.clone();
+                hs.push(tokio::spawn(async move {
+                    s.revoke_grant(
+                        &format!("{p_rev}-a"),
+                        &p_rev,
+                        OffsetDateTime::now_utc(),
+                        "r",
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                }));
+            }
+            for h in hs {
+                h.await.unwrap().unwrap();
+            }
+            assert!(
+                stores[0]
+                    .list_revocations_after(0)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.grant_id == format!("{p}-a") && r.serial == Some(9)),
+                "serial 9 tombstone lost on round {i}"
+            );
+            let active = stores[0]
+                .list_active_grants_for_pod(&p, OffsetDateTime::now_utc())
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(active, 1, "round {i} left {active} active grants");
+        }
     }
 }

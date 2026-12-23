@@ -27,14 +27,16 @@ use crate::config::NodeConfig;
 use crate::error::NodeError;
 use crate::identity::is_valid_user;
 use crate::krl::{rebuild_and_install_krl, KrlRunner, SystemKrlRunner};
+use crate::principals::MAX_EXPIRY_SLACK_SECONDS;
 use crate::reap::{
     ActiveSession, CommandSessionRuntime, SessionRuntime, DEFAULT_TERMINATION_VERIFY_POLL_INTERVAL,
     DEFAULT_TERMINATION_VERIFY_TIMEOUT,
 };
 use crate::state::{
     bump_counter, cleanup_stale_state_tmp_files, list_user_records, read_attestation_state,
-    read_revocation_state, with_lock, write_attestation_state, write_revocation_state,
-    AttestationState, CounterKind, PendingTermination, RevocationState, UserRecord,
+    read_revocation_state, read_user_record, with_lock, write_attestation_state,
+    write_revocation_state, write_user_record, AttestationState, CounterKind, PendingTermination,
+    RevocationState, UserRecord,
 };
 
 /// Default daemon tick interval (60 seconds).
@@ -136,6 +138,17 @@ pub struct ProbeResult {
     pub loopback_test_ok: bool,
 }
 
+/// An active SSH grant expiry renewal returned by the local broker for this node (F-07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantExpiryRenewal {
+    pub user: String,
+    pub pod: String,
+    pub session: String,
+    pub expires_at: u64,
+    #[serde(default)]
+    pub serial: Option<u64>,
+}
+
 /// Client interface to the local broker root-only Unix socket.
 pub trait BrokerClient {
     /// Lists revocation tombstones with `id > after_id`, reporting `node` for broker lag metrics.
@@ -147,6 +160,12 @@ pub trait BrokerClient {
 
     /// Submits a signed PASETO v4.public node attestation token.
     fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError>;
+
+    /// Lists active SSH grant expiry renewals for `node` so live sessions can be renewed
+    /// when a certificate is re-signed under an extended grant window (F-07 Option a).
+    fn list_grant_expiries(&self, _node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Pluggable node readiness prober for deterministic unit testing.
@@ -250,6 +269,21 @@ struct SubmitAttestationResp {
     error: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ListGrantExpiriesReq<'a> {
+    op: &'static str,
+    node: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ListGrantExpiriesResp {
+    ok: bool,
+    #[serde(default)]
+    expiries: Vec<GrantExpiryRenewal>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
 impl BrokerClient for UnixBrokerClient {
     fn list_revocations(
         &self,
@@ -319,6 +353,21 @@ impl BrokerClient for UnixBrokerClient {
             ));
         }
         Ok(())
+    }
+
+    fn list_grant_expiries(&self, node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+        let req = ListGrantExpiriesReq {
+            op: "list_grant_expiries",
+            node,
+        };
+        let resp: ListGrantExpiriesResp = self.send_request(&req)?;
+        if !resp.ok {
+            return Err(NodeError::Broker(
+                resp.error
+                    .unwrap_or_else(|| "list_grant_expiries failed".into()),
+            ));
+        }
+        Ok(resp.expiries)
     }
 }
 
@@ -1193,6 +1242,64 @@ pub fn sync_revocations_once_at(
     })
 }
 
+/// Renews on-disk expiry timestamps for active agent user records whose underlying
+/// SSH grant has been extended/re-signed on the broker, without forcing a new SSH login (F-07).
+///
+/// Only updates existing `UserRecord` entries matching `(user, pod, session)` whose serial is
+/// not in `revoked_serials`, and always clamps the renewed expiry to
+/// `now + cfg.max_minutes * 60 + MAX_EXPIRY_SLACK_SECONDS`.
+pub fn sync_grant_expiries_once(
+    cfg: &NodeConfig,
+    broker: &dyn BrokerClient,
+    now: OffsetDateTime,
+) -> Result<usize, NodeError> {
+    let renewals = broker.list_grant_expiries(&cfg.node)?;
+    if renewals.is_empty() {
+        return Ok(0);
+    }
+    let now_secs = u64::try_from(now.unix_timestamp()).unwrap_or(0);
+    let max_allowed = now_secs
+        .saturating_add(cfg.max_minutes.saturating_mul(60))
+        .saturating_add(MAX_EXPIRY_SLACK_SECONDS);
+
+    let lock_path = cfg.state_dir.join(".lock");
+    with_lock(&lock_path, || {
+        let rev_state = read_revocation_state(&cfg.state_dir)?;
+        let mut renewed = 0usize;
+        for item in &renewals {
+            if !is_valid_user(&item.user) || item.expires_at <= now_secs {
+                continue;
+            }
+            if let Some(serial) = item.serial {
+                if rev_state.revoked_serials.contains(&serial) {
+                    continue;
+                }
+            }
+            let capped_expiry = item.expires_at.min(max_allowed);
+            let Some(mut rec) = read_user_record(cfg, &item.user)? else {
+                continue;
+            };
+            if rec.pod != item.pod || rec.session != item.session {
+                continue;
+            }
+            if let Ok(rec_serial) = rec.serial.parse::<u64>() {
+                if rev_state.revoked_serials.contains(&rec_serial) {
+                    continue;
+                }
+            }
+            if rec.expires <= now_secs {
+                continue;
+            }
+            if capped_expiry > rec.expires {
+                rec.expires = capped_expiry;
+                write_user_record(cfg, &rec)?;
+                renewed += 1;
+            }
+        }
+        Ok(renewed)
+    })
+}
+
 /// Runs one signed node attestation pass and submits it to the local broker.
 ///
 /// Evaluates revocation sync health (staleness, `incomplete` broker feed, and pending
@@ -1299,6 +1406,9 @@ pub fn run_daemon_loop(
         if let Err(err) = sync_revocations_once(cfg, broker, krl_runner, session_runtime) {
             eprintln!("keywarden-node: revocation sync failed: {err}");
         }
+        if let Err(err) = sync_grant_expiries_once(cfg, broker, OffsetDateTime::now_utc()) {
+            eprintln!("keywarden-node: grant expiry sync failed: {err}");
+        }
         if let Err(err) = attest_once(cfg, signing_key, prober, broker, OffsetDateTime::now_utc()) {
             eprintln!("keywarden-node: attestation failed: {err}");
         }
@@ -1315,7 +1425,10 @@ pub fn run_daemon_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::log_safe;
+    use super::*;
+    use crate::state::{
+        read_user_record, write_revocation_state, write_user_record, RevocationState,
+    };
 
     #[test]
     fn log_safe_escapes_newlines_and_truncates() {
@@ -1324,5 +1437,178 @@ mod tests {
         assert!(shown.contains("\\n"));
         let long = "x".repeat(200_000);
         assert!(log_safe(&long).len() <= 64 + 2);
+    }
+
+    struct StubExpiryBroker(Vec<GrantExpiryRenewal>);
+
+    impl BrokerClient for StubExpiryBroker {
+        fn submit_attestation(&self, _attestation: &str) -> Result<(), NodeError> {
+            Ok(())
+        }
+        fn list_revocations(
+            &self,
+            _after_id: u64,
+            _node: Option<&str>,
+        ) -> Result<RevocationFeed, NodeError> {
+            Ok(RevocationFeed::default())
+        }
+        fn list_grant_expiries(&self, _node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn f07_sync_grant_expiries_renews_active_session_and_skips_revoked() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = NodeConfig {
+            node: "node-a".to_owned(),
+            state_dir: dir.path().to_path_buf(),
+            max_minutes: 60,
+            ..NodeConfig::default()
+        };
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_u64 = 1_800_000_000_u64;
+
+        write_user_record(
+            &cfg,
+            &UserRecord {
+                user: "agent-0123456789".to_owned(),
+                uid: 61001,
+                thread: "thr-1".to_owned(),
+                pod: "pod-active".to_owned(),
+                session: "sess-1".to_owned(),
+                approval: "jti-1".to_owned(),
+                serial: "10".to_owned(),
+                key_id: "v1".to_owned(),
+                node: "node-a".to_owned(),
+                first_seen: now_u64,
+                last_login: now_u64,
+                expires: now_u64 + 300,
+                login_sessions: Vec::new(),
+                uid_probed: false,
+            },
+        )
+        .expect("write active record");
+        write_user_record(
+            &cfg,
+            &UserRecord {
+                user: "agent-abcdef0123".to_owned(),
+                uid: 61002,
+                thread: "thr-2".to_owned(),
+                pod: "pod-revoked".to_owned(),
+                session: "sess-2".to_owned(),
+                approval: "jti-2".to_owned(),
+                serial: "20".to_owned(),
+                key_id: "v1".to_owned(),
+                node: "node-a".to_owned(),
+                first_seen: now_u64,
+                last_login: now_u64,
+                expires: now_u64 + 300,
+                login_sessions: Vec::new(),
+                uid_probed: false,
+            },
+        )
+        .expect("write revoked record");
+        write_revocation_state(
+            &cfg.state_dir,
+            &RevocationState {
+                last_revocation_id: 1,
+                revoked_serials: BTreeSet::from([20]),
+                ..RevocationState::default()
+            },
+        )
+        .expect("write revocation state");
+
+        let broker = StubExpiryBroker(vec![
+            GrantExpiryRenewal {
+                user: "agent-0123456789".to_owned(),
+                pod: "pod-active".to_owned(),
+                session: "sess-1".to_owned(),
+                expires_at: now_u64 + 3000,
+                serial: Some(11),
+            },
+            GrantExpiryRenewal {
+                user: "agent-abcdef0123".to_owned(),
+                pod: "pod-revoked".to_owned(),
+                session: "sess-2".to_owned(),
+                expires_at: now_u64 + 3000,
+                serial: Some(20),
+            },
+        ]);
+
+        let renewed = sync_grant_expiries_once(&cfg, &broker, now).expect("sync expiries");
+        assert_eq!(
+            renewed, 1,
+            "only the non-revoked active session must be renewed"
+        );
+
+        let active_after = read_user_record(&cfg, "agent-0123456789")
+            .expect("read active")
+            .expect("active present");
+        assert_eq!(active_after.expires, now_u64 + 3000);
+        // Preserves original login serial so revoking the login cert still kills the session.
+        assert_eq!(active_after.serial, "10");
+
+        let revoked_after = read_user_record(&cfg, "agent-abcdef0123")
+            .expect("read revoked")
+            .expect("revoked present");
+        assert_eq!(revoked_after.expires, now_u64 + 300);
+    }
+
+    #[test]
+    fn rv_p5_expired_record_is_not_resurrected() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = NodeConfig {
+            node: "node-a".to_owned(),
+            state_dir: dir.path().to_path_buf(),
+            max_minutes: 60,
+            ..NodeConfig::default()
+        };
+        let n = 1_800_000_000_u64;
+        write_user_record(
+            &cfg,
+            &UserRecord {
+                user: "agent-0123456789".to_owned(),
+                uid: 61001,
+                thread: "t".to_owned(),
+                pod: "p".to_owned(),
+                session: "s".to_owned(),
+                approval: "j".to_owned(),
+                serial: "10".to_owned(),
+                key_id: "v1".to_owned(),
+                node: "node-a".to_owned(),
+                first_seen: n - 9000,
+                last_login: n - 9000,
+                expires: n - 1800,
+                login_sessions: Vec::new(),
+                uid_probed: false,
+            },
+        )
+        .expect("write expired record");
+
+        let broker = StubExpiryBroker(vec![GrantExpiryRenewal {
+            user: "agent-0123456789".to_owned(),
+            pod: "p".to_owned(),
+            session: "s".to_owned(),
+            expires_at: n + 3000,
+            serial: Some(11),
+        }]);
+        let renewed = sync_grant_expiries_once(
+            &cfg,
+            &broker,
+            OffsetDateTime::from_unix_timestamp(n as i64).expect("ts"),
+        )
+        .expect("sync expiries");
+        assert_eq!(renewed, 0, "expired record must never be renewed");
+        let e = read_user_record(&cfg, "agent-0123456789")
+            .expect("read record")
+            .expect("record present")
+            .expires;
+        assert_eq!(
+            e,
+            n - 1800,
+            "record that expired 30 min ago was renewed to now+{}s",
+            e as i64 - n as i64
+        );
     }
 }

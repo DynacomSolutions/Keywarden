@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use keywarden_signer::{HealthzResponse, RpcRequest, RpcResponse, SignRequest, SignResponse};
+use keywarden_signer::{
+    HealthzResponse, RevokeGrantRequest, RevokeGrantResponse, RpcRequest, RpcResponse, SignRequest,
+    SignResponse,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -78,6 +81,30 @@ impl SignerClient {
             }),
             other => Err(BrokerError::SignerUnavailable(format!(
                 "unexpected signer sign response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Notifies the signer to mark matching grant record(s) revoked for `(pod, session)` (F-06).
+    pub async fn revoke(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        expected_jti: Option<&str>,
+    ) -> Result<RevokeGrantResponse, BrokerError> {
+        let req = RevokeGrantRequest {
+            pod: pod.to_owned(),
+            session: session.map(str::to_owned),
+            expected_jti: expected_jti.map(str::to_owned),
+        };
+        match self.call(&RpcRequest::Revoke(req)).await? {
+            RpcResponse::Revoke { ok: true, revoke } => Ok(revoke),
+            RpcResponse::Error { code, error, .. } => Err(BrokerError::SignerFailed {
+                code,
+                message: error,
+            }),
+            other => Err(BrokerError::SignerUnavailable(format!(
+                "unexpected signer revoke response: {other:?}"
             ))),
         }
     }

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
 use crate::error::SignerError;
+use crate::service::SignResponse;
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 /// Extra safety margin added after expiry before pruning grants or spent nonces.
@@ -27,10 +28,28 @@ pub struct PruneStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedSignResult {
+    pub pod: String,
+    pub session: String,
+    pub user: String,
+    pub thread: String,
+    pub principal: String,
+    pub key_fingerprint: String,
+    pub nodes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub response: SignResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignerState {
     pub version: u32,
     #[serde(default)]
     pub spent_jti: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signed_by_jti: BTreeMap<String, CachedSignResult>,
     #[serde(default)]
     pub grants: BTreeMap<String, GrantRecord>,
 }
@@ -40,6 +59,7 @@ impl Default for SignerState {
         Self {
             version: STATE_SCHEMA_VERSION,
             spent_jti: BTreeMap::new(),
+            signed_by_jti: BTreeMap::new(),
             grants: BTreeMap::new(),
         }
     }
@@ -98,6 +118,8 @@ impl SignerState {
             }
         });
         let spent_jti_removed = jti_before - self.spent_jti.len();
+        self.signed_by_jti
+            .retain(|jti, _| self.spent_jti.contains_key(jti));
 
         PruneStats {
             grants_removed,
@@ -113,6 +135,10 @@ pub struct GrantRecord {
     pub key_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_jti: String,
+    #[serde(default)]
+    pub revoked: bool,
     pub approved_nodes: BTreeSet<String>,
     pub first_grant_at: String,
     pub window_end: String,
@@ -281,6 +307,8 @@ mod tests {
             session: "sess-1".into(),
             key_fingerprint: "SHA256:test".into(),
             approval_version: Some(1),
+            origin_jti: "jti-origin".into(),
+            revoked: false,
             approved_nodes: BTreeSet::from(["node-a".into()]),
             first_grant_at: format_utc_rfc3339(first_grant_at).unwrap(),
             window_end: format_utc_rfc3339(window_end).unwrap(),

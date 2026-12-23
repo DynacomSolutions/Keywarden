@@ -1024,6 +1024,10 @@ struct BrokerRevokeWire {
     spool_depth: usize,
     #[serde(default)]
     revoked_grant_ids: Vec<String>,
+    #[serde(default)]
+    incomplete: bool,
+    #[serde(default)]
+    incomplete_reason: Option<String>,
 }
 
 impl UnixSocketBrokerClient {
@@ -1362,7 +1366,7 @@ impl BrokerClient for UnixSocketBrokerClient {
             SpoolStatus::SpooledOffline
         };
         let local_revoked = !wire.revoked_grant_ids.is_empty();
-        let message = if local_revoked {
+        let mut message = if local_revoked {
             if wire.flushed && wire.spool_depth == 0 {
                 format!(
                     "Revoked {} grant(s) and flushed tombstone (tombstone={}, spool_depth=0).",
@@ -1389,6 +1393,16 @@ impl BrokerClient for UnixSocketBrokerClient {
                 wire.tombstone_id, wire.flushed, wire.spool_depth
             )
         };
+        if wire.incomplete {
+            let detail = wire
+                .incomplete_reason
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .unwrap_or("broker reported incomplete store visibility");
+            message.push_str(&format!(
+                " WARNING: revocation was incomplete ({detail}); retry once the store recovers."
+            ));
+        }
         Ok(RevokeResult {
             revoked_grant_ids: wire.revoked_grant_ids,
             local_revoked,
@@ -2544,5 +2558,54 @@ mod tests {
             &["has space".to_owned()]
         )
         .is_err());
+    }
+
+    #[test]
+    fn r2_mcp_revoke_surfaces_incomplete_warning() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("broker.sock");
+        let listener = UnixListener::bind(&sock).expect("bind unix listener");
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("read req");
+            let resp = serde_json::json!({
+                "ok": true,
+                "revoke": {
+                    "tombstone_id": "pod:pod-1",
+                    "flushed": false,
+                    "spool_depth": 1,
+                    "revoked_grant_ids": [],
+                    "incomplete": true,
+                    "incomplete_reason": "store unavailable during revoke"
+                }
+            });
+            writeln!(stream, "{resp}").expect("write resp");
+        });
+
+        let client = UnixSocketBrokerClient::new(&sock);
+        let res = client
+            .revoke(&RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: None,
+                nodes: Vec::new(),
+                reason: Some("test".to_owned()),
+                sa_token: None,
+            })
+            .expect("revoke rpc succeeds");
+        handle.join().expect("server thread");
+
+        assert!(
+            res.message.contains("WARNING")
+                && res.message.contains("store unavailable during revoke"),
+            "incomplete warning must be surfaced in MCP revoke message: {}",
+            res.message
+        );
     }
 }

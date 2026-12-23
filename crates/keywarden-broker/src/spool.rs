@@ -368,6 +368,51 @@ impl RevokeSpool {
         }
     }
 
+    /// Removes one flushed tombstone file under the exclusive spool lock ONLY if its
+    /// on-disk content still equals `expected`.
+    ///
+    /// Returns `Ok(true)` if the file was removed (or already absent), or `Ok(false)` if
+    /// another caller upgraded the file in place (for example adding `thread_id`) while
+    /// `flush_to_store` was running so the upgraded entry is retained for the next pass.
+    pub fn remove_if_unchanged(
+        &self,
+        path: &Path,
+        expected: &SpooledRevocation,
+    ) -> Result<bool, BrokerError> {
+        let _lock = self.acquire_lock()?;
+        let mut raw = String::new();
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow_flag())
+            .open(path)
+            .and_then(|mut f| f.read_to_string(&mut raw))
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => {
+                return Err(BrokerError::Spool(format!(
+                    "read spool file '{}' before remove: {e}",
+                    path.display()
+                )));
+            }
+        }
+        let current: SpooledRevocation = match serde_json::from_str(&raw) {
+            Ok(item) => item,
+            Err(_) => return Ok(false),
+        };
+        if current != *expected {
+            return Ok(false);
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(BrokerError::Spool(format!(
+                "remove flushed tombstone '{}': {e}",
+                path.display()
+            ))),
+        }
+    }
+
     /// Runs [`Self::enqueue`] on Tokio's blocking thread pool so file locking and
     /// `fsync` never stall async worker threads.
     pub async fn enqueue_async(&self, item: SpooledRevocation) -> Result<PathBuf, BrokerError> {
@@ -399,6 +444,20 @@ impl RevokeSpool {
         tokio::task::spawn_blocking(move || spool.remove(&path))
             .await
             .map_err(|e| BrokerError::Spool(format!("spool remove task failed: {e}")))?
+    }
+
+    /// Runs [`Self::remove_if_unchanged`] on Tokio's blocking thread pool.
+    pub async fn remove_if_unchanged_async(
+        &self,
+        path: PathBuf,
+        expected: SpooledRevocation,
+    ) -> Result<bool, BrokerError> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || spool.remove_if_unchanged(&path, &expected))
+            .await
+            .map_err(|e| {
+                BrokerError::Spool(format!("spool remove_if_unchanged task failed: {e}"))
+            })?
     }
 
     /// Runs [`Self::quarantine_file`] on Tokio's blocking thread pool.
@@ -453,8 +512,9 @@ impl RevokeSpool {
             };
             match result {
                 Ok(_) => {
-                    self.remove_async(path).await?;
-                    flushed += 1;
+                    if self.remove_if_unchanged_async(path, item).await? {
+                        flushed += 1;
+                    }
                 }
                 Err(err) if err.is_quarantinable_data_error() => {
                     self.quarantine_async(path, format!("permanent data error: {err}"))
@@ -1102,5 +1162,196 @@ mod tests {
         let listed = spool.list().expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].1.thread_id.as_deref(), Some("thr-p"));
+    }
+
+    #[tokio::test]
+    async fn r2_thread_upgrade_during_flush() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct UpgradeDuringFlushStore {
+            inner: InMemoryStore,
+            spool: Arc<RevokeSpool>,
+            upgraded: AtomicBool,
+            seen_revocations: Mutex<Vec<NewRevocation>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Store for UpgradeDuringFlushStore {
+            async fn ping(&self) -> Result<(), BrokerError> {
+                self.inner.ping().await
+            }
+            async fn spend_nonce(
+                &self,
+                jti: &str,
+                grant_id: &str,
+                at: OffsetDateTime,
+            ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+                self.inner.spend_nonce(jti, grant_id, at).await
+            }
+            async fn spend_shadow_nonce(
+                &self,
+                jti: &str,
+                grant_id: &str,
+                at: OffsetDateTime,
+            ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+                self.inner.spend_shadow_nonce(jti, grant_id, at).await
+            }
+            async fn cancel_nonce(
+                &self,
+                jti: &str,
+                reason: &str,
+                at: OffsetDateTime,
+            ) -> Result<(), BrokerError> {
+                self.inner.cancel_nonce(jti, reason, at).await
+            }
+            async fn insert_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+                self.inner.insert_grant(grant).await
+            }
+            async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+                self.inner.update_grant(grant).await
+            }
+            async fn get_active_grant(
+                &self,
+                pod: &str,
+                session: &str,
+                kind: GrantKind,
+                now: OffsetDateTime,
+            ) -> Result<Option<GrantRecord>, BrokerError> {
+                self.inner.get_active_grant(pod, session, kind, now).await
+            }
+            async fn list_active_grants_for_pod(
+                &self,
+                pod: &str,
+                now: OffsetDateTime,
+            ) -> Result<Vec<GrantRecord>, BrokerError> {
+                self.inner.list_active_grants_for_pod(pod, now).await
+            }
+            async fn list_active_grants(
+                &self,
+                now: OffsetDateTime,
+            ) -> Result<Vec<GrantRecord>, BrokerError> {
+                // Simulate a concurrent retry upgrading `thread_id` while the first flush
+                // is in flight.
+                if !self.upgraded.swap(true, Ordering::AcqRel) {
+                    let mut upgraded_item = item("pod:pod-race");
+                    upgraded_item.pod = "pod-race".to_owned();
+                    upgraded_item.grant_id = String::new();
+                    upgraded_item.thread_id = Some("thr-upgraded".to_owned());
+                    self.spool
+                        .enqueue(&upgraded_item)
+                        .expect("mid-flush upgrade");
+                }
+                self.inner.list_active_grants(now).await
+            }
+            async fn count_active_grants_by_kind(
+                &self,
+                now: OffsetDateTime,
+            ) -> Result<Vec<(GrantKind, u64)>, BrokerError> {
+                self.inner.count_active_grants_by_kind(now).await
+            }
+            async fn mark_grants_revoked(
+                &self,
+                pod: &str,
+                session: Option<&str>,
+                at: OffsetDateTime,
+            ) -> Result<Vec<GrantRecord>, BrokerError> {
+                self.inner.mark_grants_revoked(pod, session, at).await
+            }
+            async fn append_grant_event(
+                &self,
+                event: &crate::store::NewGrantEvent,
+            ) -> Result<crate::store::GrantEvent, BrokerError> {
+                self.inner.append_grant_event(event).await
+            }
+            async fn list_grant_events(
+                &self,
+                grant_id: &str,
+            ) -> Result<Vec<crate::store::GrantEvent>, BrokerError> {
+                self.inner.list_grant_events(grant_id).await
+            }
+            async fn append_audit(
+                &self,
+                record: &crate::store::NewAuditRecord,
+            ) -> Result<crate::store::AuditRecord, BrokerError> {
+                self.inner.append_audit(record).await
+            }
+            async fn record_revocation(
+                &self,
+                rev: &NewRevocation,
+            ) -> Result<crate::store::RevocationRecord, BrokerError> {
+                self.seen_revocations.lock().unwrap().push(rev.clone());
+                self.inner.record_revocation(rev).await
+            }
+            async fn list_revocations_after(
+                &self,
+                after_id: i64,
+            ) -> Result<Vec<crate::store::RevocationRecord>, BrokerError> {
+                self.inner.list_revocations_after(after_id).await
+            }
+            async fn upsert_node_attestation(
+                &self,
+                record: &crate::store::NodeAttestationRecord,
+            ) -> Result<(), BrokerError> {
+                self.inner.upsert_node_attestation(record).await
+            }
+            async fn get_node_attestation(
+                &self,
+                node: &str,
+            ) -> Result<Option<crate::store::NodeAttestationRecord>, BrokerError> {
+                self.inner.get_node_attestation(node).await
+            }
+            async fn list_node_attestations(
+                &self,
+            ) -> Result<Vec<crate::store::NodeAttestationRecord>, BrokerError> {
+                self.inner.list_node_attestations().await
+            }
+            async fn list_audits(&self) -> Result<Vec<crate::store::AuditRecord>, BrokerError> {
+                self.inner.list_audits().await
+            }
+            async fn revoke_grant(
+                &self,
+                grant_id: &str,
+                pod: &str,
+                at: OffsetDateTime,
+                reason: &str,
+                event: Option<&crate::store::NewGrantEvent>,
+                audit: Option<&crate::store::NewAuditRecord>,
+            ) -> Result<Option<GrantRecord>, BrokerError> {
+                self.inner
+                    .revoke_grant(grant_id, pod, at, reason, event, audit)
+                    .await
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = Arc::new(RevokeSpool::open(dir.path().join("sp")).expect("open spool"));
+        let mut initial = item("pod:pod-race");
+        initial.pod = "pod-race".to_owned();
+        initial.grant_id = String::new();
+        initial.thread_id = None;
+        spool.enqueue(&initial).expect("initial enqueue");
+
+        let store = UpgradeDuringFlushStore {
+            inner: InMemoryStore::new(),
+            spool: Arc::clone(&spool),
+            upgraded: AtomicBool::new(false),
+            seen_revocations: Mutex::new(Vec::new()),
+        };
+
+        // First flush sees the mid-flush file upgrade and MUST NOT delete the upgraded file.
+        let (_flushed1, remaining1) = spool.flush_to_store(&store).await.expect("first flush");
+        assert_eq!(
+            remaining1, 1,
+            "upgraded spool entry must be retained for the next flush pass"
+        );
+        let pending = spool.list().expect("list after first flush");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.thread_id.as_deref(), Some("thr-upgraded"));
+
+        // Second flush delivers the upgraded entry cleanly and removes the file.
+        let (flushed2, remaining2) = spool.flush_to_store(&store).await.expect("second flush");
+        assert_eq!((flushed2, remaining2), (1, 0));
     }
 }

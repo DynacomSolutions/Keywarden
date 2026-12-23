@@ -15,10 +15,10 @@ pub mod userdb;
 
 pub use config::{NodeConfig, CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH};
 pub use daemon::{
-    attest_once, load_node_signing_key, run_daemon_live, run_daemon_loop, sync_revocations_once,
-    sync_revocations_once_at, AttestResult, BrokerClient, NodeProber, ProbeResult, RevocationEntry,
-    RevocationFeed, RevocationSyncResult, SystemNodeProber, UnixBrokerClient,
-    DEFAULT_DAEMON_INTERVAL,
+    attest_once, load_node_signing_key, run_daemon_live, run_daemon_loop, sync_grant_expiries_once,
+    sync_revocations_once, sync_revocations_once_at, AttestResult, BrokerClient,
+    GrantExpiryRenewal, NodeProber, ProbeResult, RevocationEntry, RevocationFeed,
+    RevocationSyncResult, SystemNodeProber, UnixBrokerClient, DEFAULT_DAEMON_INTERVAL,
 };
 pub use error::NodeError;
 pub use identity::{

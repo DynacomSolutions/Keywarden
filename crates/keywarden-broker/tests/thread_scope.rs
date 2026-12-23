@@ -4618,3 +4618,166 @@ async fn full_db_page_preserves_incoming_spool_cursor() {
         "full DB page must preserve incoming spool_cursor instead of resetting it to None"
     );
 }
+
+#[tokio::test]
+async fn f10_concurrent_delegated_signs_preserve_all_child_serials() {
+    let mut resolver = StaticThreadLineageResolver::default();
+    resolver.insert(
+        "pod-parent",
+        ThreadLineage {
+            thread_id: "thr-parent".to_owned(),
+            parent_thread_id: None,
+            root_thread_id: Some("thr-parent".to_owned()),
+            ancestor_thread_ids: Vec::new(),
+        },
+    );
+    for i in 0..6usize {
+        resolver.insert(
+            format!("pod-child-{i}"),
+            ThreadLineage {
+                thread_id: format!("thr-child-{i}"),
+                parent_thread_id: Some("thr-parent".to_owned()),
+                root_thread_id: Some("thr-parent".to_owned()),
+                ancestor_thread_ids: vec!["thr-parent".to_owned()],
+            },
+        );
+    }
+
+    let h = ScopedSshHarness::start(&["node-a"], Some(Arc::new(resolver)), |_| {}).await;
+    let tok = h.sign_ssh_token(
+        "pod-parent",
+        "sess-parent",
+        &["node-a"],
+        30,
+        "jti-f10-parent-0123456789abcde",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    let parent = h
+        .service
+        .request_ssh(
+            peer_for("pod-parent"),
+            h.ssh_req(
+                "pod-parent",
+                "sess-parent",
+                "thr-parent",
+                &["node-a"],
+                Some(30),
+                Some(tok),
+            ),
+        )
+        .await
+        .expect("parent scoped ssh grant");
+
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..6usize {
+        let svc = Arc::clone(&h.service);
+        let pod = format!("pod-child-{i}");
+        let sess = format!("sess-child-{i}");
+        let thr = format!("thr-child-{i}");
+        let req = h.ssh_req(&pod, &sess, &thr, &["node-a"], Some(15), None);
+        set.spawn(async move { svc.request_ssh(peer_for(&pod), req).await });
+    }
+
+    let mut expected_child_serials = BTreeSet::new();
+    while let Some(res) = set.join_next().await {
+        let resp = res.expect("join").expect("concurrent delegated sign");
+        assert_eq!(resp.grant_id, parent.grant_id);
+        expected_child_serials.insert(resp.sign.serial);
+    }
+    assert_eq!(expected_child_serials.len(), 6);
+
+    let stored = h
+        .store
+        .get_grant(&parent.grant_id)
+        .await
+        .expect("get parent grant")
+        .expect("parent grant present");
+    let stored_child_serials: BTreeSet<u64> = stored
+        .metadata
+        .get("child_serials")
+        .and_then(serde_json::Value::as_array)
+        .expect("child_serials array")
+        .iter()
+        .filter_map(|v| v.get("serial").and_then(serde_json::Value::as_u64))
+        .collect();
+    assert_eq!(
+        stored_child_serials, expected_child_serials,
+        "concurrent delegated signs must not drop any child_serials entry"
+    );
+    for s in &expected_child_serials {
+        assert!(
+            stored.serials.contains(s),
+            "parent grant.serials must contain child serial {s}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r2_child_pod_filtered_revoke_during_store_outage_spools_known_serial() {
+    let (h, _lineage_fail) = rr_flaky_harness().await;
+    let tok = h.sign_ssh_token(
+        "pod-p",
+        "sess-p",
+        &["node-a"],
+        30,
+        "jti-r2-child-outage-0123456789",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-p"),
+        None,
+    );
+    let parent = h
+        .service
+        .request_ssh(
+            peer_for("pod-p"),
+            h.ssh_req("pod-p", "sess-p", "thr-p", &["node-a"], Some(30), Some(tok)),
+        )
+        .await
+        .expect("parent grant");
+
+    let child = h
+        .service
+        .request_ssh(
+            peer_for("pod-c"),
+            h.ssh_req("pod-c", "sess-c", "thr-c", &["node-a"], Some(15), None),
+        )
+        .await
+        .expect("child delegated sign");
+    assert_eq!(child.grant_id, parent.grant_id);
+
+    // Simulate store outage.
+    h.store.set_offline(true);
+
+    // Child pod attempts a filtered revoke by its own serial during store outage.
+    let err = h
+        .service
+        .revoke(
+            peer_for("pod-c"),
+            RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: Some(child.sign.serial),
+                nodes: Vec::new(),
+                reason: Some("child outage revoke".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("filtered revoke during store outage returns StoreUnavailable");
+    assert_eq!(err.code(), "store_unavailable");
+
+    // The child's known in-memory serial MUST already be spooled so nodes see it immediately!
+    let page = h
+        .service
+        .list_revocations_page(0, None, None, None)
+        .await
+        .expect("list revocations");
+    assert!(
+        page.revocations
+            .iter()
+            .any(|r| r.serial == Some(child.sign.serial)),
+        "child's known delegated serial must be spooled before returning StoreUnavailable: {:?}",
+        page.revocations
+    );
+}

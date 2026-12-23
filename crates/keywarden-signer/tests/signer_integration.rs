@@ -267,6 +267,7 @@ impl TestHarness {
             delegated_approval_tokens: None,
             parent_first_grant_at: None,
             parent_expires_at: None,
+            expected_jti: None,
         }
     }
 
@@ -478,7 +479,10 @@ fn legacy_grant_extends_and_amends_after_duration_cap_drops() {
     let extended = signer
         .sign(&h.base_req(&["node-a"], Some(5), Some(legacy_extend)))
         .unwrap();
-    assert_eq!(extended.valid_before, initial.valid_before + 300);
+    // F-07 Option (a): individual certificate lifetime stays capped at 60m while
+    // the overall grant window extends by 5 minutes.
+    assert_eq!(extended.valid_before, initial.valid_before);
+    assert_eq!(extended.grant_expires_at, Some(initial.valid_before + 300));
     assert_eq!(h.stored_approval_version(), u64::from(SUPPORTED_VERSION));
     h.rewrite_grant_as_old_writer(|_| {});
     let amend = h.token(
@@ -555,8 +559,16 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
         assert!(!stdout.contains("permit-agent-forwarding"));
     }
 
-    // 2. Duplicate jti rejection
-    let dup_err = svc.sign(&req1).expect_err("duplicate jti refused");
+    // 2. F-06: identical jti retry is idempotent (returns the same certificate/serial),
+    // while a duplicate jti with mismatched request binding is refused with DuplicateJti.
+    let retry_resp = svc.sign(&req1).expect("identical jti retry is idempotent");
+    assert_eq!(retry_resp.serial, resp1.serial);
+    assert_eq!(retry_resp.certificate, resp1.certificate);
+    let mut mismatch_req = req1.clone();
+    mismatch_req.thread = "thr-other".to_owned();
+    let dup_err = svc
+        .sign(&mismatch_req)
+        .expect_err("duplicate jti with mismatched binding refused");
     assert!(matches!(dup_err, SignerError::DuplicateJti));
 
     // 3. Amend sign: add node-b (minutes == 0, keeps window_end)
@@ -607,9 +619,11 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
         let resp = svc
             .sign(&h.base_req(&["node-a", "node-b"], Some(60), Some(tok_ext)))
             .expect("extend within 240m succeeds");
+        // F-07 Option (a): per-certificate TTL stays <= 60m while grant_expires_at extends up to 240m.
+        assert_eq!(resp.valid_before, resp1.valid_after + 3600);
         assert_eq!(
-            resp.valid_before,
-            resp1.valid_after + ((idx as u64 + 2) * 3600)
+            resp.grant_expires_at,
+            Some(resp1.valid_after + ((idx as u64 + 2) * 3600))
         );
     }
 
@@ -632,7 +646,11 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
     let resign_resp = svc
         .sign(&resign_req)
         .expect("re-sign succeeds after token expiry");
-    assert_eq!(resign_resp.valid_before, resp1.valid_after + 4 * 3600);
+    assert_eq!(resign_resp.valid_before, resp1.valid_after + 15 * 60 + 3600);
+    assert_eq!(
+        resign_resp.grant_expires_at,
+        Some(resp1.valid_after + 4 * 3600)
+    );
     assert_ne!(resign_resp.serial, resp1.serial);
 
     // Wrong key fingerprint on re-sign must fail.
@@ -818,17 +836,23 @@ fn rollout_state_persistence_and_concurrent_flock_race() {
         }));
     }
 
-    let mut ok_count = 0usize;
-    let mut dup_count = 0usize;
+    let mut serials = std::collections::BTreeSet::new();
+    let mut certs = std::collections::BTreeSet::new();
     for handle in handles {
         match handle.join().expect("thread join") {
-            Ok(_) => ok_count += 1,
-            Err(SignerError::DuplicateJti) => dup_count += 1,
+            Ok(resp) => {
+                serials.insert(resp.serial);
+                certs.insert(resp.certificate);
+            }
             Err(other) => panic!("unexpected error in flock race: {other:?}"),
         }
     }
-    assert_eq!(ok_count, 1, "exactly one concurrent request may spend jti");
-    assert_eq!(dup_count, threads - 1);
+    assert_eq!(
+        serials.len(),
+        1,
+        "concurrent identical jti retries must return the single signed certificate"
+    );
+    assert_eq!(certs.len(), 1);
 }
 
 fn rpc_call(sock: &Path, req: &RpcRequest) -> RpcResponse {
@@ -1224,6 +1248,7 @@ fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
         delegated_approval_tokens: None,
         parent_first_grant_at: None,
         parent_expires_at: None,
+        expected_jti: None,
     };
     let resumed_resp = svc
         .sign(&diff_pod)
@@ -1427,6 +1452,7 @@ fn cross_node_delegated_sign_verifies_signed_tokens_offline_without_local_state(
         delegated_approval_tokens: Some(vec![tok_init.clone(), tok_amend.clone()]),
         parent_first_grant_at: Some(parent_first.clone()),
         parent_expires_at: Some(parent_exp.clone()),
+        expected_jti: None,
     };
 
     // Unrelated thread on Node B must fail.
@@ -1555,6 +1581,7 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
         delegated_approval_tokens: Some(vec![tok_init.clone(), stale_extend]),
         parent_first_grant_at: Some(parent_first.clone()),
         parent_expires_at: Some(parent_exp_60),
+        expected_jti: None,
     };
     assert!(matches!(
         signer_node_b
@@ -1809,6 +1836,7 @@ fn delegated_resign_after_unrelated_prune_does_not_reopen_expired_grant() {
         delegated_approval_tokens: None,
         parent_first_grant_at: None,
         parent_expires_at: None,
+        expected_jti: None,
     };
     svc.sign(&parent_req).expect("parent initial sign");
 
@@ -1850,6 +1878,7 @@ fn delegated_resign_after_unrelated_prune_does_not_reopen_expired_grant() {
         delegated_approval_tokens: Some(vec![parent_init_tok.clone()]),
         parent_first_grant_at: Some(format_utc_rfc3339(t0 + Duration::minutes(10)).unwrap()),
         parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(15)).unwrap()),
+        expected_jti: None,
     };
     let err_a = svc
         .sign(&probe_shifted)
@@ -1909,4 +1938,242 @@ fn signer_rejects_invalid_key_id_before_spending_nonce() {
         .sign(&ok_req)
         .expect("token nonce must still be unspent after invalid key_id rejections");
     assert!(resp.key_id.contains(&format!("t={}", ok_req.thread)));
+}
+
+#[test]
+fn f06_revoke_and_reapprove_and_idempotent_jti() {
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    // 1. Issue initial grant and verify identical jti retry is idempotent.
+    let jti1 = "jti_f06_initial_000001";
+    let tok1 = h.token(TokenKind::Ssh, &["node-a"], 30, jti1, false);
+    let req1 = h.base_req(&["node-a"], Some(30), Some(tok1));
+    let resp1 = svc.sign(&req1).expect("initial sign");
+    let retry1 = svc.sign(&req1).expect("idempotent jti retry");
+    assert_eq!(retry1.serial, resp1.serial);
+    assert_eq!(retry1.certificate, resp1.certificate);
+
+    // 2. Revoke the grant in signer state.
+    let revoked = svc
+        .revoke_grant(&keywarden_signer::RevokeGrantRequest {
+            pod: req1.pod.clone(),
+            session: Some(req1.session.clone()),
+            expected_jti: None,
+        })
+        .expect("revoke_grant");
+    assert_eq!(revoked.removed, 1);
+
+    // Re-sign and replay of the revoked grant's jti must both fail.
+    let resign_err = svc
+        .sign(&h.base_req(&["node-a"], None, None))
+        .expect_err("re-sign after revoke must fail");
+    assert!(matches!(resign_err, SignerError::GrantNotFound));
+    let replay_err = svc
+        .sign(&req1)
+        .expect_err("replaying revoked grant jti must fail");
+    assert!(matches!(replay_err, SignerError::DuplicateJti));
+
+    // 3. A fresh owner approval (new jti) for the same (pod, session) succeeds immediately.
+    let jti2 = "jti_f06_reapprove_0002";
+    let tok2 = h.token(TokenKind::Ssh, &["node-a"], 30, jti2, false);
+    let req2 = h.base_req(&["node-a"], Some(30), Some(tok2));
+    let resp2 = svc.sign(&req2).expect("re-approval after revoke succeeds");
+    assert_ne!(resp2.serial, resp1.serial);
+
+    // 4. Even without an explicit revoke RPC, a fresh owner approval cleanly replaces
+    // an existing grant and invalidates the old jti's idempotent cache.
+    let jti3 = "jti_f06_replace_000003";
+    let tok3 = h.token(TokenKind::Ssh, &["node-a"], 45, jti3, false);
+    let req3 = h.base_req(&["node-a"], Some(45), Some(tok3));
+    let resp3 = svc
+        .sign(&req3)
+        .expect("fresh approval replaces prior grant");
+    assert_ne!(resp3.serial, resp2.serial);
+    let old_replay = svc
+        .sign(&req2)
+        .expect_err("replaced grant jti must not replay");
+    assert!(matches!(old_replay, SignerError::DuplicateJti));
+}
+
+/// P4 (B3): revoking an expired grant must retain the revoked record through the fallback
+/// retention window so cross-node delegated fallback cannot reopen an expired grant.
+#[test]
+fn rv_p4_revoke_must_not_reopen_expired_grant_via_fallback() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let t0 = h.now();
+    let tok = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-abc",
+        &["node-a"],
+        5,
+        "jti_rv_p4_parent_00001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    svc.sign(&h.base_req(&["node-a"], Some(5), Some(tok.clone())))
+        .expect("parent");
+    h.advance(Duration::minutes(12));
+    let p = keywarden_token::derive_principal("pod-child");
+    let probe = SignRequest {
+        pod: "pod-child".into(),
+        session: "sess-child".into(),
+        user: p.clone(),
+        thread: "thr-child".into(),
+        principal: p,
+        public_key: h.user_pub_other.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(3),
+        token: None,
+        request_id: None,
+        attestations: vec![h.attest("node-a", h.now())],
+        delegated_from_pod: Some("pod-123".into()),
+        delegated_from_session: Some("sess-abc".into()),
+        delegated_thread_id: Some("thr-child".into()),
+        delegated_ancestor_thread_ids: Some(vec!["thr-parent".into()]),
+        delegated_approval_tokens: Some(vec![tok]),
+        parent_first_grant_at: Some(format_utc_rfc3339(t0 + Duration::minutes(10)).unwrap()),
+        parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(15)).unwrap()),
+        expected_jti: None,
+    };
+    assert!(
+        matches!(svc.sign(&probe), Err(SignerError::GrantExpired)),
+        "control"
+    );
+    svc.revoke_grant(&keywarden_signer::RevokeGrantRequest {
+        pod: "pod-123".into(),
+        session: Some("sess-abc".into()),
+        expected_jti: None,
+    })
+    .unwrap();
+    let after = svc.sign(&probe);
+    assert!(
+        after.is_err(),
+        "revoke reopened an EXPIRED grant: serial {:?}",
+        after.map(|r| r.serial)
+    );
+}
+
+/// P4b (B3): revoking a live grant must block delegated signing (including via fallback).
+#[test]
+fn rv_p4b_revoked_live_grant_must_not_sign_delegated() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let t0 = h.now();
+    let tok = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-abc",
+        &["node-a"],
+        30,
+        "jti_rv_p4_parent_00002",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    svc.sign(&h.base_req(&["node-a"], Some(30), Some(tok.clone())))
+        .expect("parent");
+    svc.revoke_grant(&keywarden_signer::RevokeGrantRequest {
+        pod: "pod-123".into(),
+        session: Some("sess-abc".into()),
+        expected_jti: None,
+    })
+    .unwrap();
+    let p = keywarden_token::derive_principal("pod-child");
+    let r = svc.sign(&SignRequest {
+        pod: "pod-child".into(),
+        session: "sess-child".into(),
+        user: p.clone(),
+        thread: "thr-child".into(),
+        principal: p,
+        public_key: h.user_pub_other.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(3),
+        token: None,
+        request_id: None,
+        attestations: vec![h.attest("node-a", h.now())],
+        delegated_from_pod: Some("pod-123".into()),
+        delegated_from_session: Some("sess-abc".into()),
+        delegated_thread_id: Some("thr-child".into()),
+        delegated_ancestor_thread_ids: Some(vec!["thr-parent".into()]),
+        delegated_approval_tokens: Some(vec![tok]),
+        parent_first_grant_at: Some(format_utc_rfc3339(t0).unwrap()),
+        parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(30)).unwrap()),
+        expected_jti: None,
+    });
+    assert!(
+        r.is_err(),
+        "revoked grant still signs delegated certs: serial {:?}",
+        r.map(|r| r.serial)
+    );
+}
+
+/// N3/N5: direct verification of `expected_jti` binding on re-sign and revoke, plus
+/// refusal of `SshExtend` and `SshAmend` after a grant is revoked.
+#[test]
+fn n5_revoked_record_refuses_extend_and_amend_and_wrong_jti() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let t = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        30,
+        "jti_n5_initial_pad_000001",
+        false,
+    );
+    svc.sign(&h.base_req(&["node-a"], Some(30), Some(t)))
+        .unwrap();
+    // expected_jti binding on direct re-sign
+    let mut r = h.base_req(&["node-a"], None, None);
+    r.expected_jti = Some("jti_n5_other_pad_0000001".into());
+    assert!(
+        matches!(svc.sign(&r), Err(SignerError::GrantNotFound)),
+        "wrong expected_jti accepted"
+    );
+    r.expected_jti = Some("jti_n5_initial_pad_000001".into());
+    svc.sign(&r).expect("right expected_jti");
+    // wrong-jti revoke is a no-op
+    let rv = |j: &str| keywarden_signer::RevokeGrantRequest {
+        pod: "pod-123".into(),
+        session: Some("sess-abc".into()),
+        expected_jti: Some(j.into()),
+    };
+    assert_eq!(
+        svc.revoke_grant(&rv("jti_n5_other_pad_0000001"))
+            .unwrap()
+            .removed,
+        0
+    );
+    svc.sign(&r).expect("still active");
+    assert_eq!(
+        svc.revoke_grant(&rv("jti_n5_initial_pad_000001"))
+            .unwrap()
+            .removed,
+        1
+    );
+    let e = h.token(
+        TokenKind::SshExtend,
+        &["node-a"],
+        10,
+        "jti_n5_extend_pad_0000001",
+        false,
+    );
+    assert!(matches!(
+        svc.sign(&h.base_req(&["node-a"], Some(10), Some(e))),
+        Err(SignerError::GrantNotFound)
+    ));
+    let m = h.token(
+        TokenKind::SshAmend,
+        &["node-b"],
+        0,
+        "jti_n5_amend_pad_00000001",
+        false,
+    );
+    assert!(matches!(
+        svc.sign(&h.base_req(&["node-a", "node-b"], None, Some(m))),
+        Err(SignerError::GrantNotFound)
+    ));
 }

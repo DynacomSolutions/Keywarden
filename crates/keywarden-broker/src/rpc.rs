@@ -31,9 +31,10 @@ use crate::service::{
     AwsSsoReadRequest, AwsSsoReadResponse, BrokerService, CloudwardenSecretRequest,
     CloudwardenSecretResponse, DbReadQueryRequest, DbReadQueryResponse, DbReadRequest,
     DbReadResponse, GwsTokenRequest, GwsTokenResponse, MetricsScrapeRequest, MetricsScrapeResponse,
-    OwnerRevokeRequest, OwnerRevokeResponse, RevokeAccessRequest, RevokeAccessResponse,
-    RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
-    SshAccessResponse, StatusResponse, SubmitAttestationResponse,
+    NodeGrantExpiry, OwnerRevokeRequest, OwnerRevokeResponse, RevokeAccessRequest,
+    RevokeAccessResponse, RevokeRequest, RevokeResponse, ShadowCompareRequest,
+    ShadowCompareResponse, SshAccessRequest, SshAccessResponse, StatusResponse,
+    SubmitAttestationResponse,
 };
 use crate::store::RevocationRecord;
 
@@ -215,6 +216,11 @@ pub enum NodeRequest {
         spool_cursor: Option<String>,
     },
     OwnerRevoke(OwnerRevokeRequest),
+    /// Lists active SSH grant expiry renewals for `node` so the node daemon can extend
+    /// live session expiry records without forcing a new SSH login (F-07 Option a).
+    ListGrantExpiries {
+        node: String,
+    },
 }
 
 /// Response envelope on the root-only node Unix socket (`keywarden-node.sock`).
@@ -240,6 +246,10 @@ pub enum NodeResponse {
     OwnerRevoke {
         ok: bool,
         owner_revoke: OwnerRevokeResponse,
+    },
+    GrantExpiries {
+        ok: bool,
+        expiries: Vec<NodeGrantExpiry>,
     },
     Error {
         ok: bool,
@@ -1332,6 +1342,10 @@ async fn dispatch_node(line: &str, service: &BrokerService) -> NodeResponse {
                 ok: true,
                 owner_revoke,
             },
+            Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
+        },
+        NodeRequest::ListGrantExpiries { node } => match service.list_grant_expiries(&node).await {
+            Ok(expiries) => NodeResponse::GrantExpiries { ok: true, expiries },
             Err(e) => node_err(e.code(), e.is_retryable(), e.to_string()),
         },
     }

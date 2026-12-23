@@ -200,6 +200,7 @@ impl H {
             delegated_approval_tokens: None,
             parent_first_grant_at: None,
             parent_expires_at: None,
+            expected_jti: None,
         }
     }
 }
