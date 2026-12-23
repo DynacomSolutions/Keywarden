@@ -18,7 +18,10 @@ use crate::attestation::{
     verify_attestation, NodeKeyRing, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
     DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
-use crate::cert::{parse_ed25519_public_key, validate_principal, CaSigner, CertKeyId};
+use crate::cert::{
+    parse_ed25519_public_key, validate_principal, validate_request_key_id_fields, CaSigner,
+    CertKeyId,
+};
 use crate::error::{ensure, SignerError as E};
 use crate::metrics::SignerMetrics;
 use crate::state::{grant_map_key, GrantRecord, StateStore, DEFAULT_PRUNE_MARGIN_SECONDS};
@@ -198,6 +201,13 @@ impl SignerService {
             E::InvalidRequest("principal and user must match the pod UID".into()),
         )?;
         let req_nodes = unique_nodes(&req.nodes)?;
+        validate_request_key_id_fields(
+            &req.user,
+            &req.thread,
+            &req.pod,
+            &req.session,
+            &req.nodes,
+        )?;
         let (user_key, key_fp) = parse_ed25519_public_key(&req.public_key)?;
         self.cfg.static_targets.check_grant(&req_nodes, None)?;
         self.check_attestations(&req_nodes, &req.attestations, now)?;

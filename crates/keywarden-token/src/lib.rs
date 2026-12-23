@@ -13,9 +13,10 @@ pub mod spend;
 pub mod t3_ssh;
 
 pub use claims::{
-    format_utc_rfc3339, is_valid_thread_id, parse_utc_rfc3339, GrantScope, GwsScope, TokenClaims,
-    TokenFooter, TokenKind, VerifiedToken, VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS,
-    DEFAULT_MAX_GRANT_MINUTES, DEFAULT_MAX_WINDOW_MINUTES, MAX_TARGET_THREADS, MAX_THREAD_ID_LEN,
+    format_utc_rfc3339, is_valid_key_id_segment, is_valid_key_id_value, is_valid_thread_id,
+    parse_utc_rfc3339, GrantScope, GwsScope, TokenClaims, TokenFooter, TokenKind, VerifiedToken,
+    VerifyOptions, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_GRANT_MINUTES,
+    DEFAULT_MAX_WINDOW_MINUTES, MAX_KEY_ID_VALUE_LEN, MAX_TARGET_THREADS, MAX_THREAD_ID_LEN,
     MIN_JTI_LEN, SUPPORTED_VERSION, T3_SSH_VERSION, TOKEN_LIFETIME_SECONDS,
 };
 pub use error::TokenError;

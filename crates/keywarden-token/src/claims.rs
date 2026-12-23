@@ -26,8 +26,11 @@ pub const DEFAULT_MAX_WINDOW_MINUTES: u32 = 240;
 /// Minimum length of `jti` in characters (128 bits in base64url is 22 characters).
 pub const MIN_JTI_LEN: usize = 22;
 
+/// Maximum allowed character length for any value in a v1 certificate key ID field.
+pub const MAX_KEY_ID_VALUE_LEN: usize = 128;
+
 /// Maximum allowed character length for a thread identifier.
-pub const MAX_THREAD_ID_LEN: usize = 128;
+pub const MAX_THREAD_ID_LEN: usize = MAX_KEY_ID_VALUE_LEN;
 
 /// Maximum number of explicit target thread IDs in a `thread_to_thread` grant.
 pub const MAX_TARGET_THREADS: usize = 16;
@@ -280,14 +283,39 @@ fn is_non_empty_trimmed(s: &str) -> bool {
     !s.is_empty() && s.trim() == s
 }
 
-/// Returns `true` when `value` is a valid thread identifier: non-empty, trimmed,
-/// at most 128 bytes, and composed solely of printable ASCII without whitespace.
+/// Checks whether a single certificate key ID segment (user, thread, pod, session,
+/// approval, or individual node name) matches `^[A-Za-z0-9._:-]{1,128}$`.
+///
+/// Disallows delimiters (`,`, `=`, `+`), path/identity separators (`/`, `@`),
+/// whitespace, and control characters so values accepted by the token layer and
+/// signer are always accepted by `keywarden-node`.
+#[must_use]
+pub fn is_valid_key_id_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_KEY_ID_VALUE_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Checks whether a raw v1 certificate key ID field value matches `^[A-Za-z0-9._:+-]{1,128}$`.
+///
+/// Permits `+` as the node-list delimiter in the `n=` field while enforcing the same
+/// 128-byte cap and character allowlist as [`is_valid_key_id_segment`].
+#[must_use]
+pub fn is_valid_key_id_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_KEY_ID_VALUE_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'+' | b'-'))
+}
+
+/// Returns `true` when `value` is a valid thread identifier: matches the canonical
+/// key ID segment grammar `^[A-Za-z0-9._:-]{1,128}$`.
 #[must_use]
 pub fn is_valid_thread_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_THREAD_ID_LEN
-        && value.trim() == value
-        && value.bytes().all(|b| b.is_ascii_graphic())
+    is_valid_key_id_segment(value)
 }
 
 fn validate_grant_scope(claims: &TokenClaims) -> Result<(), TokenError> {
@@ -366,9 +394,9 @@ fn validate_grant_scope(claims: &TokenClaims) -> Result<(), TokenError> {
 }
 
 fn validate_jti(jti: &str) -> Result<(), TokenError> {
-    if jti.len() < MIN_JTI_LEN {
+    if jti.len() < MIN_JTI_LEN || jti.len() > MAX_KEY_ID_VALUE_LEN {
         return Err(TokenError::InvalidClaim(
-            "jti must be at least 22 characters (128 bits)",
+            "jti must be between 22 and 128 characters",
         ));
     }
     if !jti
@@ -478,6 +506,16 @@ pub(crate) fn validate_claims_structure(
 
     match claims.kind {
         TokenKind::Ssh | TokenKind::SshExtend | TokenKind::SshAmend => {
+            if !is_valid_key_id_segment(&claims.pod) {
+                return Err(TokenError::InvalidClaim(
+                    "ssh token pod must match key ID segment grammar",
+                ));
+            }
+            if !is_valid_key_id_segment(&claims.session) {
+                return Err(TokenError::InvalidClaim(
+                    "ssh token session must match key ID segment grammar",
+                ));
+            }
             if claims.tenant.is_some()
                 || claims.secret.is_some()
                 || claims.account.is_some()
@@ -497,9 +535,9 @@ pub(crate) fn validate_claims_structure(
             }
             let mut seen = BTreeSet::new();
             for node in nodes {
-                if !is_non_empty_trimmed(node) {
+                if !is_valid_key_id_segment(node) {
                     return Err(TokenError::InvalidClaim(
-                        "each node name must be non-empty and trimmed",
+                        "each node name must match key ID segment grammar",
                     ));
                 }
                 if !seen.insert(node.as_str()) {
@@ -636,4 +674,51 @@ pub(crate) fn validate_claims_structure(
     }
 
     Ok((iat, exp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_id_validators_enforce_charset_and_length() {
+        assert!(is_valid_key_id_segment("agent-0123456789"));
+        assert!(is_valid_key_id_segment("thr:a.b_c-1"));
+        assert!(is_valid_key_id_segment(&"a".repeat(MAX_KEY_ID_VALUE_LEN)));
+
+        // Disallowed characters in segments.
+        for bad in [
+            "",
+            "a/b",
+            "user@host",
+            "a+b",
+            "a,b",
+            "a=b",
+            "a b",
+            "a\nb",
+            "lead ",
+            " trail",
+        ] {
+            assert!(
+                !is_valid_key_id_segment(bad),
+                "segment should be rejected: {bad:?}"
+            );
+            assert!(
+                !is_valid_thread_id(bad),
+                "thread_id should be rejected: {bad:?}"
+            );
+        }
+
+        // Over-length (> 128 bytes) rejected.
+        let too_long = "x".repeat(MAX_KEY_ID_VALUE_LEN + 1);
+        assert!(!is_valid_key_id_segment(&too_long));
+        assert!(!is_valid_key_id_value(&too_long));
+        assert!(!is_valid_thread_id(&too_long));
+
+        // Raw key ID field value allows '+' for node lists, still rejects '/' and '@'.
+        assert!(is_valid_key_id_value("node-a+node-b"));
+        assert!(is_valid_key_id_value(&"n".repeat(MAX_KEY_ID_VALUE_LEN)));
+        assert!(!is_valid_key_id_value("node/a"));
+        assert!(!is_valid_key_id_value("node@a"));
+    }
 }

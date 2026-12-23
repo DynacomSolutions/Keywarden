@@ -1749,3 +1749,32 @@ fn signer_prunes_expired_grants_and_nonces_without_permitting_replay() {
         "expected InvalidToken(Expired), got {expired_err:?}"
     );
 }
+
+#[test]
+fn signer_rejects_invalid_key_id_before_spending_nonce() {
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    let jti = "jti_invalid_kid_000001";
+    let tok = h.token(TokenKind::Ssh, &["node-a"], 15, jti, false);
+    let overlong = "t".repeat(keywarden_token::MAX_KEY_ID_VALUE_LEN + 1);
+
+    for bad_thread in ["thr/slash", "thr@host", overlong.as_str()] {
+        let mut req = h.base_req(&["node-a"], Some(15), Some(tok.clone()));
+        req.thread = bad_thread.to_owned();
+        let err = svc
+            .sign(&req)
+            .expect_err("invalid key_id field must be rejected");
+        assert!(
+            matches!(err, SignerError::InvalidRequest(_)),
+            "expected InvalidRequest for {bad_thread:?}, got {err:?}"
+        );
+    }
+
+    // State must not have spent the nonce: the same token succeeds with a valid thread ID.
+    let ok_req = h.base_req(&["node-a"], Some(15), Some(tok));
+    let resp = svc
+        .sign(&ok_req)
+        .expect("token nonce must still be unspent after invalid key_id rejections");
+    assert!(resp.key_id.contains(&format!("t={}", ok_req.thread)));
+}
