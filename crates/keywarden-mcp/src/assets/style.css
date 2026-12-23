@@ -130,7 +130,20 @@ body {
 .meta-line {
   font-size: 0.9rem;
   color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.token-input {
+  min-width: 0;
+  flex: 1 1 220px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
 }
 
 .health-row {

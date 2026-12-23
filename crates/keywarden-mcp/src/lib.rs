@@ -29,4 +29,4 @@ pub use mcp::{
     acp_manifest, tool_definitions, McpConfig, McpServer, ACP_SCHEMA_VERSION, MCP_PROTOCOL_VERSION,
 };
 pub use metrics::Metrics;
-pub use web::{WebConfig, WebServer, WebServerHandle, DEFAULT_WEB_LISTEN};
+pub use web::{WebAuthConfig, WebConfig, WebServer, WebServerHandle, DEFAULT_WEB_LISTEN};

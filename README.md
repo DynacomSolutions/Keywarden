@@ -1,14 +1,21 @@
 # Keywarden
 
-Keywarden gives AI agents short-lived SSH access to cluster nodes. An owner approves each request. Keywarden then signs a short-lived SSH certificate. It ends the access when the time runs out, or when the agent or the owner revokes it.
+Keywarden gives AI agents short-lived access to cluster nodes and gated resources. An owner approves each request. Keywarden then signs a short-lived SSH certificate or opens a gated resource session. It ends the access when the time runs out, or when the agent pod revokes its grant.
 
-Status: Phase 1 workspace scaffold and `keywarden-token` v1 crate implemented. The first document is [ADR 0001](docs/adr/0001-separate-daemon-postgres-signed-approvals.md).
+Status: Multi-crate production workspace implementing `keywarden` (`broker`, `signer`, `node`, `db-gate`, `secrets-gate`, `gws-gate`, `aws-gate`), `keywarden-token`, `keywarden-issuer`, and `keywarden-mcp`. The architecture decision record is [ADR 0001](docs/adr/0001-separate-daemon-postgres-signed-approvals.md).
 
 ## Components
 
 | Part | Kind | Job |
 |---|---|---|
-| `keywarden` | One static Rust binary | Runs in one of three roles: `broker`, `signer` or `node`. |
+| `keywarden` | One static Rust binary | Runs in one of seven roles: `broker`, `signer`, `node`, `db-gate`, `secrets-gate`, `gws-gate`, or `aws-gate`. |
+| `keywarden-broker` | Rust crate | Handles agent requests, checks approval tokens, keeps state in PostgreSQL, and talks to the signer and resource gates. |
+| `keywarden-signer` | Rust crate | Holds the CA key in an isolated process with no network and checks approval tokens before signing. |
+| `keywarden-node` | Rust crate | Runs on each SSH host next to `sshd`, answers the principals command, ends expired sessions, keeps the KRL, and attests CA trust. |
+| `keywarden-db-gate` | Rust crate | Mints short-lived read-only PostgreSQL roles, runs bounded read-only queries, and sweeps expired roles. |
+| `keywarden-secrets-gate` | Rust crate | Proxies approved short-lived secret reads behind a rate-limited Unix socket. |
+| `keywarden-gws-gate` | Rust crate | Exchanges approved short-lived Google Workspace tokens behind a Unix socket. |
+| `keywarden-aws-gate` | Rust crate | Proxies approved short-lived AWS SSO credentials behind a Unix socket. |
 | `keywarden-mcp` | MCP (stdio) server and ACP tool | Lets a chat client request access, show approval and status cards, and revoke a grant. |
 | `keywarden-token` | Rust crate | Defines the approval token, checks it, and holds the shared test vectors. |
 | `keywarden-issuer` | Owner CLI binary and crate | Encrypts a break-glass signing key at rest, mints audited approval tokens, checks tokens offline, and builds cancel records. |

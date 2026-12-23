@@ -16,6 +16,13 @@ const ALLOWED_KEYWORDS: &[&str] = &["select", "with", "values", "table"];
 /// are rejected unless it is a single trailing semicolon followed only by
 /// whitespace or comments.
 pub fn validate_read_only_sql(sql: &str) -> Result<(), DbGateError> {
+    let _ = strip_trailing_semicolon(sql)?;
+    Ok(())
+}
+
+/// Validates `sql` as a single read-only statement and returns the slice
+/// without any trailing semicolon (or trailing whitespace/comments after it).
+pub(crate) fn strip_trailing_semicolon(sql: &str) -> Result<&str, DbGateError> {
     if sql.len() > MAX_SQL_BYTES {
         return Err(DbGateError::SqlRejected(format!(
             "SQL exceeds maximum length of {MAX_SQL_BYTES} bytes"
@@ -51,6 +58,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), DbGateError> {
 
     // Scan the remainder for unclosed constructs and multi-statement semicolons.
     let mut i = kw_end;
+    let mut end = bytes.len();
     while i < bytes.len() {
         match bytes[i] {
             b'\'' => {
@@ -82,6 +90,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), DbGateError> {
                         "multi-statement SQL is not allowed".to_owned(),
                     ));
                 }
+                end = i;
                 i = after;
             }
             _ => {
@@ -90,7 +99,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), DbGateError> {
         }
     }
 
-    Ok(())
+    Ok(&sql[..end])
 }
 
 fn is_ident_char(b: u8) -> bool {

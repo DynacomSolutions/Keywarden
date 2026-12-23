@@ -1690,3 +1690,223 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
         SignerError::KeyFingerprintMismatch
     ));
 }
+
+#[test]
+fn signer_prunes_expired_grants_and_nonces_without_permitting_replay() {
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    // 1. Spend a 5-minute grant token at t0.
+    let old_jti = "jti_prune_old_00000001";
+    let old_tok = h.token(TokenKind::Ssh, &["node-a"], 5, old_jti, false);
+    svc.sign(&h.base_req(&["node-a"], Some(5), Some(old_tok.clone())))
+        .expect("initial sign");
+
+    // 2. Advance to t0 + 10m + 30s (exact last second old_tok is verifiable under default 30s skew).
+    // Even if another grant is signed now, old_jti MUST NOT be pruned yet.
+    h.advance(Duration::seconds(
+        keywarden_token::TOKEN_LIFETIME_SECONDS + keywarden_token::DEFAULT_CLOCK_SKEW_SECONDS,
+    ));
+    let mid_jti = "jti_prune_mid_00000002";
+    let mid_tok = h.token(TokenKind::Ssh, &["node-b"], 30, mid_jti, false);
+    svc.sign(&h.base_req(&["node-b"], Some(30), Some(mid_tok)))
+        .expect("second sign at expiry boundary");
+
+    // Replaying old_tok at the exact expiry+skew boundary MUST still fail with DuplicateJti.
+    let replay_err = svc
+        .sign(&h.base_req(&["node-a"], Some(5), Some(old_tok.clone())))
+        .expect_err("replay at expiry+skew boundary must fail");
+    assert!(
+        matches!(replay_err, SignerError::DuplicateJti),
+        "expected DuplicateJti, got {replay_err:?}"
+    );
+
+    // 3. Advance past old_jti's and mid_jti's nonce retention window (40m) and past
+    // mid grant's full fallback retention window (240m + 10m + 1m + 5m = 256m).
+    h.advance(Duration::minutes(260));
+    let new_jti = "jti_prune_new_00000003";
+    let new_tok = h.token(TokenKind::Ssh, &["node-a"], 15, new_jti, false);
+    svc.sign(&h.base_req(&["node-a"], Some(15), Some(new_tok)))
+        .expect("fresh sign triggers pruning");
+
+    // Verify state.json on disk pruned old_jti and mid_jti while keeping new_jti.
+    let state: keywarden_signer::SignerState =
+        serde_json::from_slice(&fs::read(h.state_dir.join("state.json")).expect("read state"))
+            .expect("parse state");
+    assert!(!state.spent_jti.contains_key(old_jti));
+    assert!(!state.spent_jti.contains_key(mid_jti));
+    assert!(state.spent_jti.contains_key(new_jti));
+    assert_eq!(state.grants.len(), 1);
+
+    // Replaying old_tok after its nonce was pruned MUST still be rejected as expired.
+    let expired_err = svc
+        .sign(&h.base_req(&["node-a"], Some(5), Some(old_tok)))
+        .expect_err("pruned token must be rejected as expired");
+    assert!(
+        matches!(
+            expired_err,
+            SignerError::InvalidToken(keywarden_token::TokenError::Expired)
+        ),
+        "expected InvalidToken(Expired), got {expired_err:?}"
+    );
+}
+
+#[test]
+fn delegated_resign_after_unrelated_prune_does_not_reopen_expired_grant() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let t0 = h.now();
+
+    let sign_parent_token = |kind: TokenKind, minutes: u32, jti: &str, at: OffsetDateTime| {
+        let claims = TokenClaims {
+            request_id: None,
+            iss: "approval-service".into(),
+            aud: "keywarden:test-cluster".into(),
+            kind,
+            pod: "pod-parent".into(),
+            session: "sess-parent".into(),
+            nodes: Some(vec!["node-a".into()]),
+            minutes,
+            jti: jti.into(),
+            iat: format_utc_rfc3339(at).unwrap(),
+            exp: format_utc_rfc3339(at + Duration::minutes(10)).unwrap(),
+            approver: "owner-1".into(),
+            version: SUPPORTED_VERSION,
+            key: None,
+            tenant: None,
+            secret: None,
+            account: None,
+            scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
+            grant_scope: Some(GrantScope::ThreadAndChildren),
+            thread_id: Some("thr-parent".into()),
+            target_threads: None,
+        };
+        sign_token(&h.issuer_sk, "issuer-k1", &claims).expect("sign parent token")
+    };
+
+    // 1. Issue a 5-minute thread_and_children grant for pod-parent at t0.
+    let parent_init_tok = sign_parent_token(TokenKind::Ssh, 5, "jti_del_parent_init_0001", t0);
+    let parent_principal = keywarden_token::derive_principal("pod-parent");
+    let parent_req = SignRequest {
+        pod: "pod-parent".into(),
+        session: "sess-parent".into(),
+        user: parent_principal.clone(),
+        thread: "thr-parent".into(),
+        principal: parent_principal,
+        public_key: h.user_pub.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(5),
+        token: Some(parent_init_tok.clone()),
+        request_id: None,
+        attestations: vec![h.attest("node-a", t0)],
+        delegated_from_pod: None,
+        delegated_from_session: None,
+        delegated_thread_id: None,
+        delegated_ancestor_thread_ids: None,
+        delegated_approval_tokens: None,
+        parent_first_grant_at: None,
+        parent_expires_at: None,
+    };
+    svc.sign(&parent_req).expect("parent initial sign");
+
+    // 2. Advance 12 minutes: parent grant expired 7 minutes ago (past window_end + 5m margin),
+    //    but its tokens would still be accepted if pruned and routed to cross-node fallback.
+    //    Trigger an unrelated sign on pod-123 to run state pruning.
+    h.advance(Duration::minutes(12));
+    let now = h.now();
+    let unrelated_tok = h.token(
+        TokenKind::Ssh,
+        &["node-a"],
+        15,
+        "jti_del_unrelated_00001",
+        false,
+    );
+    svc.sign(&h.base_req(&["node-a"], Some(15), Some(unrelated_tok)))
+        .expect("unrelated sign triggers prune");
+
+    let child_principal = keywarden_token::derive_principal("pod-child");
+
+    // Probe (a): delegated re-sign with shifted parent_first_grant_at = t0 + 10m (within exp + skew)
+    // and parent_expires_at = t0 + 15m (> now). Must hit local expired grant and return GrantExpired.
+    let probe_shifted = SignRequest {
+        pod: "pod-child".into(),
+        session: "sess-child".into(),
+        user: child_principal.clone(),
+        thread: "thr-child".into(),
+        principal: child_principal.clone(),
+        public_key: h.user_pub_other.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(3),
+        token: None,
+        request_id: None,
+        attestations: vec![h.attest("node-a", now)],
+        delegated_from_pod: Some("pod-parent".into()),
+        delegated_from_session: Some("sess-parent".into()),
+        delegated_thread_id: Some("thr-child".into()),
+        delegated_ancestor_thread_ids: Some(vec!["thr-parent".into()]),
+        delegated_approval_tokens: Some(vec![parent_init_tok.clone()]),
+        parent_first_grant_at: Some(format_utc_rfc3339(t0 + Duration::minutes(10)).unwrap()),
+        parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(15)).unwrap()),
+    };
+    let err_a = svc
+        .sign(&probe_shifted)
+        .expect_err("shifted parent_first_grant_at probe must fail");
+    assert!(
+        matches!(err_a, SignerError::GrantExpired),
+        "expected GrantExpired for probe (a), got {err_a:?}"
+    );
+
+    // Probe (b): delegated re-sign adding an ssh-extend token issued at t0 + 2m (valid within
+    // parent window) to stretch parent_expires_at to t0 + 65m (> now). Must return GrantExpired.
+    let extend_tok = sign_parent_token(
+        TokenKind::SshExtend,
+        60,
+        "jti_del_parent_ext_00001",
+        t0 + Duration::minutes(2),
+    );
+    let probe_extend = SignRequest {
+        delegated_approval_tokens: Some(vec![parent_init_tok, extend_tok]),
+        parent_first_grant_at: Some(format_utc_rfc3339(t0).unwrap()),
+        parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(65)).unwrap()),
+        ..probe_shifted
+    };
+    let err_b = svc
+        .sign(&probe_extend)
+        .expect_err("extend token probe after unrelated prune must fail");
+    assert!(
+        matches!(err_b, SignerError::GrantExpired),
+        "expected GrantExpired for probe (b), got {err_b:?}"
+    );
+}
+
+#[test]
+fn signer_rejects_invalid_key_id_before_spending_nonce() {
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    let jti = "jti_invalid_kid_000001";
+    let tok = h.token(TokenKind::Ssh, &["node-a"], 15, jti, false);
+    let overlong = "t".repeat(keywarden_token::MAX_KEY_ID_VALUE_LEN + 1);
+
+    for bad_thread in ["thr/slash", "thr@host", overlong.as_str()] {
+        let mut req = h.base_req(&["node-a"], Some(15), Some(tok.clone()));
+        req.thread = bad_thread.to_owned();
+        let err = svc
+            .sign(&req)
+            .expect_err("invalid key_id field must be rejected");
+        assert!(
+            matches!(err, SignerError::InvalidRequest(_)),
+            "expected InvalidRequest for {bad_thread:?}, got {err:?}"
+        );
+    }
+
+    // State must not have spent the nonce: the same token succeeds with a valid thread ID.
+    let ok_req = h.base_req(&["node-a"], Some(15), Some(tok));
+    let resp = svc
+        .sign(&ok_req)
+        .expect("token nonce must still be unspent after invalid key_id rejections");
+    assert!(resp.key_id.contains(&format!("t={}", ok_req.thread)));
+}

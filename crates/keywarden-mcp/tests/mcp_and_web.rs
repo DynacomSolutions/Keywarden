@@ -8,11 +8,25 @@ use keywarden_mcp::{
     acp_manifest, escape_html, AccessKind, AccessRequest, AccessTarget, ActiveGrant, ApprovalCard,
     ApprovalStatus, ApprovePendingRequest, BrokerClient, GrantScope, GrantView,
     InMemoryBrokerClient, McpConfig, McpServer, Metrics, PendingRequest, RequestCard, RevokeCard,
-    RevokeRequest, SpoolStatus, StatusCard, UnixSocketBrokerClient, WebConfig, WebServer,
-    CARD_VERSION, MCP_PROTOCOL_VERSION,
+    RevokeRequest, SpoolStatus, StatusCard, UnixSocketBrokerClient, WebAuthConfig, WebConfig,
+    WebServer, CARD_VERSION, MCP_PROTOCOL_VERSION,
 };
 use keywarden_token::GwsScope;
 use serde_json::{json, Value};
+
+const TEST_WEB_TOKEN: &str = "kw-test-owner-token-0123456789abcdef";
+const TEST_WEB_AUTH_HEADER: &str = "Bearer kw-test-owner-token-0123456789abcdef";
+const TEST_WEB_OWNER: &str = "thomas@example.test";
+
+fn test_web_config() -> WebConfig {
+    WebConfig {
+        listen_addr: "127.0.0.1:0".to_owned(),
+        base_url: None,
+        auth: Some(WebAuthConfig::new(TEST_WEB_TOKEN, TEST_WEB_OWNER)),
+        allowed_hosts: Vec::new(),
+        allowed_origins: Vec::new(),
+    }
+}
 
 fn send_http(
     addr: SocketAddr,
@@ -301,7 +315,8 @@ fn acp_manifest_is_valid_and_complete() {
             "metrics-scrape",
             "db-read",
             "cloudwarden-secret",
-            "gws-token"
+            "gws-token",
+            "aws-sso-read",
         ]
     );
 
@@ -330,6 +345,34 @@ fn acp_manifest_is_valid_and_complete() {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
+    let revoke_access = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_revoke_access")
+        .expect("keywarden_revoke_access tool");
+    let revoke_kinds: Vec<&str> = revoke_access["inputSchema"]["properties"]["kind"]["enum"]
+        .as_array()
+        .expect("kind enum")
+        .iter()
+        .map(|v| v.as_str().expect("kind string"))
+        .collect();
+    assert!(revoke_kinds.contains(&"aws-sso-read"));
+
+    let req_tool = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_request")
+        .expect("keywarden_request tool");
+    assert!(req_tool["description"]
+        .as_str()
+        .expect("description")
+        .contains("does not support the approval queue"));
+    let card_tool = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_approval_card")
+        .expect("keywarden_approval_card tool");
+    assert!(card_tool["description"]
+        .as_str()
+        .expect("description")
+        .contains("does not support the approval queue"));
 }
 
 #[test]
@@ -455,10 +498,7 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
         .expect("seed req-0002");
 
     let server = WebServer::bind(
-        WebConfig {
-            listen_addr: "127.0.0.1:0".to_owned(),
-            base_url: None,
-        },
+        test_web_config(),
         Arc::clone(&broker) as Arc<dyn BrokerClient>,
         Arc::clone(&metrics),
     )
@@ -475,14 +515,30 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
     assert!(html.contains("Keywarden Access Cards"));
     assert!(!html.contains("https://"));
 
+    // 1b. GET /app.js reflects approval_queue_supported and pod-scoped revoke messaging.
+    let (status, _, app_js) = send_http(addr, "GET", "/app.js", &[], None);
+    assert_eq!(status, 200);
+    assert!(app_js.contains("Approval queue not supported by this broker."));
+    assert!(app_js.contains("Revoked active grants owned by this pod."));
+
     // 2. GET /healthz
     let (status, _, health_body) = send_http(addr, "GET", "/healthz", &[], None);
     assert_eq!(status, 200);
     let health_json: Value = serde_json::from_str(&health_body).expect("healthz JSON");
     assert_eq!(health_json["status"], "ok");
 
-    // 3. GET /api/cards
-    let (status, _, cards_body) = send_http(addr, "GET", "/api/cards", &[], None);
+    // 3. GET /api/cards requires authentication and returns cards when authenticated.
+    let (status, head, _) = send_http(addr, "GET", "/api/cards", &[], None);
+    assert_eq!(status, 401);
+    assert!(head.contains("WWW-Authenticate: Bearer realm=\"keywarden\""));
+
+    let (status, _, cards_body) = send_http(
+        addr,
+        "GET",
+        "/api/cards",
+        &[("Authorization", TEST_WEB_AUTH_HEADER)],
+        None,
+    );
     assert_eq!(status, 200);
     let cards_json: Value = serde_json::from_str(&cards_body).expect("cards JSON");
     assert_eq!(cards_json["card_version"], CARD_VERSION);
@@ -496,8 +552,11 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
         addr,
         "POST",
         "/api/requests/req-0001/approve",
-        &[("Origin", "https://attacker.example")],
-        Some(r#"{"approver":"owner","minutes":10}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", "https://attacker.example"),
+        ],
+        Some(r#"{"minutes":10}"#),
     );
     assert_eq!(status, 403);
 
@@ -506,24 +565,32 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
         addr,
         "POST",
         "/api/requests/req-0001/deny",
-        &[("Sec-Fetch-Site", "cross-site")],
-        Some(r#"{"approver":"owner"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+        Some(r#"{}"#),
     );
     assert_eq!(status, 403);
 
-    // 6. Same-origin POST approve succeeds with capped duration.
+    // 6. Same-origin POST approve succeeds with capped duration and server-derived approver.
     let same_origin = format!("http://{addr}");
     let (status, _, approve_body) = send_http(
         addr,
         "POST",
         "/api/requests/req-0001/approve",
-        &[("Origin", &same_origin), ("Sec-Fetch-Site", "same-origin")],
-        Some(r#"{"approver":"owner","minutes":15}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        Some(r#"{"minutes":15}"#),
     );
     assert_eq!(status, 200);
     let approve_json: Value = serde_json::from_str(&approve_body).expect("approve JSON");
     assert_eq!(approve_json["card"]["status"], "approved");
     assert_eq!(approve_json["card"]["duration_cap_minutes"], 15);
+    assert_eq!(approve_json["grant"]["approver"], TEST_WEB_OWNER);
     let grant_id = approve_json["grant"]["grant_id"]
         .as_str()
         .expect("minted grant_id")
@@ -534,8 +601,11 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
         addr,
         "POST",
         "/api/requests/req-0002/deny",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner","reason":"not needed"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"reason":"not needed"}"#),
     );
     assert_eq!(status, 200);
     let deny_json: Value = serde_json::from_str(&deny_body).expect("deny JSON");
@@ -547,7 +617,10 @@ fn web_server_serves_ui_api_actions_metrics_and_blocks_cross_origin() {
         addr,
         "POST",
         &revoke_path,
-        &[("Origin", &same_origin)],
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
         Some("{}"),
     );
     assert_eq!(status, 200);
@@ -579,33 +652,206 @@ fn unix_socket_broker_client_round_trip() {
     let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
 
     let server_thread = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept connection");
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-        reader.read_line(&mut line).expect("read rpc line");
-        let req: Value = serde_json::from_str(&line).expect("parse rpc request");
-        assert_eq!(req["op"], "status");
+        for expected_op in ["status", "revoke", "revoke", "revoke"] {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            reader.read_line(&mut line).expect("read rpc line");
+            let req: Value = serde_json::from_str(&line).expect("parse rpc request");
+            assert_eq!(req["op"], expected_op);
+            assert!(
+                req.get("params").is_none(),
+                "broker protocol uses flat JSON, never nested params"
+            );
 
-        let resp = json!({
-            "ok": true,
-            "result": {
-                "grants": [],
-                "broker_health": { "healthy": true, "detail": "ok" },
-                "signer_health": { "healthy": true, "detail": "ok" },
-                "attested_nodes": ["node-a"]
-            }
-        });
-        let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
-        writeln!(stream, "{encoded}").expect("write rpc response");
-        stream.flush().expect("flush rpc response");
+            let resp = match expected_op {
+                "status" => {
+                    assert_eq!(req["sa_token"], "sa-jwt-default");
+                    json!({
+                        "ok": true,
+                        "status": {
+                            "pod_uid": "pod-uid-1",
+                            "ca_fingerprint": "SHA256:test-ca",
+                            "spool_depth": 0,
+                            "active_grants": [
+                                {
+                                    "id": "grant-1",
+                                    "kind": "ssh",
+                                    "session": "sess-unix",
+                                    "nodes": ["node-a"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "grant-other",
+                                    "kind": "db-read",
+                                    "session": "sess-other",
+                                    "nodes": ["billing"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "grant-aws",
+                                    "kind": "aws-sso-read",
+                                    "session": "sess-unix",
+                                    "nodes": ["123456789012:ReadOnlyRole"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "grant-future",
+                                    "kind": "future-custom-kind",
+                                    "session": "sess-unix",
+                                    "nodes": ["custom-target-1"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                }
+                            ],
+                            "attested_nodes": [
+                                {
+                                    "node": "node-a",
+                                    "ca_fingerprint": "SHA256:test-ca",
+                                    "attested_at": "2026-12-23T00:00:00Z",
+                                    "expires_at": "2099-01-01T00:00:00Z",
+                                    "fresh": true
+                                },
+                                {
+                                    "node": "node-stale",
+                                    "ca_fingerprint": "SHA256:test-ca",
+                                    "attested_at": "2025-01-01T00:00:00Z",
+                                    "expires_at": "2025-01-02T00:00:00Z",
+                                    "fresh": false
+                                }
+                            ]
+                        }
+                    })
+                }
+                "revoke" => {
+                    if req.get("grant_id").and_then(Value::as_str) == Some("grant-1") {
+                        assert_eq!(req["sa_token"], "sa-jwt-override");
+                        json!({
+                            "ok": true,
+                            "revoke": {
+                                "tombstone_id": "tomb-1",
+                                "flushed": true,
+                                "spool_depth": 0
+                            }
+                        })
+                    } else if req.get("grant_id").and_then(Value::as_str) == Some("grant-confirmed")
+                    {
+                        assert_eq!(req["sa_token"], "sa-jwt-default");
+                        json!({
+                            "ok": true,
+                            "revoke": {
+                                "tombstone_id": "tomb-3",
+                                "flushed": true,
+                                "spool_depth": 0,
+                                "revoked_grant_ids": ["grant-confirmed"]
+                            }
+                        })
+                    } else {
+                        // grant_id: Some("all") must be normalized to absent grant_id on the wire.
+                        assert_eq!(req["sa_token"], "sa-jwt-default");
+                        json!({
+                            "ok": true,
+                            "revoke": {
+                                "tombstone_id": "tomb-2",
+                                "flushed": false,
+                                "spool_depth": 1
+                            }
+                        })
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
+            writeln!(stream, "{encoded}").expect("write rpc response");
+            stream.flush().expect("flush rpc response");
+        }
     });
 
-    let client = UnixSocketBrokerClient::new(&sock_path);
+    let client = UnixSocketBrokerClient::new(&sock_path).with_sa_token("sa-jwt-default");
     let status = client
         .status(Some("sess-unix"))
         .expect("status over unix socket");
     assert!(status.broker_health.healthy);
+    assert!(status.signer_health.healthy);
+    assert!(status.signer_health.detail.contains("SHA256:test-ca"));
     assert_eq!(status.attested_nodes, vec!["node-a"]);
+    // All 3 matching-session grants (ssh, aws-sso-read, and unknown kind) must be surfaced.
+    assert_eq!(status.grants.len(), 3);
+    assert_eq!(status.grants[0].grant_id, "grant-1");
+    assert_eq!(status.grants[0].kind, AccessKind::Ssh);
+    assert_eq!(
+        status.grants[0].target.nodes,
+        Some(vec!["node-a".to_owned()])
+    );
+    assert!(status.grants[0].remaining_seconds > 0);
+    assert_eq!(status.grants[0].grant_scope, None);
+    assert_eq!(status.grants[0].issuer, None);
+    assert_eq!(status.grants[0].approver, None);
+
+    assert_eq!(status.grants[1].grant_id, "grant-aws");
+    assert_eq!(status.grants[1].kind, AccessKind::AwsSsoRead);
+    assert_eq!(
+        status.grants[1].target.account.as_deref(),
+        Some("123456789012:ReadOnlyRole")
+    );
+    assert_eq!(status.grants[1].grant_scope, None);
+
+    assert_eq!(status.grants[2].grant_id, "grant-future");
+    assert_eq!(
+        status.grants[2].kind,
+        AccessKind::Unknown("future-custom-kind".to_owned())
+    );
+    assert_eq!(
+        status.grants[2].target.nodes,
+        Some(vec!["custom-target-1".to_owned()])
+    );
+
+    let status_md = StatusCard::from_broker_status(&status).render_markdown();
+    assert!(status_md.contains("scope `unknown`"));
+    assert!(status_md.contains("issuer `unknown`"));
+    assert!(!status_md.contains("scope `thread`"));
+    assert!(!status_md.contains("keywarden-broker"));
+
+    let revoked_one = client
+        .revoke(&keywarden_mcp::RevokeRequest {
+            grant_id: Some("grant-1".to_owned()),
+            session: Some("sess-unix".to_owned()),
+            reason: Some("done".to_owned()),
+            sa_token: Some("sa-jwt-override".to_owned()),
+            ..keywarden_mcp::RevokeRequest::default()
+        })
+        .expect("revoke specific grant");
+    assert!(!revoked_one.local_revoked);
+    assert_eq!(revoked_one.spool_status, keywarden_mcp::SpoolStatus::Synced);
+    assert!(revoked_one.revoked_grant_ids.is_empty());
+    assert!(revoked_one.message.contains("tomb-1"));
+    assert!(revoked_one.message.contains("did not confirm"));
+
+    let revoked_all = client
+        .revoke(&keywarden_mcp::RevokeRequest {
+            grant_id: Some("all".to_owned()),
+            ..keywarden_mcp::RevokeRequest::default()
+        })
+        .expect("revoke all grants");
+    assert!(!revoked_all.local_revoked);
+    assert_eq!(
+        revoked_all.spool_status,
+        keywarden_mcp::SpoolStatus::SpooledOffline
+    );
+    assert!(revoked_all.revoked_grant_ids.is_empty());
+    assert!(revoked_all.message.contains("tomb-2"));
+
+    let revoked_confirmed = client
+        .revoke(&keywarden_mcp::RevokeRequest {
+            grant_id: Some("grant-confirmed".to_owned()),
+            ..keywarden_mcp::RevokeRequest::default()
+        })
+        .expect("revoke with explicit broker confirmation");
+    assert!(revoked_confirmed.local_revoked);
+    assert_eq!(
+        revoked_confirmed.revoked_grant_ids,
+        vec!["grant-confirmed".to_owned()]
+    );
+    assert!(revoked_confirmed.message.contains("tomb-3"));
 
     server_thread.join().expect("server thread exits cleanly");
 }
@@ -655,10 +901,7 @@ fn web_csrf_content_type_authority_and_id_validation() {
         .expect("seed req-0001");
 
     let server = WebServer::bind(
-        WebConfig {
-            listen_addr: "127.0.0.1:0".to_owned(),
-            base_url: None,
-        },
+        test_web_config(),
         Arc::clone(&broker) as Arc<dyn BrokerClient>,
         Arc::clone(&metrics),
     )
@@ -672,8 +915,8 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/requests/req-0001/approve",
-        &[],
-        Some(r#"{"approver":"owner"}"#),
+        &[("Authorization", TEST_WEB_AUTH_HEADER)],
+        Some(r#"{}"#),
     );
     assert_eq!(status, 403);
 
@@ -682,8 +925,12 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/requests/req-0001/approve",
-        &[("Origin", &same_origin), ("Sec-Fetch-Site", "none")],
-        Some(r#"{"approver":"owner"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+            ("Sec-Fetch-Site", "none"),
+        ],
+        Some(r#"{}"#),
     );
     assert_eq!(status, 403);
 
@@ -692,13 +939,16 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/requests/req-0001/approve",
-        &[("Origin", &same_origin)],
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
         None,
     );
     assert_eq!(status, 415);
 
     let text_plain_req = format!(
-        "POST /api/grants/all/revoke HTTP/1.1\r\nHost: {addr}\r\nOrigin: {same_origin}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        "POST /api/grants/all/revoke HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {TEST_WEB_AUTH_HEADER}\r\nOrigin: {same_origin}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     );
     let (status, _, _) = send_raw_http_bytes(addr, text_plain_req.as_bytes());
     assert_eq!(status, 415);
@@ -709,8 +959,11 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/requests/req-0001/approve",
-        &[("Referer", &userinfo_referer)],
-        Some(r#"{"approver":"owner"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Referer", &userinfo_referer),
+        ],
+        Some(r#"{}"#),
     );
     assert_eq!(status, 403);
 
@@ -720,14 +973,17 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/requests/req-0001/approve",
-        &[("Referer", &query_trick_referer)],
-        Some(r#"{"approver":"owner"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Referer", &query_trick_referer),
+        ],
+        Some(r#"{}"#),
     );
     assert_eq!(status, 403);
 
     // 6. Content-Type: application/json; charset=utf-8 is accepted.
     let charset_req = format!(
-        "POST /api/requests/req-0001/approve HTTP/1.1\r\nHost: {addr}\r\nOrigin: {same_origin}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{{\"approver\":\"owner\"}}"
+        "POST /api/requests/req-0001/approve HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {TEST_WEB_AUTH_HEADER}\r\nOrigin: {same_origin}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     );
     let (status, _, _) = send_raw_http_bytes(addr, charset_req.as_bytes());
     assert_eq!(status, 200);
@@ -737,7 +993,10 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/grants/grant%2F0001/revoke",
-        &[("Origin", &same_origin)],
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
         Some("{}"),
     );
     assert_eq!(status, 400);
@@ -746,7 +1005,10 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/grants/../revoke",
-        &[("Origin", &same_origin)],
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
         Some("{}"),
     );
     assert_eq!(status, 400);
@@ -756,7 +1018,10 @@ fn web_csrf_content_type_authority_and_id_validation() {
         addr,
         "POST",
         "/api/grants/grant%2D0001/revoke",
-        &[("Origin", &same_origin)],
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
         Some("{}"),
     );
     assert_eq!(status, 200);
@@ -775,10 +1040,7 @@ fn web_rejects_oversized_header_line_without_newline() {
     let metrics = Arc::new(Metrics::new());
 
     let server = WebServer::bind(
-        WebConfig {
-            listen_addr: "127.0.0.1:0".to_owned(),
-            base_url: None,
-        },
+        test_web_config(),
         Arc::clone(&broker) as Arc<dyn BrokerClient>,
         Arc::clone(&metrics),
     )
@@ -1561,10 +1823,7 @@ fn web_approval_grant_scope_selection_and_validation() {
         .expect("seed req-0003");
 
     let server = WebServer::bind(
-        WebConfig {
-            listen_addr: "127.0.0.1:0".to_owned(),
-            base_url: None,
-        },
+        test_web_config(),
         Arc::clone(&broker) as Arc<dyn BrokerClient>,
         Arc::clone(&metrics),
     )
@@ -1589,8 +1848,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0001/approve",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner","grant_scope":"cluster_wide"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"cluster_wide"}"#),
     );
     assert_eq!(status, 400);
 
@@ -1599,8 +1861,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0001/approve",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner","grant_scope":"thread","target_threads":["thread-peer-1"]}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread","target_threads":["thread-peer-1"]}"#),
     );
     assert_eq!(status, 400);
 
@@ -1609,10 +1874,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0001/approve",
-        &[("Origin", &same_origin)],
-        Some(
-            r#"{"approver":"owner","grant_scope":"thread_and_children","target_threads":["thread-peer-1"]}"#,
-        ),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_and_children","target_threads":["thread-peer-1"]}"#),
     );
     assert_eq!(status, 400);
 
@@ -1621,8 +1887,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0003/approve",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner","grant_scope":"thread_and_children"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_and_children"}"#),
     );
     assert_eq!(status, 400);
 
@@ -1630,10 +1899,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0003/approve",
-        &[("Origin", &same_origin)],
-        Some(
-            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#,
-        ),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#),
     );
     assert_eq!(status, 400);
 
@@ -1641,10 +1911,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/requests/req-0003/approve",
-        &[("Origin", &same_origin)],
-        Some(
-            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#,
-        ),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_to_thread","target_threads":["thread-peer-a"]}"#),
     );
     assert_eq!(status, 400);
 
@@ -1653,8 +1924,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0001/approve",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner","minutes":15,"grant_scope":"thread_and_children"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"minutes":15,"grant_scope":"thread_and_children"}"#),
     );
     assert_eq!(status, 200);
     let approve1: Value = serde_json::from_str(&approve1_body).expect("approve1 JSON");
@@ -1663,14 +1937,18 @@ fn web_approval_grant_scope_selection_and_validation() {
     assert_eq!(approve1["card"]["thread_id"], "thread-parent-1");
     assert_eq!(approve1["grant"]["grant_scope"], "thread_and_children");
     assert_eq!(approve1["grant"]["thread_id"], "thread-parent-1");
+    assert_eq!(approve1["grant"]["approver"], TEST_WEB_OWNER);
 
     // 7. Reject thread_to_thread without target_threads, with empty list, with wildcard *, or >16 entries.
     let (status, _, _) = send_http(
         addr,
         "POST",
         "/api/approvals/req-0002/approve",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner","grant_scope":"thread_to_thread"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_to_thread"}"#),
     );
     assert_eq!(status, 400);
 
@@ -1678,8 +1956,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0002/approve",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":[]}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_to_thread","target_threads":[]}"#),
     );
     assert_eq!(status, 400);
 
@@ -1687,10 +1968,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0002/approve",
-        &[("Origin", &same_origin)],
-        Some(
-            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-*"]}"#,
-        ),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_to_thread","target_threads":["thread-*"]}"#),
     );
     assert_eq!(status, 400);
 
@@ -1698,16 +1980,16 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0002/approve",
-        &[("Origin", &same_origin)],
-        Some(
-            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-?"]}"#,
-        ),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"grant_scope":"thread_to_thread","target_threads":["thread-?"]}"#),
     );
     assert_eq!(status, 400);
 
     let too_many: Vec<String> = (0..17).map(|i| format!("thread-{i}")).collect();
     let too_many_body = json!({
-        "approver": "owner",
         "grant_scope": "thread_to_thread",
         "target_threads": too_many
     })
@@ -1716,7 +1998,10 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0002/approve",
-        &[("Origin", &same_origin)],
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
         Some(&too_many_body),
     );
     assert_eq!(status, 400);
@@ -1726,9 +2011,12 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0002/approve",
-        &[("Origin", &same_origin)],
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
         Some(
-            r#"{"approver":"owner","grant_scope":"thread_to_thread","target_threads":["thread-peer-a","thread-peer-b"]}"#,
+            r#"{"grant_scope":"thread_to_thread","target_threads":["thread-peer-a","thread-peer-b"]}"#,
         ),
     );
     assert_eq!(status, 200);
@@ -1749,8 +2037,11 @@ fn web_approval_grant_scope_selection_and_validation() {
         addr,
         "POST",
         "/api/approvals/req-0003/approve",
-        &[("Origin", &same_origin)],
-        Some(r#"{"approver":"owner"}"#),
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{}"#),
     );
     assert_eq!(status, 200);
     let approve3: Value = serde_json::from_str(&approve3_body).expect("approve3 JSON");
@@ -1758,7 +2049,13 @@ fn web_approval_grant_scope_selection_and_validation() {
     assert!(approve3["grant"].get("target_threads").is_none());
 
     // 10. GET /api/cards reflects grant_scope, thread_id, and target_threads on StatusCard grants.
-    let (status, _, cards_body) = send_http(addr, "GET", "/api/cards", &[], None);
+    let (status, _, cards_body) = send_http(
+        addr,
+        "GET",
+        "/api/cards",
+        &[("Authorization", TEST_WEB_AUTH_HEADER)],
+        None,
+    );
     assert_eq!(status, 200);
     let cards: Value = serde_json::from_str(&cards_body).expect("cards JSON");
     let grants = cards["status"]["grants"].as_array().expect("grants array");
@@ -1981,9 +2278,9 @@ fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
         "approver": "owner"
     }))
     .expect("legacy ActiveGrant deserializes");
-    assert_eq!(legacy_grant.grant_scope, GrantScope::Thread);
+    assert_eq!(legacy_grant.grant_scope, None);
     let view = GrantView::from(&legacy_grant);
-    assert_eq!(view.grant_scope, GrantScope::Thread);
+    assert_eq!(view.grant_scope, None);
     assert!(view.target_threads.is_empty());
 
     let legacy_approve: ApprovePendingRequest = serde_json::from_value(json!({
@@ -1997,82 +2294,396 @@ fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
 }
 
 #[test]
-fn unix_socket_broker_client_forwards_approve_pending_scope() {
+fn unix_socket_broker_client_rejects_unsupported_approval_queue_ops_without_dialing() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sock_path = dir.path().join("keywarden.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let missing_sock = dir.path().join("never-dialed.sock");
+    let client = UnixSocketBrokerClient::new(&missing_sock);
 
-    let server_thread = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept connection");
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-        reader.read_line(&mut line).expect("read rpc line");
-        let req: Value = serde_json::from_str(&line).expect("parse rpc request");
-
-        assert_eq!(req["op"], "approve_pending");
-        assert_eq!(req["params"]["request_id"], "req-0001");
-        assert_eq!(req["params"]["grant_scope"], "thread_to_thread");
-        assert_eq!(req["params"]["thread_id"], "thread-src");
-        assert_eq!(req["params"]["target_threads"], json!(["thread-dst"]));
-
-        let resp = json!({
-            "ok": true,
-            "result": {
-                "request": {
-                    "request_id": "req-0001",
-                    "kind": "ssh",
-                    "pod": "pod-1",
-                    "session": "sess-1",
-                    "target": { "nodes": ["node-a"] },
-                    "requested_minutes": 15,
-                    "duration_cap_minutes": 15,
-                    "reason": "test",
-                    "risk_summary": "risk",
-                    "status": "approved",
-                    "approver": "owner",
-                    "created_at": "2026-12-08T00:00:00Z",
-                    "expires_at": "2026-12-08T00:10:00Z",
-                    "grant_scope": "thread_to_thread",
-                    "thread_id": "thread-src",
-                    "target_threads": ["thread-dst"]
-                },
-                "grant": {
-                    "grant_id": "grant-0001",
-                    "kind": "ssh",
-                    "pod": "pod-1",
-                    "session": "sess-1",
-                    "target": { "nodes": ["node-a"] },
-                    "issued_at": "2026-12-08T00:00:00Z",
-                    "expires_at": "2026-12-08T00:15:00Z",
-                    "remaining_seconds": 900,
-                    "issuer": "approval-card",
-                    "approver": "owner",
-                    "grant_scope": "thread_to_thread",
-                    "thread_id": "thread-src",
-                    "target_threads": ["thread-dst"]
-                }
-            }
-        });
-        let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
-        writeln!(stream, "{encoded}").expect("write rpc response");
-        stream.flush().expect("flush rpc response");
-    });
-
-    let client = UnixSocketBrokerClient::new(&sock_path);
-    let decision = client
-        .approve_pending(&ApprovePendingRequest {
+    assert!(matches!(
+        client.request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: None,
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 10,
+            reason: "test".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        }),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.list_pending(),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.get_pending("req-0001"),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.approve_pending(&ApprovePendingRequest {
             request_id: "req-0001".to_owned(),
             approver: "owner".to_owned(),
             minutes: Some(15),
             grant_scope: GrantScope::ThreadToThread,
             thread_id: Some("thread-src".to_owned()),
             target_threads: vec!["thread-dst".to_owned()],
-        })
-        .expect("approve_pending succeeds");
-    assert_eq!(decision.request.grant_scope, GrantScope::ThreadToThread);
-    let grant = decision.grant.expect("grant returned");
-    assert_eq!(grant.grant_scope, GrantScope::ThreadToThread);
-    assert_eq!(grant.target_threads, vec!["thread-dst"]);
+        }),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.deny_pending(&keywarden_mcp::DenyPendingRequest {
+            request_id: "req-0001".to_owned(),
+            approver: "owner".to_owned(),
+            reason: None,
+        }),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+}
 
-    server_thread.join().expect("server thread exits cleanly");
+#[test]
+fn web_bind_fails_closed_when_auth_or_allowlists_unconfigured() {
+    let broker = Arc::new(InMemoryBrokerClient::new()) as Arc<dyn BrokerClient>;
+    let metrics = Arc::new(Metrics::new());
+
+    // 1. Default config (auth: None) fails closed.
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..WebConfig::default()
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("unauthenticated web config must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 2. Blank bearer token fails closed.
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(WebAuthConfig::new("", TEST_WEB_OWNER)),
+            ..WebConfig::default()
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("empty bearer token must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 3. Bearer token with whitespace or fewer than 32 characters fails closed.
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(WebAuthConfig::new(
+                "token with space that is long enough 12345",
+                TEST_WEB_OWNER,
+            )),
+            ..WebConfig::default()
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("token with whitespace must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    let short_token = "a".repeat(31);
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(WebAuthConfig::new(&short_token, TEST_WEB_OWNER)),
+            ..WebConfig::default()
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("short bearer token (< 32 chars) must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 4. Empty owner principal fails closed.
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(WebAuthConfig::new(TEST_WEB_TOKEN, "   ")),
+            ..WebConfig::default()
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("blank owner principal must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 5. Wildcard allowed_hosts fails closed.
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(WebAuthConfig::new(TEST_WEB_TOKEN, TEST_WEB_OWNER)),
+            allowed_hosts: vec!["*.example.test".to_owned()],
+            allowed_origins: vec!["https://approvals.example.test".to_owned()],
+            base_url: None,
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("wildcard host allowlist must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 6. Explicit allowed_hosts without allowed_origins or base_url fails closed.
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(WebAuthConfig::new(TEST_WEB_TOKEN, TEST_WEB_OWNER)),
+            allowed_hosts: vec!["approvals.example.test".to_owned()],
+            allowed_origins: Vec::new(),
+            base_url: None,
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("allowed_hosts without allowed_origins or base_url must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 7. Non-loopback bind without explicit allowlists or base_url fails closed.
+    let err = WebServer::bind(
+        WebConfig {
+            listen_addr: "0.0.0.0:0".to_owned(),
+            auth: Some(WebAuthConfig::new(TEST_WEB_TOKEN, TEST_WEB_OWNER)),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            base_url: None,
+        },
+        Arc::clone(&broker),
+        Arc::clone(&metrics),
+    )
+    .expect_err("non-loopback bind without allowlists must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 8. Debug formatting redacts bearer token.
+    let auth = WebAuthConfig::new(TEST_WEB_TOKEN, TEST_WEB_OWNER);
+    let dbg = format!("{auth:?}");
+    assert!(!dbg.contains(TEST_WEB_TOKEN));
+    assert!(dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn web_blocks_unauth_dns_rebinding_origin_mismatch_and_forged_approver() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: Some("agent-1".to_owned()),
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 20,
+            reason: "Security test request".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        })
+        .expect("seed req-0001");
+    let _ = broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::DbRead,
+            pod: Some("agent-1".to_owned()),
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                tenant: Some("billing".to_owned()),
+                ..AccessTarget::default()
+            },
+            minutes: 10,
+            reason: "Second security test request".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        })
+        .expect("seed req-0002");
+
+    let server = WebServer::bind(
+        test_web_config(),
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+    )
+    .expect("bind ephemeral port");
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+    let same_origin = format!("http://{addr}");
+
+    // 1. Unauthenticated requests to all API endpoints return 401 Unauthorized.
+    for (method, path, body) in [
+        ("GET", "/api/cards", None),
+        ("GET", "/api/nonexistent", None),
+        ("POST", "/api/requests/req-0001/approve", Some("{}")),
+        ("POST", "/api/requests/req-0001/deny", Some("{}")),
+        ("POST", "/api/grants/all/revoke", Some("{}")),
+    ] {
+        let (status, head, _) = send_http(addr, method, path, &[("Origin", &same_origin)], body);
+        assert_eq!(status, 401, "expected 401 for unauth {method} {path}");
+        assert!(head.contains("WWW-Authenticate: Bearer realm=\"keywarden\""));
+    }
+
+    // 2. Wrong bearer token returns 401 Unauthorized.
+    let (status, _, _) = send_http(
+        addr,
+        "GET",
+        "/api/cards",
+        &[("Authorization", "Bearer wrong-token-value")],
+        None,
+    );
+    assert_eq!(status, 401);
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[
+            ("Authorization", "Bearer wrong-token-value"),
+            ("Origin", &same_origin),
+        ],
+        Some("{}"),
+    );
+    assert_eq!(status, 401);
+
+    // 3. DNS rebinding: attacker binds evil.example to 127.0.0.1 and sends matching Host + Origin
+    // + Sec-Fetch-Site: same-origin (and even a valid Bearer token). Must be rejected with 403.
+    let rebind_host = format!("evil.example:{}", addr.port());
+    let rebind_origin = format!("http://{rebind_host}");
+    let rebind_get = format!("GET / HTTP/1.1\r\nHost: {rebind_host}\r\nConnection: close\r\n\r\n");
+    let (status, _, _) = send_raw_http_bytes(addr, rebind_get.as_bytes());
+    assert_eq!(status, 403);
+
+    let rebind_metrics =
+        format!("GET /metrics HTTP/1.1\r\nHost: {rebind_host}\r\nConnection: close\r\n\r\n");
+    let (status, _, _) = send_raw_http_bytes(addr, rebind_metrics.as_bytes());
+    assert_eq!(status, 403);
+
+    let (status, _, _) = send_http(addr, "GET", "/metrics", &[], None);
+    assert_eq!(status, 200);
+
+    let rebind_cards = format!(
+        "GET /api/cards HTTP/1.1\r\nHost: {rebind_host}\r\nAuthorization: {TEST_WEB_AUTH_HEADER}\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = send_raw_http_bytes(addr, rebind_cards.as_bytes());
+    assert_eq!(status, 403);
+
+    let rebind_post = format!(
+        "POST /api/requests/req-0001/approve HTTP/1.1\r\n\
+         Host: {rebind_host}\r\n\
+         Authorization: {TEST_WEB_AUTH_HEADER}\r\n\
+         Origin: {rebind_origin}\r\n\
+         Sec-Fetch-Site: same-origin\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 2\r\n\
+         Connection: close\r\n\r\n{{}}"
+    );
+    let (status, _, _) = send_raw_http_bytes(addr, rebind_post.as_bytes());
+    assert_eq!(status, 403);
+
+    // 4. Cross-host Origin mismatch between two allowlisted loopback hosts (127.0.0.1 vs localhost)
+    // is rejected with 403.
+    let localhost_origin = format!("http://localhost:{}", addr.port());
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &localhost_origin),
+        ],
+        Some("{}"),
+    );
+    assert_eq!(status, 403);
+
+    // 5. Duplicate security-critical Host or Authorization headers are rejected with 400.
+    let dup_host_req = format!(
+        "GET /api/cards HTTP/1.1\r\nHost: {addr}\r\nHost: evil.example\r\nAuthorization: {TEST_WEB_AUTH_HEADER}\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = send_raw_http_bytes(addr, dup_host_req.as_bytes());
+    assert_eq!(status, 400);
+
+    let dup_auth_req = format!(
+        "GET /api/cards HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer wrong\r\nAuthorization: {TEST_WEB_AUTH_HEADER}\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, _) = send_raw_http_bytes(addr, dup_auth_req.as_bytes());
+    assert_eq!(status, 400);
+
+    // 6. Forged client-supplied `approver` field is rejected with 400 on both approve and deny.
+    let (status, _, err_body) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"approver":"forged-admin","minutes":10}"#),
+    );
+    assert_eq!(status, 400);
+    assert!(err_body.contains("unknown field"));
+
+    let (status, _, err_body) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0002/deny",
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"approver":"forged-admin"}"#),
+    );
+    assert_eq!(status, 400);
+    assert!(err_body.contains("unknown field"));
+
+    // 7. Authenticated approve & deny derive `approver` strictly from server config.
+    let (status, _, approve_body) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0001/approve",
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"minutes":10}"#),
+    );
+    assert_eq!(status, 200);
+    let approve_json: Value = serde_json::from_str(&approve_body).expect("approve JSON");
+    assert_eq!(approve_json["grant"]["approver"], TEST_WEB_OWNER);
+    let stored_req1 = broker
+        .get_pending("req-0001")
+        .expect("get_pending")
+        .expect("req-0001 present");
+    assert_eq!(stored_req1.approver.as_deref(), Some(TEST_WEB_OWNER));
+
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        "/api/requests/req-0002/deny",
+        &[
+            ("Authorization", TEST_WEB_AUTH_HEADER),
+            ("Origin", &same_origin),
+        ],
+        Some(r#"{"reason":"nope"}"#),
+    );
+    assert_eq!(status, 200);
+    let stored_req2 = broker
+        .get_pending("req-0002")
+        .expect("get_pending")
+        .expect("req-0002 present");
+    assert_eq!(stored_req2.approver.as_deref(), Some(TEST_WEB_OWNER));
+
+    handle.shutdown();
 }

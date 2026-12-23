@@ -1,12 +1,10 @@
 //! Deterministic UID mapping and v1 certificate key ID grammar.
 
+pub use keywarden_token::{is_valid_key_id_segment, is_valid_key_id_value, MAX_KEY_ID_VALUE_LEN};
 use sha2::{Digest, Sha256};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-
-/// Maximum length of any value in a v1 key ID field.
-pub const MAX_KEY_ID_VALUE_LEN: usize = 128;
 
 /// Parsed fields of a v1 certificate key ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,16 +39,6 @@ pub fn uid_for(name: &str, cfg: &NodeConfig) -> u32 {
     let digest = Sha256::digest(name.as_bytes());
     let prefix = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
     cfg.uid_base + (prefix % cfg.uid_range)
-}
-
-/// Checks whether a key ID field value matches `^[A-Za-z0-9._:+-]{1,128}$`.
-#[must_use]
-pub fn is_valid_key_id_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_KEY_ID_VALUE_LEN
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'+' | b'-'))
 }
 
 /// Parses a v1 certificate key ID:

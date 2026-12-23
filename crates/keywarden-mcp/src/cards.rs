@@ -85,10 +85,12 @@ pub struct GrantView {
     pub issued_at: String,
     pub expires_at: String,
     pub remaining_seconds: u64,
-    pub issuer: String,
-    pub approver: String,
-    #[serde(default)]
-    pub grant_scope: GrantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<GrantScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -99,7 +101,7 @@ impl From<&ActiveGrant> for GrantView {
     fn from(grant: &ActiveGrant) -> Self {
         Self {
             grant_id: grant.grant_id.clone(),
-            kind: grant.kind,
+            kind: grant.kind.clone(),
             target: grant.target.clone(),
             issued_at: grant.issued_at.clone(),
             expires_at: grant.expires_at.clone(),
@@ -153,7 +155,7 @@ impl RequestCard {
             card_version: CARD_VERSION,
             card_type: "keywarden.request".to_owned(),
             request_id: pending.request_id.clone(),
-            kind: pending.kind,
+            kind: pending.kind.clone(),
             pod: pending.pod.clone(),
             session: pending.session.clone(),
             target: pending.target.clone(),
@@ -235,7 +237,7 @@ impl ApprovalCard {
             card_version: CARD_VERSION,
             card_type: "keywarden.approval".to_owned(),
             request_id: pending.request_id.clone(),
-            kind: pending.kind,
+            kind: pending.kind.clone(),
             pod: pending.pod.clone(),
             session: pending.session.clone(),
             target: pending.target.clone(),
@@ -353,7 +355,8 @@ impl StatusCard {
         } else {
             let _ = writeln!(out, "- **Active grants** ({}):", self.grants.len());
             for grant in &self.grants {
-                let mut scope_suffix = format!(" | scope `{}`", grant.grant_scope.as_str());
+                let scope_label = grant.grant_scope.map_or("unknown", GrantScope::as_str);
+                let mut scope_suffix = format!(" | scope `{scope_label}`");
                 if let Some(ref tid) = grant.thread_id {
                     let _ = write!(scope_suffix, " | thread `{tid}`");
                 }
@@ -364,6 +367,7 @@ impl StatusCard {
                         grant.target_threads.join(",")
                     );
                 }
+                let issuer_label = grant.issuer.as_deref().unwrap_or("unknown");
                 let _ = writeln!(
                     out,
                     "  - `{}` (`{}`): {}{} | expires `{}` ({}s left) | issuer `{}`",
@@ -373,7 +377,7 @@ impl StatusCard {
                     scope_suffix,
                     grant.expires_at,
                     grant.remaining_seconds,
-                    grant.issuer
+                    issuer_label
                 );
             }
         }

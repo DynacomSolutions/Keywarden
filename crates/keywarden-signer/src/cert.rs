@@ -6,6 +6,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use keywarden_token::{is_valid_key_id_segment, is_valid_key_id_value};
 use rand_core::{OsRng, RngCore};
 use ssh_key::certificate::{Builder, CertType};
 use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
@@ -172,25 +173,43 @@ pub fn validate_extra_principal(p: &str) -> Result<(), E> {
     ensure(ok, E::Config("invalid extra principal".into()))
 }
 
-fn validate_seg(v: &str) -> Result<(), E> {
-    let ok = !v.is_empty()
-        && v.trim() == v
-        && !v.bytes().any(|b| {
-            matches!(b, b',' | b'=' | b'+') || b.is_ascii_whitespace() || b.is_ascii_control()
-        });
-    ensure(ok, E::InvalidRequest("invalid key_id field".into()))
+pub(crate) fn validate_key_id_segment(v: &str) -> Result<(), E> {
+    ensure(
+        is_valid_key_id_segment(v),
+        E::InvalidRequest("invalid key_id field".into()),
+    )
+}
+
+/// Validates the request-controlled key ID fields before any approval token nonce is spent.
+pub fn validate_request_key_id_fields(
+    user: &str,
+    thread: &str,
+    pod: &str,
+    session: &str,
+    nodes: &[String],
+) -> Result<(), E> {
+    for v in [user, thread, pod, session] {
+        validate_key_id_segment(v)?;
+    }
+    ensure(!nodes.is_empty(), E::InvalidRequest("empty".into()))?;
+    let mut sorted = nodes.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    sorted.iter().try_for_each(|n| validate_key_id_segment(n))?;
+    let joined = sorted.join("+");
+    ensure(
+        is_valid_key_id_value(&joined),
+        E::InvalidRequest("invalid key_id field".into()),
+    )
 }
 
 /// Formats `v1,u=<user>,t=<thread>,p=<pod>,s=<session>,a=<approval>,e=<expiry_epoch>,n=<node1>+<node2>`.
 pub fn format_key_id(id: &CertKeyId<'_>) -> Result<String, E> {
-    for v in [id.user, id.thread, id.pod, id.session, id.approval] {
-        validate_seg(v)?;
-    }
-    ensure(!id.nodes.is_empty(), E::InvalidRequest("empty".into()))?;
+    validate_request_key_id_fields(id.user, id.thread, id.pod, id.session, id.nodes)?;
+    validate_key_id_segment(id.approval)?;
     let mut sorted = id.nodes.to_vec();
     sorted.sort();
     sorted.dedup();
-    sorted.iter().try_for_each(|n| validate_seg(n))?;
     let nodes = sorted.join("+");
     let (u, t, p, s, a, e) = (
         id.user,
@@ -201,4 +220,68 @@ pub fn format_key_id(id: &CertKeyId<'_>) -> Result<String, E> {
         id.expiry_epoch,
     );
     Ok(format!("v1,u={u},t={t},p={p},s={s},a={a},e={e},n={nodes}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use keywarden_token::MAX_KEY_ID_VALUE_LEN;
+
+    use super::*;
+
+    fn valid_nodes() -> Vec<String> {
+        vec!["node-b".into(), "node-a".into()]
+    }
+
+    #[test]
+    fn format_key_id_accepts_valid_segments_and_sorts_nodes() {
+        let nodes = valid_nodes();
+        let kid = CertKeyId {
+            user: "agent-0123456789",
+            thread: "thr-1.2_3:4",
+            pod: "pod-123",
+            session: "sess-abc",
+            approval: "jti_01234567890123456789",
+            expiry_epoch: 1_800_003_600,
+            nodes: &nodes,
+        };
+        let formatted = format_key_id(&kid).expect("valid key_id");
+        assert_eq!(
+            formatted,
+            "v1,u=agent-0123456789,t=thr-1.2_3:4,p=pod-123,s=sess-abc,a=jti_01234567890123456789,e=1800003600,n=node-a+node-b"
+        );
+    }
+
+    #[test]
+    fn format_key_id_rejects_disallowed_chars_and_overlength() {
+        let nodes = valid_nodes();
+        let overlong = "a".repeat(MAX_KEY_ID_VALUE_LEN + 1);
+        for bad_thread in ["thr/slash", "thr@host", "thr+plus", overlong.as_str()] {
+            let kid = CertKeyId {
+                user: "agent-0123456789",
+                thread: bad_thread,
+                pod: "pod-123",
+                session: "sess-abc",
+                approval: "jti_01234567890123456789",
+                expiry_epoch: 1_800_003_600,
+                nodes: &nodes,
+            };
+            assert!(
+                matches!(format_key_id(&kid), Err(E::InvalidRequest(_))),
+                "thread {bad_thread:?} must be rejected"
+            );
+        }
+
+        // Combined node list exceeding 128 chars must also be rejected.
+        let many_nodes: Vec<String> = (0..20).map(|i| format!("node-long-{i:02}")).collect();
+        let kid = CertKeyId {
+            user: "agent-0123456789",
+            thread: "thr-1",
+            pod: "pod-123",
+            session: "sess-abc",
+            approval: "jti_01234567890123456789",
+            expiry_epoch: 1_800_003_600,
+            nodes: &many_nodes,
+        };
+        assert!(matches!(format_key_id(&kid), Err(E::InvalidRequest(_))));
+    }
 }

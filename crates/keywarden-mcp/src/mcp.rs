@@ -111,6 +111,8 @@ struct KeywardenRequestArgs {
 struct KeywardenStatusArgs {
     #[serde(default)]
     session: Option<String>,
+    #[serde(default)]
+    sa_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,7 +123,13 @@ struct KeywardenRevokeArgs {
     #[serde(default)]
     session: Option<String>,
     #[serde(default)]
+    serial: Option<u64>,
+    #[serde(default)]
+    nodes: Vec<String>,
+    #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    sa_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -361,6 +369,21 @@ impl McpServer {
             }
         };
 
+        if let AccessKind::Unknown(ref other) = parsed.kind {
+            self.metrics.record_mcp_tool_call(
+                "keywarden_request",
+                "invalid",
+                "invalid_input",
+                started.elapsed(),
+            );
+            return tool_error(
+                id,
+                format!(
+                    "invalid arguments for keywarden_request: unsupported access kind '{other}'"
+                ),
+            );
+        }
+
         let request = AccessRequest {
             kind: parsed.kind,
             pod: parsed.pod,
@@ -389,7 +412,7 @@ impl McpServer {
                 let card_json = serde_json::to_value(&card).expect("RequestCard serializes");
                 self.metrics.record_mcp_tool_call(
                     "keywarden_request",
-                    parsed.kind.as_str(),
+                    kind_label,
                     "pending",
                     started.elapsed(),
                 );
@@ -401,7 +424,7 @@ impl McpServer {
                 let card_json = serde_json::to_value(&card).expect("StatusCard serializes");
                 self.metrics.record_mcp_tool_call(
                     "keywarden_request",
-                    parsed.kind.as_str(),
+                    kind_label,
                     "granted",
                     started.elapsed(),
                 );
@@ -410,7 +433,7 @@ impl McpServer {
             Err(e) => {
                 self.metrics.record_mcp_tool_call(
                     "keywarden_request",
-                    parsed.kind.as_str(),
+                    kind_label,
                     "error",
                     started.elapsed(),
                 );
@@ -433,7 +456,10 @@ impl McpServer {
             }
         };
 
-        match self.broker.status(parsed.session.as_deref()) {
+        match self
+            .broker
+            .status_with_sa_token(parsed.session.as_deref(), parsed.sa_token.as_deref())
+        {
             Ok(status) => {
                 let card = StatusCard::from_broker_status(&status);
                 let md = card.render_markdown();
@@ -475,7 +501,10 @@ impl McpServer {
         let req = RevokeRequest {
             grant_id: parsed.grant_id,
             session: parsed.session,
+            serial: parsed.serial,
+            nodes: parsed.nodes,
             reason: parsed.reason,
+            sa_token: parsed.sa_token,
         };
         match self.broker.revoke(&req) {
             Ok(result) => {
@@ -939,7 +968,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "keywarden_request",
-            "description": "Request short-lived access (ssh, metrics-scrape, db-read, cloudwarden-secret or gws-token). Returns a RequestCard when owner approval is required, or a StatusCard when minted.",
+            "description": "Request short-lived access (ssh, metrics-scrape, db-read, cloudwarden-secret, gws-token, or aws-sso-read). Note: the current node broker Unix socket does not support the approval queue RPC ('request_access'); use the typed broker tools (keywarden_request_metrics_scrape, keywarden_request_db_read, keywarden_request_cloudwarden_secret, keywarden_request_gws_token, keywarden_request_aws_sso_read) against a live broker.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1050,6 +1079,11 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Optional session filter."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token for broker secondary identity verification."
                     }
                 }
             }
@@ -1071,17 +1105,32 @@ pub fn tool_definitions() -> Vec<Value> {
                         "minLength": 1,
                         "description": "Optional session scope."
                     },
+                    "serial": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional SSH certificate serial number to revoke."
+                    },
+                    "nodes": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional target nodes to include in the revocation tombstone."
+                    },
                     "reason": {
                         "type": "string",
                         "minLength": 1,
                         "description": "Optional reason recorded in the audit log."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token for broker secondary identity verification."
                     }
                 }
             }
         }),
         json!({
             "name": "keywarden_approval_card",
-            "description": "Inspect or render an ApprovalCard (with Allow and Deny action descriptors) for a pending request, or list all pending approval cards.",
+            "description": "Inspect or render an ApprovalCard (with Allow and Deny action descriptors) for a pending request, or list all pending approval cards. Note: the current node broker Unix socket does not support the approval queue RPCs ('list_pending' or 'get_pending') and will return an unsupported error.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1089,7 +1138,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "request_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Pending request ID. Omit to list all pending approval cards."
+                        "description": "Pending request ID. Omit to list all pending approval cards. Not supported by the current node broker Unix socket."
                     }
                 }
             }
