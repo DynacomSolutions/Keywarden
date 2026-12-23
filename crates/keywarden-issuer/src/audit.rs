@@ -39,12 +39,6 @@ pub struct AuditEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CounterState {
     counter: u64,
-    file_len: u64,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    last_record: String,
 }
 
 /// Returns the quarantine file path for torn trailing lines of `audit_path`.
@@ -65,27 +59,23 @@ pub fn counter_file_path(audit_path: &Path) -> PathBuf {
 
 /// Reads the next monotonic counter value from a JSONL audit log file.
 ///
-/// Returns `1` when the file does not exist or is empty. Uses the persisted
-/// counter sidecar when valid to avoid re-reading the entire log; otherwise
-/// scans the log, ignoring a torn trailing line while still rejecting earlier
-/// line corruption or non-monotonic counters.
+/// Returns `1` when neither the audit log nor a counter sidecar exists.
+/// Verifies every complete line in the log for valid JSON and strictly
+/// increasing counters, ignores an incomplete trailing line without a
+/// trailing newline, and never returns a counter less than or equal to
+/// the persisted counter sidecar high-water mark.
 pub fn next_counter(path: &Path) -> Result<u64, IssuerError> {
     let _lock = acquire_audit_lock(path)?;
+    let sidecar_counter = read_sidecar_counter(path);
     match fs::symlink_metadata(path) {
         Ok(link_meta) => {
             let mut file = open_existing_audit_file(path, &link_meta, false)?;
-            let file_meta = file.metadata().map_err(|source| IssuerError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            if let Some(last_counter) = try_fast_counter(path, &mut file, &file_meta) {
-                return increment_counter(Some(last_counter));
-            }
             let raw = read_all_bytes(path, &mut file)?;
             let scan = scan_audit_bytes(&raw)?;
-            increment_counter(scan.last_counter)
+            let high_water = max_counter(scan.last_counter, sidecar_counter);
+            increment_counter(high_water)
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(1),
+        Err(err) if err.kind() == ErrorKind::NotFound => increment_counter(sidecar_counter),
         Err(source) => Err(IssuerError::Io {
             path: path.to_path_buf(),
             source,
@@ -96,8 +86,9 @@ pub fn next_counter(path: &Path) -> Result<u64, IssuerError> {
 /// Atomically computes the next monotonic counter, builds an [`AuditEvent`],
 /// appends it as a single JSON line, and syncs to disk under an exclusive lock.
 ///
-/// If a prior crash left a torn trailing line, it is quarantined to
-/// `<audit_path>.quarantine` and truncated before appending the new event.
+/// If a prior crash left an incomplete trailing line without a trailing
+/// newline, it is quarantined to `<audit_path>.quarantine` and truncated
+/// before appending the new event.
 pub fn append_next_event<F>(path: &Path, build_event: F) -> Result<AuditEvent, IssuerError>
 where
     F: FnOnce(u64) -> AuditEvent,
@@ -108,8 +99,13 @@ where
     let (counter, needs_leading_newline) = resolve_next_counter_and_recover(path, &mut file)?;
     let event = build_event(counter);
 
-    let record = write_and_sync_event(path, &mut file, &event, needs_leading_newline)?;
-    persist_counter_state(path, &file, event.counter, record)?;
+    write_and_sync_event(path, &mut file, &event, needs_leading_newline)?;
+    if let Err(err) = persist_counter_state(path, event.counter) {
+        eprintln!(
+            "keywarden-issuer: warning: failed to persist audit counter sidecar for {}: {err}",
+            path.display()
+        );
+    }
     Ok(event)
 }
 
@@ -127,8 +123,13 @@ pub fn append_event(path: &Path, event: &AuditEvent) -> Result<(), IssuerError> 
         )));
     }
 
-    let record = write_and_sync_event(path, &mut file, event, needs_leading_newline)?;
-    persist_counter_state(path, &file, event.counter, record)?;
+    write_and_sync_event(path, &mut file, event, needs_leading_newline)?;
+    if let Err(err) = persist_counter_state(path, event.counter) {
+        eprintln!(
+            "keywarden-issuer: warning: failed to persist audit counter sidecar for {}: {err}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
@@ -136,18 +137,12 @@ fn resolve_next_counter_and_recover(
     path: &Path,
     file: &mut File,
 ) -> Result<(u64, bool), IssuerError> {
-    let file_meta = file.metadata().map_err(|source| IssuerError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if file_meta.len() == 0 {
-        return Ok((1, false));
-    }
-    if let Some(last_counter) = try_fast_counter(path, file, &file_meta) {
-        return Ok((increment_counter(Some(last_counter))?, false));
+    let sidecar_counter = read_sidecar_counter(path);
+    let raw = read_all_bytes(path, file)?;
+    if raw.is_empty() {
+        return Ok((increment_counter(sidecar_counter)?, false));
     }
 
-    let raw = read_all_bytes(path, file)?;
     let scan = scan_audit_bytes(&raw)?;
     let mut needs_leading_newline = false;
     if let Some(torn_tail) = scan.torn_tail {
@@ -168,7 +163,8 @@ fn resolve_next_counter_and_recover(
         needs_leading_newline = true;
     }
 
-    Ok((increment_counter(scan.last_counter)?, needs_leading_newline))
+    let high_water = max_counter(scan.last_counter, sidecar_counter);
+    Ok((increment_counter(high_water)?, needs_leading_newline))
 }
 
 fn write_and_sync_event(
@@ -176,7 +172,7 @@ fn write_and_sync_event(
     file: &mut File,
     event: &AuditEvent,
     needs_leading_newline: bool,
-) -> Result<String, IssuerError> {
+) -> Result<(), IssuerError> {
     let line = serde_json::to_string(event).map_err(|e| IssuerError::AuditLog(e.to_string()))?;
     let record = format!("{line}\n");
     file.seek(SeekFrom::End(0))
@@ -199,7 +195,7 @@ fn write_and_sync_event(
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(record)
+    Ok(())
 }
 
 struct ScanOutcome<'a> {
@@ -209,9 +205,11 @@ struct ScanOutcome<'a> {
 }
 
 fn scan_audit_bytes(raw: &[u8]) -> Result<ScanOutcome<'_>, IssuerError> {
-    // Collect non-empty line slices with their byte ranges so we can
-    // distinguish a torn trailing line from mid-file corruption.
-    let mut lines: Vec<(usize, usize, usize, &[u8])> = Vec::new();
+    // Collect non-empty line slices with their byte ranges and whether they
+    // ended with a newline. Only an incomplete trailing line without a newline
+    // is treated as a torn write; any complete newline-terminated corrupt line
+    // is rejected.
+    let mut lines: Vec<(usize, usize, bool, &[u8])> = Vec::new();
     let mut offset = 0usize;
     let mut line_no = 0usize;
 
@@ -219,16 +217,16 @@ fn scan_audit_bytes(raw: &[u8]) -> Result<ScanOutcome<'_>, IssuerError> {
         line_no += 1;
         let line_start = offset;
         let nl_rel = raw[offset..].iter().position(|&b| b == b'\n');
-        let (line_end_excl_nl, next_offset) = match nl_rel {
-            Some(pos) => (offset + pos, offset + pos + 1),
-            None => (raw.len(), raw.len()),
+        let (line_end_excl_nl, next_offset, has_newline) = match nl_rel {
+            Some(pos) => (offset + pos, offset + pos + 1, true),
+            None => (raw.len(), raw.len(), false),
         };
         let mut slice = &raw[line_start..line_end_excl_nl];
         if slice.ends_with(b"\r") {
             slice = &slice[..slice.len() - 1];
         }
         if !slice.iter().all(|b| b.is_ascii_whitespace()) {
-            lines.push((line_no, line_start, next_offset, slice));
+            lines.push((line_no, next_offset, has_newline, slice));
         }
         offset = next_offset;
     }
@@ -236,12 +234,12 @@ fn scan_audit_bytes(raw: &[u8]) -> Result<ScanOutcome<'_>, IssuerError> {
     let mut last_counter: Option<u64> = None;
     let mut valid_end_offset = 0usize;
 
-    for (pos, &(line_num, _line_start, next_offset, slice)) in lines.iter().enumerate() {
-        let is_last = pos + 1 == lines.len();
+    for (pos, &(line_num, next_offset, has_newline, slice)) in lines.iter().enumerate() {
+        let is_torn_candidate = pos + 1 == lines.len() && !has_newline;
         let line_str = match std::str::from_utf8(slice) {
             Ok(s) => s,
             Err(e) => {
-                if is_last {
+                if is_torn_candidate {
                     return Ok(ScanOutcome {
                         last_counter,
                         valid_end_offset,
@@ -257,7 +255,7 @@ fn scan_audit_bytes(raw: &[u8]) -> Result<ScanOutcome<'_>, IssuerError> {
         let event: AuditEvent = match serde_json::from_str(line_str) {
             Ok(ev) => ev,
             Err(e) => {
-                if is_last {
+                if is_torn_candidate {
                     return Ok(ScanOutcome {
                         last_counter,
                         valid_end_offset,
@@ -294,6 +292,14 @@ fn scan_audit_bytes(raw: &[u8]) -> Result<ScanOutcome<'_>, IssuerError> {
     })
 }
 
+fn max_counter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 fn increment_counter(last_counter: Option<u64>) -> Result<u64, IssuerError> {
     match last_counter {
         None => Ok(1),
@@ -318,7 +324,7 @@ fn read_all_bytes(path: &Path, file: &mut File) -> Result<Vec<u8>, IssuerError> 
     Ok(raw)
 }
 
-fn try_fast_counter(audit_path: &Path, file: &mut File, file_meta: &fs::Metadata) -> Option<u64> {
+fn read_sidecar_counter(audit_path: &Path) -> Option<u64> {
     let counter_path = counter_file_path(audit_path);
     let link_meta = fs::symlink_metadata(&counter_path).ok()?;
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
@@ -326,58 +332,11 @@ fn try_fast_counter(audit_path: &Path, file: &mut File, file_meta: &fs::Metadata
     }
     let raw = fs::read_to_string(&counter_path).ok()?;
     let state: CounterState = serde_json::from_str(&raw).ok()?;
-    if state.counter == 0 || state.last_record.is_empty() {
-        return None;
-    }
-    if state.file_len != file_meta.len() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if state.dev != file_meta.dev() || state.ino != file_meta.ino() {
-            return None;
-        }
-    }
-
-    let tail_len = state.last_record.len() as u64;
-    if tail_len > state.file_len {
-        return None;
-    }
-    file.seek(SeekFrom::Start(state.file_len - tail_len)).ok()?;
-    let mut tail_buf = vec![0u8; state.last_record.len()];
-    file.read_exact(&mut tail_buf).ok()?;
-    if tail_buf == state.last_record.as_bytes() {
-        Some(state.counter)
-    } else {
-        None
-    }
+    (state.counter > 0).then_some(state.counter)
 }
 
-fn persist_counter_state(
-    audit_path: &Path,
-    file: &File,
-    counter: u64,
-    last_record: String,
-) -> Result<(), IssuerError> {
-    let meta = file.metadata().map_err(|source| IssuerError::Io {
-        path: audit_path.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    let state = CounterState {
-        counter,
-        file_len: meta.len(),
-        #[cfg(unix)]
-        dev,
-        #[cfg(unix)]
-        ino,
-        last_record,
-    };
+fn persist_counter_state(audit_path: &Path, counter: u64) -> Result<(), IssuerError> {
+    let state = CounterState { counter };
 
     let counter_path = counter_file_path(audit_path);
     if let Ok(existing) = fs::symlink_metadata(&counter_path) {
@@ -765,5 +724,58 @@ mod tests {
         let ev3 = append_next_event(&audit_path, sample_event).expect("append 3");
         assert_eq!(ev3.counter, 3);
         assert!(cpath.exists(), "counter sidecar must be recreated");
+    }
+
+    #[test]
+    fn newline_terminated_corrupt_last_line_is_rejected_and_sidecar_prevents_reuse() {
+        let dir = tempdir().expect("create tempdir");
+        let audit_path = dir.path().join("m5-check.jsonl");
+
+        let ev1 = append_next_event(&audit_path, sample_event).expect("append 1");
+        let ev2 = append_next_event(&audit_path, sample_event).expect("append 2");
+        assert_eq!(ev1.counter, 1);
+        assert_eq!(ev2.counter, 2);
+
+        // A complete newline-terminated corrupt line at the end must NOT be quarantined.
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&audit_path)
+            .expect("open audit");
+        f.write_all(b"not-valid-json\n")
+            .expect("write complete corrupt line");
+        drop(f);
+        let err = append_next_event(&audit_path, sample_event)
+            .expect_err("newline-terminated corrupt last line must be rejected");
+        assert!(matches!(err, IssuerError::AuditLog(_)));
+
+        // Truncate back to line 1 only (simulating deleted tail): counter must still exceed sidecar (2).
+        let line1 = fs::read_to_string(&audit_path)
+            .expect("read")
+            .lines()
+            .next()
+            .expect("line 1")
+            .to_owned();
+        fs::write(&audit_path, format!("{line1}\n")).expect("rewrite with only line 1");
+        let ev3 = append_next_event(&audit_path, sample_event).expect("append after tail deletion");
+        assert_eq!(ev3.counter, 3);
+    }
+
+    #[test]
+    fn same_length_mid_file_tampering_is_rejected() {
+        let dir = tempdir().expect("create tempdir");
+        let audit_path = dir.path().join("m7-tamper.jsonl");
+
+        append_next_event(&audit_path, sample_event).expect("append 1");
+        append_next_event(&audit_path, sample_event).expect("append 2");
+
+        // Replace bytes in line 1 with invalid JSON of the exact same byte length.
+        let mut bytes = fs::read(&audit_path).expect("read audit bytes");
+        bytes[0] = b'X';
+        bytes[1] = b'X';
+        fs::write(&audit_path, &bytes).expect("write tampered audit bytes");
+
+        let err = append_next_event(&audit_path, sample_event)
+            .expect_err("same-length mid-file tampering must be rejected");
+        assert!(matches!(err, IssuerError::AuditLog(_)));
     }
 }
