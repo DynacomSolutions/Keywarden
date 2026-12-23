@@ -497,35 +497,38 @@ fn route_request(
                     if let Err(msg) = check_bearer_auth(req, security) {
                         return ("/api/cards", unauthorized_response(msg));
                     }
-                    let status_res = broker.status(None);
-                    let pending_res = broker.list_pending();
-                    match (status_res, pending_res) {
-                        (Ok(status), Ok(pending)) => {
-                            let status_card = StatusCard::from_broker_status(&status);
-                            let approvals: Vec<ApprovalCard> = pending
-                                .iter()
-                                .map(|p| ApprovalCard::from_pending(p, base_url))
-                                .collect();
-                            let requests: Vec<RequestCard> = pending
-                                .iter()
-                                .map(|p| RequestCard::from_pending(p, base_url))
-                                .collect();
-                            (
-                                "/api/cards",
-                                json_response(
-                                    200,
-                                    "OK",
-                                    &json!({
-                                        "card_version": CARD_VERSION,
-                                        "status": status_card,
-                                        "approvals": approvals,
-                                        "requests": requests
-                                    }),
-                                ),
-                            )
-                        }
-                        (Err(e), _) | (_, Err(e)) => ("/api/cards", broker_error_response(&e)),
-                    }
+                    let status = match broker.status(None) {
+                        Ok(s) => s,
+                        Err(e) => return ("/api/cards", broker_error_response(&e)),
+                    };
+                    let (pending, approval_queue_supported) = match broker.list_pending() {
+                        Ok(list) => (list, true),
+                        Err(BrokerError::Unsupported(_)) => (Vec::new(), false),
+                        Err(e) => return ("/api/cards", broker_error_response(&e)),
+                    };
+                    let status_card = StatusCard::from_broker_status(&status);
+                    let approvals: Vec<ApprovalCard> = pending
+                        .iter()
+                        .map(|p| ApprovalCard::from_pending(p, base_url))
+                        .collect();
+                    let requests: Vec<RequestCard> = pending
+                        .iter()
+                        .map(|p| RequestCard::from_pending(p, base_url))
+                        .collect();
+                    (
+                        "/api/cards",
+                        json_response(
+                            200,
+                            "OK",
+                            &json!({
+                                "card_version": CARD_VERSION,
+                                "status": status_card,
+                                "approvals": approvals,
+                                "requests": requests,
+                                "approval_queue_supported": approval_queue_supported
+                            }),
+                        ),
+                    )
                 }
                 ("POST", p) => {
                     handle_post_action(req, p, &validated_host, broker, metrics, base_url, security)
@@ -763,6 +766,7 @@ fn handle_post_action(
             grant_id,
             session: None,
             reason: Some("web-ui-revoke".to_owned()),
+            ..RevokeRequest::default()
         };
         return match broker.revoke(&revoke_req) {
             Ok(result) => {
@@ -1035,6 +1039,9 @@ fn broker_error_response(err: &BrokerError) -> HttpResponse {
         }
         BrokerError::NotFound(msg) => json_response(404, "Not Found", &json!({ "error": msg })),
         BrokerError::Conflict(msg) => json_response(409, "Conflict", &json!({ "error": msg })),
+        BrokerError::Unsupported(msg) => {
+            json_response(501, "Not Implemented", &json!({ "error": msg }))
+        }
         BrokerError::Transport(msg)
         | BrokerError::Protocol(msg)
         | BrokerError::Remote { message: msg, .. } => {

@@ -12,10 +12,10 @@ use keywarden_mcp::{
 
 fn usage() -> &'static str {
     "Usage:\n  \
-     keywarden-mcp [serve] [--socket <path>] [--base-url <url>]\n  \
+     keywarden-mcp [serve] [--socket <path>] [--base-url <url>] [--sa-token-file <path>]\n  \
      keywarden-mcp acp-manifest\n  \
      keywarden-mcp web [--listen <addr>] [--socket <path>] [--base-url <url>] \
-     [--auth-token-file <path>] [--approver <principal>] \
+     [--sa-token-file <path>] [--auth-token-file <path>] [--approver <principal>] \
      [--allowed-host <host>]... [--allowed-origin <origin>]...\n  \
      keywarden-mcp --version | --help"
 }
@@ -28,11 +28,13 @@ enum Command {
     Serve {
         socket: PathBuf,
         base_url: Option<String>,
+        sa_token_file: Option<PathBuf>,
     },
     Web {
         listen: String,
         socket: PathBuf,
         base_url: Option<String>,
+        sa_token_file: Option<PathBuf>,
         auth_token_file: Option<PathBuf>,
         approver: Option<String>,
         allowed_hosts: Vec<String>,
@@ -73,6 +75,14 @@ fn default_listen() -> String {
 
 fn default_auth_token_file() -> Option<PathBuf> {
     env::var("KEYWARDEN_WEB_AUTH_TOKEN_FILE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_sa_token_file() -> Option<PathBuf> {
+    env::var("KEYWARDEN_SA_TOKEN_FILE")
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
@@ -137,6 +147,7 @@ where
     let _bin = args.next();
     let mut socket = default_socket();
     let mut base_url = default_base_url();
+    let mut sa_token_file = default_sa_token_file();
     let mut listen = default_listen();
     let mut auth_token_file = default_auth_token_file();
     let mut approver = default_approver();
@@ -144,7 +155,11 @@ where
     let mut allowed_origins = default_csv_env("KEYWARDEN_WEB_ALLOWED_ORIGINS");
 
     let Some(first) = args.next() else {
-        return Ok(Command::Serve { socket, base_url });
+        return Ok(Command::Serve {
+            socket,
+            base_url,
+            sa_token_file,
+        });
     };
 
     match first.as_ref() {
@@ -161,14 +176,25 @@ where
             Ok(Command::AcpManifest)
         }
         "serve" => {
-            parse_common_flags(args, &mut socket, &mut base_url, WebFlagTargets::default())?;
-            Ok(Command::Serve { socket, base_url })
+            parse_common_flags(
+                args,
+                &mut socket,
+                &mut base_url,
+                &mut sa_token_file,
+                WebFlagTargets::default(),
+            )?;
+            Ok(Command::Serve {
+                socket,
+                base_url,
+                sa_token_file,
+            })
         }
         "web" => {
             parse_common_flags(
                 args,
                 &mut socket,
                 &mut base_url,
+                &mut sa_token_file,
                 WebFlagTargets {
                     listen: Some(&mut listen),
                     auth_token_file: Some(&mut auth_token_file),
@@ -181,6 +207,7 @@ where
                 listen,
                 socket,
                 base_url,
+                sa_token_file,
                 auth_token_file,
                 approver,
                 allowed_hosts,
@@ -194,9 +221,14 @@ where
                 chained,
                 &mut socket,
                 &mut base_url,
+                &mut sa_token_file,
                 WebFlagTargets::default(),
             )?;
-            Ok(Command::Serve { socket, base_url })
+            Ok(Command::Serve {
+                socket,
+                base_url,
+                sa_token_file,
+            })
         }
         other => Err(format!("unknown subcommand '{other}'\n{}", usage())),
     }
@@ -206,6 +238,7 @@ fn parse_common_flags<I, S>(
     mut args: I,
     socket: &mut PathBuf,
     base_url: &mut Option<String>,
+    sa_token_file: &mut Option<PathBuf>,
     mut web: WebFlagTargets<'_>,
 ) -> Result<(), String>
 where
@@ -221,6 +254,7 @@ where
         match arg.as_ref() {
             "--socket" => *socket = PathBuf::from(next_val("--socket")?),
             "--base-url" => *base_url = Some(next_val("--base-url")?),
+            "--sa-token-file" => *sa_token_file = Some(PathBuf::from(next_val("--sa-token-file")?)),
             "--listen" => {
                 let Some(ref mut target) = web.listen else {
                     return Err(format!(
@@ -285,8 +319,16 @@ where
                 .map_err(|e| format!("failed to format ACP manifest: {e}"))?;
             Ok(Some(manifest))
         }
-        Command::Serve { socket, base_url } => {
-            let broker = Arc::new(UnixSocketBrokerClient::new(socket));
+        Command::Serve {
+            socket,
+            base_url,
+            sa_token_file,
+        } => {
+            let mut client = UnixSocketBrokerClient::new(socket);
+            if let Some(path) = sa_token_file {
+                client = client.with_sa_token_file(path);
+            }
+            let broker = Arc::new(client);
             let metrics = Arc::new(Metrics::new());
             let server = McpServer::new(broker, metrics, McpConfig { base_url });
             let stdin = io::stdin();
@@ -300,13 +342,18 @@ where
             listen,
             socket,
             base_url,
+            sa_token_file,
             auth_token_file,
             approver,
             allowed_hosts,
             allowed_origins,
         } => {
             let auth = resolve_web_auth(auth_token_file.as_ref(), approver)?;
-            let broker = Arc::new(UnixSocketBrokerClient::new(socket));
+            let mut client = UnixSocketBrokerClient::new(socket);
+            if let Some(path) = sa_token_file {
+                client = client.with_sa_token_file(path);
+            }
+            let broker = Arc::new(client);
             let metrics = Arc::new(Metrics::new());
             let server = WebServer::bind(
                 WebConfig {
@@ -382,6 +429,8 @@ mod tests {
                 "/var/run/test.sock",
                 "--base-url",
                 "https://approvals.example",
+                "--sa-token-file",
+                "/var/run/secrets/kubernetes.io/serviceaccount/token",
             ]
             .into_iter(),
         )
@@ -391,6 +440,9 @@ mod tests {
             Command::Serve {
                 socket: PathBuf::from("/var/run/test.sock"),
                 base_url: Some("https://approvals.example".to_owned()),
+                sa_token_file: Some(PathBuf::from(
+                    "/var/run/secrets/kubernetes.io/serviceaccount/token"
+                )),
             }
         );
 
@@ -420,6 +472,7 @@ mod tests {
                 listen: "127.0.0.1:9090".to_owned(),
                 socket: PathBuf::from("/var/run/test.sock"),
                 base_url: default_base_url(),
+                sa_token_file: default_sa_token_file(),
                 auth_token_file: Some(PathBuf::from("/run/secrets/web.token")),
                 approver: Some("thomas@example".to_owned()),
                 allowed_hosts: vec!["approvals.internal".to_owned()],

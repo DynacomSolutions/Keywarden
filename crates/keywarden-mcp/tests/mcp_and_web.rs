@@ -617,33 +617,143 @@ fn unix_socket_broker_client_round_trip() {
     let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
 
     let server_thread = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept connection");
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-        reader.read_line(&mut line).expect("read rpc line");
-        let req: Value = serde_json::from_str(&line).expect("parse rpc request");
-        assert_eq!(req["op"], "status");
+        for expected_op in ["status", "revoke", "revoke"] {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            reader.read_line(&mut line).expect("read rpc line");
+            let req: Value = serde_json::from_str(&line).expect("parse rpc request");
+            assert_eq!(req["op"], expected_op);
+            assert!(
+                req.get("params").is_none(),
+                "broker protocol uses flat JSON, never nested params"
+            );
 
-        let resp = json!({
-            "ok": true,
-            "result": {
-                "grants": [],
-                "broker_health": { "healthy": true, "detail": "ok" },
-                "signer_health": { "healthy": true, "detail": "ok" },
-                "attested_nodes": ["node-a"]
-            }
-        });
-        let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
-        writeln!(stream, "{encoded}").expect("write rpc response");
-        stream.flush().expect("flush rpc response");
+            let resp = match expected_op {
+                "status" => {
+                    assert_eq!(req["sa_token"], "sa-jwt-default");
+                    json!({
+                        "ok": true,
+                        "status": {
+                            "pod_uid": "pod-uid-1",
+                            "ca_fingerprint": "SHA256:test-ca",
+                            "spool_depth": 0,
+                            "active_grants": [
+                                {
+                                    "id": "grant-1",
+                                    "kind": "ssh",
+                                    "session": "sess-unix",
+                                    "nodes": ["node-a"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "grant-other",
+                                    "kind": "db-read",
+                                    "session": "sess-other",
+                                    "nodes": ["billing"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "grant-aws",
+                                    "kind": "aws-sso-read",
+                                    "session": "sess-unix",
+                                    "nodes": ["123456789012"],
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                }
+                            ],
+                            "attested_nodes": [
+                                {
+                                    "node": "node-a",
+                                    "ca_fingerprint": "SHA256:test-ca",
+                                    "attested_at": "2026-12-23T00:00:00Z",
+                                    "expires_at": "2099-01-01T00:00:00Z",
+                                    "fresh": true
+                                },
+                                {
+                                    "node": "node-stale",
+                                    "ca_fingerprint": "SHA256:test-ca",
+                                    "attested_at": "2025-01-01T00:00:00Z",
+                                    "expires_at": "2025-01-02T00:00:00Z",
+                                    "fresh": false
+                                }
+                            ]
+                        }
+                    })
+                }
+                "revoke" => {
+                    if req.get("grant_id").is_some() {
+                        assert_eq!(req["grant_id"], "grant-1");
+                        assert_eq!(req["sa_token"], "sa-jwt-override");
+                        json!({
+                            "ok": true,
+                            "revoke": {
+                                "tombstone_id": "tomb-1",
+                                "flushed": true,
+                                "spool_depth": 0
+                            }
+                        })
+                    } else {
+                        // grant_id: Some("all") must be normalized to absent grant_id on the wire.
+                        assert_eq!(req["sa_token"], "sa-jwt-default");
+                        json!({
+                            "ok": true,
+                            "revoke": {
+                                "tombstone_id": "tomb-2",
+                                "flushed": false,
+                                "spool_depth": 1
+                            }
+                        })
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
+            writeln!(stream, "{encoded}").expect("write rpc response");
+            stream.flush().expect("flush rpc response");
+        }
     });
 
-    let client = UnixSocketBrokerClient::new(&sock_path);
+    let client = UnixSocketBrokerClient::new(&sock_path).with_sa_token("sa-jwt-default");
     let status = client
         .status(Some("sess-unix"))
         .expect("status over unix socket");
     assert!(status.broker_health.healthy);
+    assert!(status.signer_health.healthy);
+    assert!(status.signer_health.detail.contains("SHA256:test-ca"));
     assert_eq!(status.attested_nodes, vec!["node-a"]);
+    assert_eq!(status.grants.len(), 1);
+    assert_eq!(status.grants[0].grant_id, "grant-1");
+    assert_eq!(status.grants[0].kind, AccessKind::Ssh);
+    assert_eq!(status.grants[0].target.nodes, Some(vec!["node-a".to_owned()]));
+    assert!(status.grants[0].remaining_seconds > 0);
+
+    let revoked_one = client
+        .revoke(&keywarden_mcp::RevokeRequest {
+            grant_id: Some("grant-1".to_owned()),
+            session: Some("sess-unix".to_owned()),
+            reason: Some("done".to_owned()),
+            sa_token: Some("sa-jwt-override".to_owned()),
+            ..keywarden_mcp::RevokeRequest::default()
+        })
+        .expect("revoke specific grant");
+    assert!(revoked_one.local_revoked);
+    assert_eq!(revoked_one.spool_status, keywarden_mcp::SpoolStatus::Synced);
+    assert_eq!(revoked_one.revoked_grant_ids, vec!["grant-1"]);
+    assert!(revoked_one.message.contains("tomb-1"));
+
+    let revoked_all = client
+        .revoke(&keywarden_mcp::RevokeRequest {
+            grant_id: Some("all".to_owned()),
+            ..keywarden_mcp::RevokeRequest::default()
+        })
+        .expect("revoke all grants");
+    assert!(revoked_all.local_revoked);
+    assert_eq!(
+        revoked_all.spool_status,
+        keywarden_mcp::SpoolStatus::SpooledOffline
+    );
+    assert!(revoked_all.revoked_grant_ids.is_empty());
+    assert!(revoked_all.message.contains("tomb-2"));
 
     server_thread.join().expect("server thread exits cleanly");
 }
@@ -2084,84 +2194,57 @@ fn mcp_request_and_cards_support_grant_scope_and_backwards_compat() {
 }
 
 #[test]
-fn unix_socket_broker_client_forwards_approve_pending_scope() {
+fn unix_socket_broker_client_rejects_unsupported_approval_queue_ops_without_dialing() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sock_path = dir.path().join("keywarden.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let missing_sock = dir.path().join("never-dialed.sock");
+    let client = UnixSocketBrokerClient::new(&missing_sock);
 
-    let server_thread = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept connection");
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-        reader.read_line(&mut line).expect("read rpc line");
-        let req: Value = serde_json::from_str(&line).expect("parse rpc request");
-
-        assert_eq!(req["op"], "approve_pending");
-        assert_eq!(req["params"]["request_id"], "req-0001");
-        assert_eq!(req["params"]["grant_scope"], "thread_to_thread");
-        assert_eq!(req["params"]["thread_id"], "thread-src");
-        assert_eq!(req["params"]["target_threads"], json!(["thread-dst"]));
-
-        let resp = json!({
-            "ok": true,
-            "result": {
-                "request": {
-                    "request_id": "req-0001",
-                    "kind": "ssh",
-                    "pod": "pod-1",
-                    "session": "sess-1",
-                    "target": { "nodes": ["node-a"] },
-                    "requested_minutes": 15,
-                    "duration_cap_minutes": 15,
-                    "reason": "test",
-                    "risk_summary": "risk",
-                    "status": "approved",
-                    "approver": "owner",
-                    "created_at": "2026-12-08T00:00:00Z",
-                    "expires_at": "2026-12-08T00:10:00Z",
-                    "grant_scope": "thread_to_thread",
-                    "thread_id": "thread-src",
-                    "target_threads": ["thread-dst"]
-                },
-                "grant": {
-                    "grant_id": "grant-0001",
-                    "kind": "ssh",
-                    "pod": "pod-1",
-                    "session": "sess-1",
-                    "target": { "nodes": ["node-a"] },
-                    "issued_at": "2026-12-08T00:00:00Z",
-                    "expires_at": "2026-12-08T00:15:00Z",
-                    "remaining_seconds": 900,
-                    "issuer": "approval-card",
-                    "approver": "owner",
-                    "grant_scope": "thread_to_thread",
-                    "thread_id": "thread-src",
-                    "target_threads": ["thread-dst"]
-                }
-            }
-        });
-        let encoded = serde_json::to_string(&resp).expect("serialize rpc response");
-        writeln!(stream, "{encoded}").expect("write rpc response");
-        stream.flush().expect("flush rpc response");
-    });
-
-    let client = UnixSocketBrokerClient::new(&sock_path);
-    let decision = client
-        .approve_pending(&ApprovePendingRequest {
+    assert!(matches!(
+        client.request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: None,
+            session: Some("sess-1".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 10,
+            reason: "test".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        }),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.list_pending(),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.get_pending("req-0001"),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.approve_pending(&ApprovePendingRequest {
             request_id: "req-0001".to_owned(),
             approver: "owner".to_owned(),
             minutes: Some(15),
             grant_scope: GrantScope::ThreadToThread,
             thread_id: Some("thread-src".to_owned()),
             target_threads: vec!["thread-dst".to_owned()],
-        })
-        .expect("approve_pending succeeds");
-    assert_eq!(decision.request.grant_scope, GrantScope::ThreadToThread);
-    let grant = decision.grant.expect("grant returned");
-    assert_eq!(grant.grant_scope, GrantScope::ThreadToThread);
-    assert_eq!(grant.target_threads, vec!["thread-dst"]);
-
-    server_thread.join().expect("server thread exits cleanly");
+        }),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
+    assert!(matches!(
+        client.deny_pending(&keywarden_mcp::DenyPendingRequest {
+            request_id: "req-0001".to_owned(),
+            approver: "owner".to_owned(),
+            reason: None,
+        }),
+        Err(keywarden_mcp::BrokerError::Unsupported(_))
+    ));
 }
 
 #[test]

@@ -111,6 +111,8 @@ struct KeywardenRequestArgs {
 struct KeywardenStatusArgs {
     #[serde(default)]
     session: Option<String>,
+    #[serde(default)]
+    sa_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,7 +123,13 @@ struct KeywardenRevokeArgs {
     #[serde(default)]
     session: Option<String>,
     #[serde(default)]
+    serial: Option<u64>,
+    #[serde(default)]
+    nodes: Vec<String>,
+    #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    sa_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -433,7 +441,10 @@ impl McpServer {
             }
         };
 
-        match self.broker.status(parsed.session.as_deref()) {
+        match self
+            .broker
+            .status_with_sa_token(parsed.session.as_deref(), parsed.sa_token.as_deref())
+        {
             Ok(status) => {
                 let card = StatusCard::from_broker_status(&status);
                 let md = card.render_markdown();
@@ -475,7 +486,10 @@ impl McpServer {
         let req = RevokeRequest {
             grant_id: parsed.grant_id,
             session: parsed.session,
+            serial: parsed.serial,
+            nodes: parsed.nodes,
             reason: parsed.reason,
+            sa_token: parsed.sa_token,
         };
         match self.broker.revoke(&req) {
             Ok(result) => {
@@ -1050,6 +1064,11 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Optional session filter."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token for broker secondary identity verification."
                     }
                 }
             }
@@ -1071,10 +1090,25 @@ pub fn tool_definitions() -> Vec<Value> {
                         "minLength": 1,
                         "description": "Optional session scope."
                     },
+                    "serial": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional SSH certificate serial number to revoke."
+                    },
+                    "nodes": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional target nodes to include in the revocation tombstone."
+                    },
                     "reason": {
                         "type": "string",
                         "minLength": 1,
                         "description": "Optional reason recorded in the audit log."
+                    },
+                    "sa_token": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Kubernetes ServiceAccount token for broker secondary identity verification."
                     }
                 }
             }
