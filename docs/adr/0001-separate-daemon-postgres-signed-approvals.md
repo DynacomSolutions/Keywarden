@@ -98,7 +98,7 @@ Rules:
 | Approval service down, revoke | Works. Revoke needs no approval. |
 | Approval service down, open sessions | Continue until expiry. The node role then ends them. |
 | Database down, issue or extend | Fails closed with a retryable 503. |
-| Database down, revoke | Works at once on the node of the pod. The daemon removes the label, which stops new connections to TCP 22. It adds the serial to the local revocation list and ends the sessions on that node. The tombstone goes to a local spool. The daemon retries it and raises an alert. Other nodes apply the revocation list and end their sessions when they read the tombstone, or when the certificate expires. Each node reads missed tombstones in order at each reconnect and each minute. An alert fires when a node has not applied a tombstone within 2 minutes. |
+| Database down, revoke | Works at once on the node of the pod. The daemon adds the serial to the local revocation list and ends the sessions on that node. The periodic 60-second sweep removes the pod label once the database is reachable, stopping new connections to TCP 22. The tombstone goes to a local spool. The daemon retries it and raises an alert. Other nodes apply the revocation list and end their sessions when they read the tombstone, or when the certificate expires. Each node reads missed tombstones in order at each reconnect and each minute. An alert fires when a node has not applied a tombstone within 2 minutes. |
 | Daemon down on one node | Only that node returns 503. Other nodes work. Open sessions continue until expiry. |
 | Signer down on one node | No new certificate on that node. Revoke still works. |
 | A node loses CA trust | The attestation expires after 2 minutes. The node is not offered and not signed. |
