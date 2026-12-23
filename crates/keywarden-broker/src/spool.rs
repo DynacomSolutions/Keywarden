@@ -45,6 +45,25 @@ pub struct SpooledRevocation {
     /// revoked parent grant).
     #[serde(default)]
     pub record_only: bool,
+    /// Specific grant IDs to mark revoked on flush. When empty, flushing falls back
+    /// to revoking active grants matching `(pod, session)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_ids: Vec<String>,
+}
+
+impl SpooledRevocation {
+    /// Returns `true` if any text field contains an embedded NUL byte (`\0`),
+    /// which PostgreSQL UTF-8 text columns reject permanently.
+    #[must_use]
+    pub fn has_nul_bytes(&self) -> bool {
+        self.tombstone_id.contains('\0')
+            || self.grant_id.contains('\0')
+            || self.pod.contains('\0')
+            || self.session.as_deref().is_some_and(|s| s.contains('\0'))
+            || self.reason.contains('\0')
+            || self.nodes.iter().any(|n| n.contains('\0'))
+            || self.grant_ids.iter().any(|g| g.contains('\0'))
+    }
 }
 
 mod rfc3339_utc {
@@ -110,18 +129,27 @@ impl RevokeSpool {
     fn quarantine(&self, path: &Path, reason: &str) -> Result<(), BrokerError> {
         let mut target = path.as_os_str().to_owned();
         target.push(".corrupt");
-        fs::rename(path, PathBuf::from(&target)).map_err(|e| {
-            BrokerError::Spool(format!(
+        match fs::rename(path, PathBuf::from(&target)) {
+            Ok(()) => {
+                self.quarantined.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "keywarden-broker: quarantined spool file '{}': {reason}",
+                    path.display()
+                );
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(BrokerError::Spool(format!(
                 "cannot quarantine spool file '{}' ({reason}): {e}",
                 path.display()
-            ))
-        })?;
-        self.quarantined.fetch_add(1, Ordering::Relaxed);
-        eprintln!(
-            "keywarden-broker: quarantined spool file '{}': {reason}",
-            path.display()
-        );
-        Ok(())
+            ))),
+        }
+    }
+
+    /// Acquires the exclusive spool lock and quarantines `path`.
+    pub fn quarantine_file(&self, path: &Path, reason: &str) -> Result<(), BrokerError> {
+        let _lock = self.acquire_lock()?;
+        self.quarantine(path, reason)
     }
 
     /// Returns the spool directory path.
@@ -236,6 +264,10 @@ impl RevokeSpool {
                     continue;
                 }
             };
+            if item.has_nul_bytes() {
+                self.quarantine(&path, "contains NUL byte")?;
+                continue;
+            }
             items.push((path, item));
         }
         Ok(items)
@@ -259,14 +291,57 @@ impl RevokeSpool {
         }
     }
 
+    /// Runs [`Self::enqueue`] on Tokio's blocking thread pool so file locking and
+    /// `fsync` never stall async worker threads.
+    pub async fn enqueue_async(&self, item: SpooledRevocation) -> Result<PathBuf, BrokerError> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || spool.enqueue(&item))
+            .await
+            .map_err(|e| BrokerError::Spool(format!("spool enqueue task failed: {e}")))?
+    }
+
+    /// Runs [`Self::list`] on Tokio's blocking thread pool.
+    pub async fn list_async(&self) -> Result<Vec<(PathBuf, SpooledRevocation)>, BrokerError> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || spool.list())
+            .await
+            .map_err(|e| BrokerError::Spool(format!("spool list task failed: {e}")))?
+    }
+
+    /// Runs [`Self::depth`] on Tokio's blocking thread pool.
+    pub async fn depth_async(&self) -> Result<usize, BrokerError> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || spool.depth())
+            .await
+            .map_err(|e| BrokerError::Spool(format!("spool depth task failed: {e}")))?
+    }
+
+    /// Runs [`Self::remove`] on Tokio's blocking thread pool.
+    pub async fn remove_async(&self, path: PathBuf) -> Result<(), BrokerError> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || spool.remove(&path))
+            .await
+            .map_err(|e| BrokerError::Spool(format!("spool remove task failed: {e}")))?
+    }
+
+    /// Runs [`Self::quarantine_file`] on Tokio's blocking thread pool.
+    pub async fn quarantine_async(&self, path: PathBuf, reason: String) -> Result<(), BrokerError> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || spool.quarantine_file(&path, &reason))
+            .await
+            .map_err(|e| BrokerError::Spool(format!("spool quarantine task failed: {e}")))?
+    }
+
     /// Flushes all pending tombstones to `store`, returning `(flushed_count, remaining_depth)`.
     ///
-    /// Stops on the first store error so failed tombstones remain safely spooled
-    /// for the next retry cycle.
+    /// Stops on the first retryable (transient) store error so failed tombstones remain safely
+    /// spooled for the next retry cycle. Permanent storage/data errors (non-retryable) quarantine
+    /// the offending spool item and continue flushing subsequent items.
     pub async fn flush_to_store(&self, store: &dyn Store) -> Result<(usize, usize), BrokerError> {
-        let pending = self.list()?;
+        let pending = self.list_async().await?;
         let total = pending.len();
         let mut flushed = 0usize;
+        let mut quarantined_here = 0usize;
 
         for (path, item) in pending {
             let rev = NewRevocation {
@@ -278,19 +353,39 @@ impl RevokeSpool {
                 reason: item.reason.clone(),
                 created_at: item.created_at,
             };
-            if item.record_only {
-                store.record_revocation(&rev).await?;
+            let result = if item.record_only {
+                store.record_revocation(&rev).await
+            } else if !item.grant_ids.is_empty() {
+                // One store call revokes only the selected grant IDs and records the tombstone.
+                store
+                    .apply_revocation_for_grants(
+                        &item.pod,
+                        item.session.as_deref(),
+                        Some(&item.grant_ids),
+                        &rev,
+                    )
+                    .await
             } else {
                 // One store call revokes the pod's grants and records the tombstone together.
                 store
                     .apply_revocation(&item.pod, item.session.as_deref(), &rev)
-                    .await?;
+                    .await
+            };
+            match result {
+                Ok(_) => {
+                    self.remove_async(path).await?;
+                    flushed += 1;
+                }
+                Err(err) if !err.is_retryable() => {
+                    self.quarantine_async(path, format!("permanent store error: {err}"))
+                        .await?;
+                    quarantined_here += 1;
+                }
+                Err(err) => return Err(err),
             }
-            self.remove(&path)?;
-            flushed += 1;
         }
 
-        Ok((flushed, total.saturating_sub(flushed)))
+        Ok((flushed, total.saturating_sub(flushed + quarantined_here)))
     }
 }
 
@@ -298,6 +393,7 @@ impl RevokeSpool {
 mod tests {
     use super::*;
     use crate::store::memory::InMemoryStore;
+    use crate::store::{GrantKind, GrantRecord};
 
     fn item(id: &str) -> SpooledRevocation {
         SpooledRevocation {
@@ -310,6 +406,7 @@ mod tests {
             reason: "test".to_owned(),
             created_at: OffsetDateTime::now_utc(),
             record_only: false,
+            grant_ids: Vec::new(),
         }
     }
 
@@ -357,6 +454,7 @@ mod tests {
             reason: "parent revoked".to_owned(),
             created_at: now,
             record_only: true,
+            grant_ids: Vec::new(),
         };
         spool.enqueue(&child_tombstone).expect("enqueue child tomb");
 
@@ -480,5 +578,255 @@ mod tests {
         assert!(err.to_string().contains("cannot quarantine"), "{err}");
         assert!(bad.exists(), "file stays in place");
         assert_eq!(spool.quarantined_total(), 0);
+    }
+
+    #[tokio::test]
+    async fn nul_byte_in_spooled_json_is_quarantined_on_list() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+        let mut poison = item("rev-poison");
+        poison.reason = "bad\0reason".to_owned();
+        let poison_path = spool.enqueue(&poison).expect("enqueue poison");
+        let good_path = spool.enqueue(&item("rev-good")).expect("enqueue good");
+
+        let listed = spool.list_async().await.expect("list_async");
+        assert_eq!(listed.len(), 1, "only the valid item should remain listed");
+        assert_eq!(listed[0].0, good_path);
+        assert_eq!(spool.quarantined_total(), 1);
+        assert!(!poison_path.exists());
+
+        let store = InMemoryStore::new();
+        let (flushed, remaining) = spool.flush_to_store(&store).await.expect("flush");
+        assert_eq!((flushed, remaining), (1, 0));
+    }
+
+    #[derive(Debug)]
+    struct PoisonAwareStore {
+        inner: InMemoryStore,
+        permanent_tombstone_id: String,
+        transient_tombstone_id: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for PoisonAwareStore {
+        async fn ping(&self) -> Result<(), BrokerError> {
+            self.inner.ping().await
+        }
+        async fn spend_nonce(
+            &self,
+            jti: &str,
+            grant_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+            self.inner.spend_nonce(jti, grant_id, at).await
+        }
+        async fn spend_shadow_nonce(
+            &self,
+            jti: &str,
+            grant_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+            self.inner.spend_shadow_nonce(jti, grant_id, at).await
+        }
+        async fn cancel_nonce(
+            &self,
+            jti: &str,
+            reason: &str,
+            at: OffsetDateTime,
+        ) -> Result<(), BrokerError> {
+            self.inner.cancel_nonce(jti, reason, at).await
+        }
+        async fn insert_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+            self.inner.insert_grant(grant).await
+        }
+        async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+            self.inner.update_grant(grant).await
+        }
+        async fn get_active_grant(
+            &self,
+            pod: &str,
+            session: &str,
+            kind: GrantKind,
+            now: OffsetDateTime,
+        ) -> Result<Option<GrantRecord>, BrokerError> {
+            self.inner.get_active_grant(pod, session, kind, now).await
+        }
+        async fn list_active_grants_for_pod(
+            &self,
+            pod: &str,
+            now: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.list_active_grants_for_pod(pod, now).await
+        }
+        async fn count_active_grants_by_kind(
+            &self,
+            now: OffsetDateTime,
+        ) -> Result<Vec<(GrantKind, u64)>, BrokerError> {
+            self.inner.count_active_grants_by_kind(now).await
+        }
+        async fn mark_grants_revoked(
+            &self,
+            pod: &str,
+            session: Option<&str>,
+            at: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.mark_grants_revoked(pod, session, at).await
+        }
+        async fn append_grant_event(
+            &self,
+            event: &crate::store::NewGrantEvent,
+        ) -> Result<crate::store::GrantEvent, BrokerError> {
+            self.inner.append_grant_event(event).await
+        }
+        async fn list_grant_events(
+            &self,
+            grant_id: &str,
+        ) -> Result<Vec<crate::store::GrantEvent>, BrokerError> {
+            self.inner.list_grant_events(grant_id).await
+        }
+        async fn record_revocation(
+            &self,
+            rev: &NewRevocation,
+        ) -> Result<crate::store::RevocationRecord, BrokerError> {
+            if rev.tombstone_id.as_deref() == Some(self.permanent_tombstone_id.as_str()) {
+                return Err(BrokerError::Store(
+                    "invalid byte sequence for encoding UTF8".to_owned(),
+                ));
+            }
+            if rev.tombstone_id.as_deref() == Some(self.transient_tombstone_id.as_str()) {
+                return Err(BrokerError::StoreUnavailable(
+                    "connection reset by peer".to_owned(),
+                ));
+            }
+            self.inner.record_revocation(rev).await
+        }
+        async fn list_revocations_after(
+            &self,
+            last_id: i64,
+        ) -> Result<Vec<crate::store::RevocationRecord>, BrokerError> {
+            self.inner.list_revocations_after(last_id).await
+        }
+        async fn upsert_node_attestation(
+            &self,
+            attestation: &crate::store::NodeAttestationRecord,
+        ) -> Result<(), BrokerError> {
+            self.inner.upsert_node_attestation(attestation).await
+        }
+        async fn get_node_attestation(
+            &self,
+            node: &str,
+        ) -> Result<Option<crate::store::NodeAttestationRecord>, BrokerError> {
+            self.inner.get_node_attestation(node).await
+        }
+        async fn revoke_grant(
+            &self,
+            grant_id: &str,
+            pod: &str,
+            at: OffsetDateTime,
+            reason: &str,
+            event: Option<&crate::store::NewGrantEvent>,
+            audit: Option<&crate::store::NewAuditRecord>,
+        ) -> Result<Option<GrantRecord>, BrokerError> {
+            self.inner
+                .revoke_grant(grant_id, pod, at, reason, event, audit)
+                .await
+        }
+        async fn apply_revocation(
+            &self,
+            pod: &str,
+            session: Option<&str>,
+            rev: &NewRevocation,
+        ) -> Result<crate::store::RevocationRecord, BrokerError> {
+            self.apply_revocation_for_grants(pod, session, None, rev)
+                .await
+        }
+        async fn apply_revocation_for_grants(
+            &self,
+            pod: &str,
+            session: Option<&str>,
+            grant_ids: Option<&[String]>,
+            rev: &NewRevocation,
+        ) -> Result<crate::store::RevocationRecord, BrokerError> {
+            if rev.tombstone_id.as_deref() == Some(self.permanent_tombstone_id.as_str()) {
+                return Err(BrokerError::Store(
+                    "invalid byte sequence for encoding UTF8".to_owned(),
+                ));
+            }
+            if rev.tombstone_id.as_deref() == Some(self.transient_tombstone_id.as_str()) {
+                return Err(BrokerError::StoreUnavailable(
+                    "connection reset by peer".to_owned(),
+                ));
+            }
+            self.inner
+                .apply_revocation_for_grants(pod, session, grant_ids, rev)
+                .await
+        }
+        async fn list_node_attestations(
+            &self,
+        ) -> Result<Vec<crate::store::NodeAttestationRecord>, BrokerError> {
+            self.inner.list_node_attestations().await
+        }
+        async fn append_audit(
+            &self,
+            audit: &crate::store::NewAuditRecord,
+        ) -> Result<crate::store::AuditRecord, BrokerError> {
+            self.inner.append_audit(audit).await
+        }
+        async fn list_audits(&self) -> Result<Vec<crate::store::AuditRecord>, BrokerError> {
+            self.inner.list_audits().await
+        }
+    }
+
+    #[tokio::test]
+    async fn permanent_store_error_quarantines_poison_item_and_flushes_subsequent_items() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let spool = RevokeSpool::open(dir.path().join("sp")).expect("open spool");
+
+        let poison_path = spool.enqueue(&item("rev-perm-fail")).expect("enqueue perm");
+        let good_path = spool.enqueue(&item("rev-good-1")).expect("enqueue good 1");
+        let transient_path = spool
+            .enqueue(&item("rev-transient"))
+            .expect("enqueue transient");
+        let after_transient_path = spool.enqueue(&item("rev-good-2")).expect("enqueue good 2");
+
+        let store = PoisonAwareStore {
+            inner: InMemoryStore::new(),
+            permanent_tombstone_id: "rev-perm-fail".to_owned(),
+            transient_tombstone_id: "rev-transient".to_owned(),
+        };
+
+        let err = spool
+            .flush_to_store(&store)
+            .await
+            .expect_err("transient store error must pause flush and return retryable error");
+        assert!(err.is_retryable(), "expected retryable error, got: {err:?}");
+        assert_eq!(spool.quarantined_total(), 1);
+        assert!(
+            !poison_path.exists(),
+            "permanent failure moved to quarantine"
+        );
+        assert!(!good_path.exists(), "good-1 flushed and removed");
+        assert!(
+            transient_path.exists(),
+            "transient error must stay in spool for retry"
+        );
+        assert!(
+            after_transient_path.exists(),
+            "items after transient error wait for retry"
+        );
+
+        let stored = store.inner.list_revocations_after(0).await.expect("list");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].tombstone_id.as_deref(), Some("rev-good-1"));
+
+        // Once the store recovers, the remaining two items flush cleanly.
+        let (flushed, remaining) = spool
+            .flush_to_store(&store.inner)
+            .await
+            .expect("flush after store recovery");
+        assert_eq!((flushed, remaining), (2, 0));
+        assert_eq!(spool.quarantined_total(), 1);
+        let stored_after = store.inner.list_revocations_after(0).await.expect("list");
+        assert_eq!(stored_after.len(), 3);
     }
 }
