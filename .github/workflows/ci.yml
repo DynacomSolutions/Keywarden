@@ -17,6 +17,7 @@ jobs:
   rust:
     name: Format, clippy and unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Throwaway Postgres for the SQL store contract suite. The major version
     # matches the production CNPG cluster (17). The container dies with the job.
     services:
@@ -37,31 +38,54 @@ jobs:
       KEYWARDEN_TEST_DATABASE_URL: postgresql://keywarden_ci:keywarden_ci@localhost:5432/keywarden_ci
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      - name: Run db-gate Postgres live integration test
+        run: |
+          cargo test --locked -p keywarden-db-gate --test db_gate_tests \
+            postgres_backend_live_query_limits_and_cancellation_when_env_configured \
+            -- --exact --nocapture --test-threads=1
 
       - name: Run Postgres contract suite and show proof
         run: |
-          cargo test -p keywarden-broker --test integration \
+          cargo test --locked -p keywarden-broker --test integration \
             postgres_store_contract_suite_when_env_configured \
             -- --exact --nocapture --test-threads=1
           rows=$(PGPASSWORD=keywarden_ci psql -h localhost -U keywarden_ci -d keywarden_ci -tAc \
             "SELECT (SELECT count(*) FROM approval_spent) + (SELECT count(*) FROM \"grant\")")
           echo "rows written by the contract suite: ${rows}"
           test "${rows}" -gt 0
+
+  audit:
+    name: Dependency security audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Check dependency advisories
+        run: cargo audit --deny yanked

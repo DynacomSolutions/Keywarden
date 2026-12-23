@@ -19,12 +19,13 @@ pub use role::{
     validate_tenant, DerivedPassword, GateKey, GROUP_PREFIX, ROLE_PREFIX,
 };
 pub use rpc::{
-    DbGateRequest, DbGateResponse, DbGateServer, MAX_CONNS, MAX_REQ_BYTES, READ_TIMEOUT,
+    DbGateRequest, DbGateResponse, DbGateServer, DEFAULT_SWEEP_INTERVAL, MAX_CONNS, MAX_REQ_BYTES,
+    READ_TIMEOUT,
 };
 pub use service::{
-    ClockFn, DbGateConfig, DbGateService, DropResponse, HealthzResponse, MintResponse,
-    SweepResponse, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_SWEEP_GRACE, MAX_MINT_TTL,
-    MIN_MINT_TTL,
+    ClockFn, DbGateConfig, DbGateMetricsSnapshot, DbGateService, DropResponse, HealthzResponse,
+    MintResponse, SweepResponse, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_SWEEP_GRACE,
+    MAX_MINT_TTL, MIN_MINT_TTL,
 };
 pub use sql_guard::{validate_read_only_sql, MAX_SQL_BYTES};
 
