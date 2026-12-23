@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{is_valid_user, uid_for};
+use crate::identity::{allocate_uid_for, is_valid_user, read_passwd_uids, uid_for};
 use crate::state::{list_user_records, read_user_record, UserRecord};
 
 /// Maximum Varlink message size in bytes (64 KiB).
@@ -335,13 +335,21 @@ fn handle_get_user_record(params: &Value, cfg: &NodeConfig) -> Value {
         if !is_valid_user(name) {
             return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
         }
-        let uid = uid_for(name, cfg);
+        let stored = read_user_record(cfg, name).ok().flatten();
+        let uid = match stored.as_ref() {
+            Some(rec) => rec.uid,
+            None => {
+                let records = list_user_records(cfg).unwrap_or_default();
+                let host_uids = read_passwd_uids(&cfg.passwd_file);
+                allocate_uid_for(name, cfg, &records, &host_uids)
+                    .unwrap_or_else(|_| uid_for(name, cfg))
+            }
+        };
         if let Some(expected_uid) = req_uid {
             if expected_uid != uid {
                 return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
             }
         }
-        let stored = read_user_record(cfg, name).ok().flatten();
         return user_record_reply(name, uid, stored.as_ref(), cfg);
     }
 

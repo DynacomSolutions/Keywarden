@@ -1,5 +1,6 @@
 //! `sshd` `AuthorizedPrincipalsCommand` implementation (`keywarden node principals`).
 
+use std::env;
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, PermissionsExt};
@@ -8,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{is_valid_user, parse_key_id, uid_for};
+use crate::identity::{allocate_uid_for, is_valid_user, parse_key_id, read_passwd_uids, uid_for};
 use crate::state::{
-    bump_counter, read_user_record, with_lock, write_user_record, CounterKind, UserRecord,
+    bump_counter, list_user_records, with_lock, write_user_record, CounterKind, LoginSessionRecord,
+    UserRecord,
 };
 
 /// Grace window in seconds added to `maxMinutes * 60` when checking expiry upper bound.
@@ -147,20 +149,57 @@ pub fn run_principals(
         return Ok(None);
     }
 
-    let uid = uid_for(user, cfg);
     let home = cfg.home_dir_for(user);
-    if let Err(err) = provisioner.ensure_home(&home, uid, cfg.gid) {
-        reject(cfg, user, &err.to_string());
-        return Ok(None);
-    }
+    let env_os_session_id = env::var("XDG_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let lock_path = cfg.state_dir.join(".lock");
-    with_lock(&lock_path, || {
-        let existing = read_user_record(cfg, user)?;
-        let (first_seen, expires) = match existing {
-            Some(old) => (old.first_seen, old.expires.max(parsed.expiry_epoch)),
-            None => (now, parsed.expiry_epoch),
+    let provision_err: Option<String> = with_lock(&lock_path, || {
+        let existing_records = list_user_records(cfg)?;
+        let existing = existing_records.iter().find(|r| r.user == user).cloned();
+        let host_uids = read_passwd_uids(&cfg.passwd_file);
+        let uid = match allocate_uid_for(user, cfg, &existing_records, &host_uids) {
+            Ok(uid) => uid,
+            Err(err) => return Ok(Some(err.to_string())),
         };
+        if let Err(err) = provisioner.ensure_home(&home, uid, cfg.gid) {
+            return Ok(Some(err.to_string()));
+        }
+
+        let uid_probed = existing.as_ref().map_or(uid != uid_for(user, cfg), |old| {
+            old.uid_probed || old.uid != uid_for(user, cfg)
+        });
+        let (first_seen, expires, mut login_sessions) = match existing {
+            Some(old) => {
+                // Keep all non-expired login sessions so earlier active sessions remain linked
+                // to their certificate serials for serial-scoped revocations (F-08).
+                let retained: Vec<LoginSessionRecord> = old
+                    .login_sessions
+                    .into_iter()
+                    .filter(|ls| ls.expires > now)
+                    .collect();
+                (
+                    old.first_seen,
+                    old.expires.max(parsed.expiry_epoch),
+                    retained,
+                )
+            }
+            None => (now, parsed.expiry_epoch, Vec::new()),
+        };
+        if let Ok(serial_num) = serial.parse::<u64>() {
+            login_sessions.push(LoginSessionRecord {
+                serial: serial_num,
+                session: parsed.session.clone(),
+                approval: parsed.approval.clone(),
+                key_id: key_id.to_owned(),
+                login_at: now,
+                expires: parsed.expiry_epoch,
+                os_session_id: env_os_session_id.clone(),
+            });
+        }
+
         let record = UserRecord {
             user: user.to_owned(),
             uid,
@@ -174,9 +213,17 @@ pub fn run_principals(
             first_seen,
             last_login: now,
             expires,
+            login_sessions,
+            uid_probed,
         };
-        write_user_record(cfg, &record)
+        write_user_record(cfg, &record)?;
+        Ok(None)
     })?;
+
+    if let Some(reason) = provision_err {
+        reject(cfg, user, &reason);
+        return Ok(None);
+    }
 
     Ok(Some(user.to_owned()))
 }

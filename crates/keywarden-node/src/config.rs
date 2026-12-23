@@ -54,6 +54,16 @@ pub struct NodeConfig {
     pub sshd_unit: String,
     #[serde(default = "default_kill_leftovers")]
     pub kill_leftovers: bool,
+    /// Maximum allowed age in seconds since the last complete revocation sync before the node
+    /// marks itself unhealthy and fails attestation eligibility (F-11).
+    #[serde(default = "default_max_revocation_sync_age_seconds")]
+    pub max_revocation_sync_age_seconds: u64,
+    /// Retention period in seconds after a user record expires before the reaper prunes it (F-12).
+    #[serde(default = "default_user_record_retention_seconds")]
+    pub user_record_retention_seconds: u64,
+    /// Path to the host passwd file checked during collision-free UID allocation (F-12).
+    #[serde(default = "default_passwd_file")]
+    pub passwd_file: PathBuf,
 }
 
 fn default_group() -> String {
@@ -124,6 +134,18 @@ const fn default_kill_leftovers() -> bool {
     true
 }
 
+const fn default_max_revocation_sync_age_seconds() -> u64 {
+    180
+}
+
+const fn default_user_record_retention_seconds() -> u64 {
+    3600
+}
+
+fn default_passwd_file() -> PathBuf {
+    PathBuf::from("/etc/passwd")
+}
+
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
@@ -145,6 +167,9 @@ impl Default for NodeConfig {
             sshd_bin: default_sshd_bin(),
             sshd_unit: default_sshd_unit(),
             kill_leftovers: default_kill_leftovers(),
+            max_revocation_sync_age_seconds: default_max_revocation_sync_age_seconds(),
+            user_record_retention_seconds: default_user_record_retention_seconds(),
+            passwd_file: default_passwd_file(),
         }
     }
 }
@@ -209,6 +234,11 @@ impl NodeConfig {
         }
         if self.service_name.trim().is_empty() {
             return Err(NodeError::Config("serviceName must be non-empty".into()));
+        }
+        if self.max_revocation_sync_age_seconds == 0 {
+            return Err(NodeError::Config(
+                "maxRevocationSyncAgeSeconds must be greater than zero".into(),
+            ));
         }
         Ok(())
     }

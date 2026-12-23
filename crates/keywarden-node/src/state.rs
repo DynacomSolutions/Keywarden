@@ -5,15 +5,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use rand_core::{OsRng, RngCore};
 use rustix::fs::{flock, openat, FlockOperation, Mode, OFlags, CWD};
 use serde::{Deserialize, Serialize};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Monotonic counters stored in `<stateDir>/counters.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +33,21 @@ pub enum CounterKind {
     Ended,
 }
 
+/// Individual SSH login session tracked by certificate serial for a user (F-08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSessionRecord {
+    pub serial: u64,
+    pub session: String,
+    pub approval: String,
+    pub key_id: String,
+    pub login_at: u64,
+    pub expires: u64,
+    /// OS login session ID (e.g. systemd-logind session ID) bound to this certificate serial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_session_id: Option<String>,
+}
+
 /// Per-user state record stored in `<stateDir>/users/<user>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +64,26 @@ pub struct UserRecord {
     pub first_seen: u64,
     pub last_login: u64,
     pub expires: u64,
+    /// Per-login certificate serial history for serial-scoped revocation targeting (F-08).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_sessions: Vec<LoginSessionRecord>,
+    /// True when `uid` was allocated via collision probing rather than the direct hash (F-12).
+    #[serde(default)]
+    pub uid_probed: bool,
+}
+
+/// Durable pending session termination entry persisted until verified gone (F-05, F-08).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTermination {
+    pub user: String,
+    /// When `Some(serial)`, terminate sessions linked to this serial (sparing sessions bound to a
+    /// different valid serial). When `None`, terminate all sessions of `user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<u64>,
+    /// Broker revocation cursor ID that introduced this termination (`0` for spooled entries).
+    #[serde(default)]
+    pub revocation_id: u64,
 }
 
 /// Applied revocation state stored in `<stateDir>/revocations.json`.
@@ -61,14 +94,33 @@ pub struct RevocationState {
     pub last_revocation_id: u64,
     #[serde(default)]
     pub revoked_serials: BTreeSet<u64>,
+    /// Revocations whose active sessions have not yet been verified terminated (F-05).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_terminations: BTreeSet<PendingTermination>,
+    /// Unix timestamp of the last complete, healthy revocation sync (F-11).
+    #[serde(default)]
+    pub last_sync_ok_timestamp: u64,
+    /// Whether the most recent revocation sync was incomplete or failed (F-11).
+    #[serde(default)]
+    pub last_sync_incomplete: bool,
 }
 
-/// Last successful attestation timestamp stored in `<stateDir>/attestation.json`.
+/// Last attestation status and revocation sync health stored in `<stateDir>/attestation.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttestationState {
     #[serde(default)]
     pub last_ok_timestamp: u64,
+    #[serde(default)]
+    pub revocation_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_sync_age_seconds: Option<u64>,
+    #[serde(default)]
+    pub revocation_sync_healthy: bool,
+    #[serde(default)]
+    pub revocation_sync_incomplete: bool,
+    #[serde(default)]
+    pub pending_terminations: usize,
 }
 
 fn sio(e: impl std::fmt::Display) -> NodeError {
@@ -102,8 +154,13 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), NodeErro
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| sio(format!("invalid file name in {}", path.display())))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut suffix = [0u8; 16];
+    OsRng.fill_bytes(&mut suffix);
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
 
     let write_res = (|| {
         let mut f = OpenOptions::new()
@@ -126,6 +183,111 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), NodeErro
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Removes stale orphaned `.tmp.*` regular files left behind in `dir` after a crash (F-22).
+///
+/// Never follows symlinks and ignores subdirectories or non-temp files.
+pub fn cleanup_stale_tmp_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with('.') || !name_str.contains(".tmp.") {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Cleans up stale orphaned temporary files across all node state, textfile, and KRL directories.
+pub fn cleanup_stale_state_tmp_files(cfg: &NodeConfig) -> usize {
+    let mut removed = 0usize;
+    removed += cleanup_stale_tmp_files(&cfg.state_dir);
+    removed += cleanup_stale_tmp_files(&cfg.users_dir());
+    removed += cleanup_stale_tmp_files(&cfg.textfile_dir);
+    if let Some(krl_dir) = cfg.revoked_keys_file.parent() {
+        removed += cleanup_stale_tmp_files(krl_dir);
+    }
+    removed
+}
+
+/// Binds an OS login session ID (e.g. systemd-logind session ID) to a certificate serial recorded
+/// on `user` so serial-scoped revocations can terminate only that specific session (F-08).
+pub fn bind_os_session_serial(
+    cfg: &NodeConfig,
+    user: &str,
+    serial: u64,
+    os_session_id: &str,
+) -> Result<bool, NodeError> {
+    if os_session_id.trim().is_empty() {
+        return Ok(false);
+    }
+    let lock_path = cfg.state_dir.join(".lock");
+    with_lock(&lock_path, || {
+        let Some(mut rec) = read_user_record(cfg, user)? else {
+            return Ok(false);
+        };
+        if let Some(slot) = rec
+            .login_sessions
+            .iter_mut()
+            .rev()
+            .find(|ls| ls.serial == serial && ls.os_session_id.is_none())
+        {
+            slot.os_session_id = Some(os_session_id.to_owned());
+        } else if let Some(slot) =
+            rec.login_sessions.iter_mut().rev().find(|ls| {
+                ls.serial == serial && ls.os_session_id.as_deref() == Some(os_session_id)
+            })
+        {
+            slot.os_session_id = Some(os_session_id.to_owned());
+        } else {
+            rec.login_sessions.push(LoginSessionRecord {
+                serial,
+                session: rec.session.clone(),
+                approval: rec.approval.clone(),
+                key_id: rec.key_id.clone(),
+                login_at: rec.last_login,
+                expires: rec.expires,
+                os_session_id: Some(os_session_id.to_owned()),
+            });
+        }
+        write_user_record(cfg, &rec)?;
+        Ok(true)
+    })
+}
+
+/// Removes `<stateDir>/users/<user>.json` under `<stateDir>/.lock` if the record is still expired
+/// past `retention_seconds`, preventing races with concurrent logins (F-12).
+pub fn remove_user_record_if_expired(
+    cfg: &NodeConfig,
+    user: &str,
+    now: u64,
+    retention_seconds: u64,
+) -> Result<bool, NodeError> {
+    let lock_path = cfg.state_dir.join(".lock");
+    with_lock(&lock_path, || {
+        let Some(rec) = read_user_record(cfg, user)? else {
+            return Ok(false);
+        };
+        if rec.expires > now || now.saturating_sub(rec.expires) < retention_seconds {
+            return Ok(false);
+        }
+        let path = cfg.user_record_path(user);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(sio(e)),
+        }
+    })
 }
 
 /// Reads `<stateDir>/counters.json`, returning defaults when absent.

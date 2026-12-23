@@ -1,10 +1,15 @@
 //! Deterministic UID mapping and v1 certificate key ID grammar.
 
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
 pub use keywarden_token::{is_valid_key_id_segment, is_valid_key_id_value, MAX_KEY_ID_VALUE_LEN};
 use sha2::{Digest, Sha256};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
+use crate::state::UserRecord;
 
 /// Parsed fields of a v1 certificate key ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +44,110 @@ pub fn uid_for(name: &str, cfg: &NodeConfig) -> u32 {
     let digest = Sha256::digest(name.as_bytes());
     let prefix = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
     cfg.uid_base + (prefix % cfg.uid_range)
+}
+
+/// Reads all numeric UIDs present in a POSIX `/etc/passwd`-formatted file.
+///
+/// Returns an empty set when the file cannot be read so minimal environments without
+/// `/etc/passwd` remain usable.
+#[must_use]
+pub fn read_passwd_uids(path: &Path) -> BTreeSet<u32> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    let mut uids = BTreeSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(uid_field) = trimmed.split(':').nth(2) {
+            if let Ok(uid) = uid_field.parse::<u32>() {
+                uids.insert(uid);
+            }
+        }
+    }
+    uids
+}
+
+/// Allocates a collision-free UID for `name` within `[cfg.uid_base, cfg.uid_base + cfg.uid_range)`.
+///
+/// - If `existing_records` already has a valid in-range record for `name`, returns its existing
+///   UID without reassigning (migration-safe for existing users and home directories).
+/// - Otherwise starts at `uid_for(name, cfg)` and linearly probes until finding a UID not present
+///   in `host_uids` (e.g. `/etc/passwd`) and not assigned to any other record in `existing_records`.
+pub fn allocate_uid_for(
+    name: &str,
+    cfg: &NodeConfig,
+    existing_records: &[UserRecord],
+    host_uids: &BTreeSet<u32>,
+) -> Result<u32, NodeError> {
+    let uid_end = cfg.uid_base.saturating_add(cfg.uid_range);
+    if let Some(existing) = existing_records.iter().find(|r| r.user == name) {
+        if existing.uid > 0 && existing.uid >= cfg.uid_base && existing.uid < uid_end {
+            return Ok(existing.uid);
+        }
+    }
+
+    let mut used = host_uids.clone();
+    for rec in existing_records {
+        if rec.user != name {
+            used.insert(rec.uid);
+        }
+    }
+
+    let base_offset = uid_for(name, cfg) - cfg.uid_base;
+    for step in 0..cfg.uid_range {
+        let candidate = cfg.uid_base + ((base_offset + step) % cfg.uid_range);
+        if candidate > 0 && !used.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    Err(NodeError::Config(format!(
+        "no available UID in configured range {}..{}",
+        cfg.uid_base, uid_end
+    )))
+}
+
+/// Validates that a stored user record's UID is in range, does not collide with host users, and
+/// matches either its deterministic hash or a legitimate collision-probed allocation.
+#[must_use]
+pub fn is_valid_allocated_uid(
+    rec: &UserRecord,
+    cfg: &NodeConfig,
+    all_records: &[UserRecord],
+    host_uids: &BTreeSet<u32>,
+) -> bool {
+    let uid_end = cfg.uid_base.saturating_add(cfg.uid_range);
+    if rec.uid == 0 || rec.uid < cfg.uid_base || rec.uid >= uid_end {
+        return false;
+    }
+    if host_uids.contains(&rec.uid) {
+        return false;
+    }
+    let expected = uid_for(&rec.user, cfg);
+    if rec.uid == expected || rec.uid_probed {
+        return true;
+    }
+    // Check whether every slot along the linear probe chain from `expected` to `rec.uid` is
+    // occupied by a host user or another agent record.
+    let mut occupied = host_uids.clone();
+    for other in all_records {
+        if other.user != rec.user {
+            occupied.insert(other.uid);
+        }
+    }
+    let start_offset = expected - cfg.uid_base;
+    let target_offset = rec.uid - cfg.uid_base;
+    let steps = (target_offset + cfg.uid_range - start_offset) % cfg.uid_range;
+    for step in 0..steps {
+        let slot = cfg.uid_base + ((start_offset + step) % cfg.uid_range);
+        if !occupied.contains(&slot) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Parses a v1 certificate key ID:

@@ -12,11 +12,14 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use keywarden_node::{
-    attest_once, count_accepted_logins_with_bin, ensure_home_dir, is_accepted_agent_login_line,
-    is_valid_user, load_node_signing_key, parse_key_id, read_counters, read_revocation_state,
+    allocate_uid_for, atomic_write, attest_once, bind_os_session_serial,
+    cleanup_stale_state_tmp_files, count_accepted_logins_with_bin, ensure_home_dir,
+    is_accepted_agent_login_line, is_valid_user, load_node_signing_key, parse_key_id,
+    read_attestation_state, read_counters, read_passwd_uids, read_revocation_state,
     read_user_record, rebuild_and_install_krl, run_principals, run_reap, sync_revocations_once,
-    uid_for, write_user_record, ActiveSession, HomeProvisioner, KrlRunner, NodeConfig, NodeError,
-    NodeProber, ProbeResult, RevocationEntry, SessionRuntime, SystemKrlRunner,
+    sync_revocations_once_at, uid_for, write_revocation_state, write_user_record, ActiveSession,
+    CommandSessionRuntime, HomeProvisioner, KrlRunner, NodeConfig, NodeError, NodeProber,
+    ProbeResult, RevocationEntry, RevocationState, SessionRuntime, SystemKrlRunner,
     SystemSessionRuntime, UnixBrokerClient, UserDbServer, UserRecord,
 };
 use keywarden_signer::attestation::{
@@ -320,6 +323,18 @@ impl SessionRuntime for MockSessionRuntime {
         Ok(self.active.lock().unwrap().clone())
     }
 
+    fn terminate_session(&self, user: &str, session_id: &str) -> Result<(), NodeError> {
+        self.terminated.lock().unwrap().push(user.to_owned());
+        let mut active = self.active.lock().unwrap();
+        if let Some(list) = active.get_mut(user) {
+            list.retain(|s| s.session_id != session_id);
+            if list.is_empty() {
+                active.remove(user);
+            }
+        }
+        Ok(())
+    }
+
     fn terminate_user_sessions(&self, user: &str) -> Result<u64, NodeError> {
         self.terminated.lock().unwrap().push(user.to_owned());
         let removed = self
@@ -387,6 +402,7 @@ fn reap_expires_sessions_kills_leftovers_and_writes_prometheus() {
             session_id: "1".to_owned(),
             user: active_user.to_owned(),
             uid: uid_for(active_user, &cfg),
+            serial: None,
         }],
     );
     sessions.insert(
@@ -395,6 +411,7 @@ fn reap_expires_sessions_kills_leftovers_and_writes_prometheus() {
             session_id: "2".to_owned(),
             user: expired_user.to_owned(),
             uid: uid_for(expired_user, &cfg),
+            serial: None,
         }],
     );
 
@@ -710,6 +727,14 @@ fn attestation_signing_and_verification_round_trip() {
         .to_string();
 
     let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+    write_revocation_state(
+        &cfg.state_dir,
+        &RevocationState {
+            last_sync_ok_timestamp: u64::try_from(now.unix_timestamp()).unwrap(),
+            ..RevocationState::default()
+        },
+    )
+    .unwrap();
     let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
     let res = attest_once(
         &cfg,
@@ -783,6 +808,7 @@ fn revocation_sync_over_mock_broker_unix_socket_and_metrics() {
             session_id: "s1".to_owned(),
             user: "agent-0123456789".to_owned(),
             uid: uid_for("agent-0123456789", &cfg),
+            serial: None,
         }],
     );
     let rt = MockSessionRuntime {
@@ -945,8 +971,18 @@ fn revocation_and_termination_reject_non_agent_usernames() {
 
     let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
     let krl_runner = RealKrlMockSshd::new(true);
+    let mut active = BTreeMap::new();
+    active.insert(
+        "agent-0123456789".to_owned(),
+        vec![ActiveSession {
+            session_id: "s-agent".to_owned(),
+            user: "agent-0123456789".to_owned(),
+            uid: uid_for("agent-0123456789", &cfg),
+            serial: Some(4003),
+        }],
+    );
     let rt = MockSessionRuntime {
-        active: Mutex::new(BTreeMap::new()),
+        active: Mutex::new(active),
         terminated: Mutex::new(Vec::new()),
         killed_uids: Mutex::new(Vec::new()),
         accepted_delta: 0,
@@ -1112,6 +1148,8 @@ fn reap_skips_mismatched_uid_and_initialises_journal_cursor_on_first_run() {
         first_seen: t0,
         last_login: t0,
         expires: t0 + 100,
+        login_sessions: Vec::new(),
+        uid_probed: false,
     };
     write_user_record(&cfg, &tampered).expect("write tampered record");
 
@@ -1122,6 +1160,7 @@ fn reap_skips_mismatched_uid_and_initialises_journal_cursor_on_first_run() {
             session_id: "99".to_owned(),
             user: user.to_owned(),
             uid: wrong_uid,
+            serial: None,
         }],
     );
     let rt = MockSessionRuntime {
@@ -1356,6 +1395,8 @@ fn revocation_sync_applies_spooled_pod_tombstone_by_user_without_moving_cursor()
             first_seen: 1_750_000_000,
             last_login: 1_750_000_000,
             expires: 1_750_000_100,
+            login_sessions: Vec::new(),
+            uid_probed: false,
         };
         write_user_record(&cfg, &rec).expect("write record");
     }
@@ -1432,6 +1473,8 @@ fn spooled_user_record(cfg: &NodeConfig, user: &str, session: &str, serial: &str
         first_seen: 1_750_000_000,
         last_login: 1_750_000_000,
         expires: 1_750_000_100,
+        login_sessions: Vec::new(),
+        uid_probed: false,
     };
     write_user_record(cfg, &rec).expect("write record");
 }
@@ -1811,9 +1854,13 @@ fn unix_broker_client_stops_when_broker_fails_to_advance_cursors() {
     });
 
     let broker = UnixBrokerClient::new(&sock);
-    let entries = keywarden_node::BrokerClient::list_revocations(&broker, 0)
+    let feed = keywarden_node::BrokerClient::list_revocations(&broker, 0, Some("node-alpha"))
         .expect("client must terminate on non-advancing cursor");
-    assert_eq!(entries.len(), 1);
+    assert_eq!(feed.entries.len(), 1);
+    assert!(
+        feed.incomplete,
+        "stalled cursor with has_more=true must mark feed incomplete"
+    );
     assert_eq!(
         *calls.lock().unwrap(),
         1,
@@ -1822,4 +1869,596 @@ fn unix_broker_client_stops_when_broker_fails_to_advance_cursors() {
 
     shutdown.store(true, Ordering::Relaxed);
     handle.join().expect("stuck broker joined");
+}
+
+#[test]
+fn loginctl_failures_return_errors_and_never_swallow() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user = "agent-0123456789";
+
+    // Missing loginctl binary must return Command error on all operations.
+    let missing_rt = CommandSessionRuntime::new(tmp.path().join("does-not-exist-loginctl"));
+    assert!(matches!(
+        missing_rt.list_active_sessions(),
+        Err(NodeError::Command(_))
+    ));
+    assert!(matches!(
+        missing_rt.terminate_session(user, "s1"),
+        Err(NodeError::Command(_))
+    ));
+    assert!(matches!(
+        missing_rt.terminate_user_sessions(user),
+        Err(NodeError::Command(_))
+    ));
+
+    // Non-zero exit from `list-sessions` must return an error, never Ok(empty).
+    let fail_list = tmp.path().join("fail-list-loginctl.sh");
+    write_executable_script(
+        &fail_list,
+        "#!/bin/sh\n\
+         echo 'dbus unavailable' >&2\n\
+         exit 1\n",
+    );
+    let fail_list_rt = CommandSessionRuntime::new(&fail_list);
+    assert!(matches!(
+        fail_list_rt.list_active_sessions(),
+        Err(NodeError::Command(_))
+    ));
+    assert!(matches!(
+        fail_list_rt.terminate_user_sessions(user),
+        Err(NodeError::Command(_))
+    ));
+
+    // Partial termination failure where terminate-session fails for s2 and terminate-user also fails.
+    let partial_fail = tmp.path().join("partial-fail-loginctl.sh");
+    write_executable_script(
+        &partial_fail,
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           list-sessions)\n\
+             echo 's1 340402 agent-0123456789'\n\
+             echo 's2 340402 agent-0123456789'\n\
+             exit 0\n\
+             ;;\n\
+           terminate-session)\n\
+             if [ \"$2\" = \"s1\" ]; then exit 0; fi\n\
+             echo 'permission denied on s2' >&2\n\
+             exit 1\n\
+             ;;\n\
+           terminate-user)\n\
+             echo 'terminate-user failed' >&2\n\
+             exit 1\n\
+             ;;\n\
+           *)\n\
+             exit 1\n\
+             ;;\n\
+         esac\n",
+    );
+    let partial_rt = CommandSessionRuntime::new(&partial_fail);
+    let active = partial_rt.list_active_sessions().expect("list succeeds");
+    assert_eq!(active.get(user).map(Vec::len), Some(2));
+    assert!(matches!(
+        partial_rt.terminate_user_sessions(user),
+        Err(NodeError::Command(_))
+    ));
+}
+
+#[test]
+fn revocation_sync_persists_pending_termination_and_retries_until_confirmed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+
+    let user = "agent-0123456789";
+    let fail_flag = tmp.path().join("fail_terminate.flag");
+    let active_flag = tmp.path().join("session_active.flag");
+    fs::write(&fail_flag, "1").unwrap();
+    fs::write(&active_flag, "1").unwrap();
+
+    // Fake loginctl: while fail_flag exists, terminate-session fails and the session stays active.
+    // Once fail_flag is removed, terminate-session removes active_flag and succeeds.
+    let fake_loginctl = tmp.path().join("flaky-loginctl.sh");
+    write_executable_script(
+        &fake_loginctl,
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               list-sessions)\n\
+                 if [ -f '{active}' ]; then\n\
+                   echo 'sess-42 340402 {user}'\n\
+                 fi\n\
+                 exit 0\n\
+                 ;;\n\
+               terminate-session)\n\
+                 if [ -f '{fail}' ]; then\n\
+                   echo 'logind transient failure' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 rm -f '{active}'\n\
+                 exit 0\n\
+                 ;;\n\
+               terminate-user)\n\
+                 if [ -f '{fail}' ]; then\n\
+                   echo 'logind transient failure' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 rm -f '{active}'\n\
+                 exit 0\n\
+                 ;;\n\
+               show-session)\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n",
+            active = active_flag.display(),
+            fail = fail_flag.display(),
+            user = user,
+        ),
+    );
+    let rt = CommandSessionRuntime::new(&fake_loginctl);
+
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![RevocationEntry {
+            id: 7,
+            serial: Some(7007),
+            user: Some(user.to_owned()),
+            tombstone_id: None,
+        }],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+
+    // Tick 1: loginctl fails -> sync returns Err, KRL has serial 7007, pending termination is
+    // persisted durably, and last_revocation_id does NOT advance to 7.
+    let now = 1_750_000_000u64;
+    let first = sync_revocations_once_at(&cfg, &broker, &krl_runner, &rt, now);
+    assert!(
+        matches!(first, Err(NodeError::Command(_))),
+        "expected Command error when loginctl fails, got {first:?}"
+    );
+    let persisted = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(persisted.revoked_serials.contains(&7007));
+    assert_eq!(
+        persisted.last_revocation_id, 6,
+        "cursor must not advance past unconfirmed revocation id 7"
+    );
+    assert_eq!(persisted.pending_terminations.len(), 1);
+    assert!(cfg.revoked_keys_file.exists());
+
+    // Tick 2: loginctl recovers -> pending termination is retried, verified gone, cleared, and
+    // cursor advances cleanly to 7.
+    fs::remove_file(&fail_flag).unwrap();
+    let second = sync_revocations_once_at(&cfg, &broker, &krl_runner, &rt, now + 10)
+        .expect("second sync succeeds once loginctl recovers");
+    assert_eq!(second.last_revocation_id, 7);
+    assert_eq!(second.pending_terminations, 0);
+    assert_eq!(second.terminated_users, vec![user]);
+    assert!(!active_flag.exists());
+
+    let persisted_after = read_revocation_state(&cfg.state_dir).unwrap();
+    assert_eq!(persisted_after.last_revocation_id, 7);
+    assert!(persisted_after.pending_terminations.is_empty());
+    assert_eq!(persisted_after.last_sync_ok_timestamp, now + 10);
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn serial_scoped_revocation_targets_linked_session_and_spares_other_valid_serial() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+
+    let now = 1_750_000_000u64;
+    let user = "agent-0123456789";
+    let uid = uid_for(user, &cfg);
+
+    // Session A logs in first with serial 101, then Session B logs in later with serial 202.
+    let kid_a = format!(
+        "v1,u={user},t=t1,p=p1,s=ses-a,a=a1,e={},n=node-alpha",
+        now + 1800
+    );
+    let kid_b = format!(
+        "v1,u={user},t=t1,p=p1,s=ses-b,a=a2,e={},n=node-alpha",
+        now + 1800
+    );
+    run_principals(&cfg, user, &kid_a, "101", now, &TestHomeProvisioner).unwrap();
+    run_principals(&cfg, user, &kid_b, "202", now + 10, &TestHomeProvisioner).unwrap();
+
+    // Bind OS logind session IDs to their respective certificate serials.
+    assert!(bind_os_session_serial(&cfg, user, 101, "os-session-a").unwrap());
+    assert!(bind_os_session_serial(&cfg, user, 202, "os-session-b").unwrap());
+
+    let rec = read_user_record(&cfg, user).unwrap().unwrap();
+    assert_eq!(rec.serial, "202");
+    assert_eq!(rec.login_sessions.len(), 2);
+
+    let mut active = BTreeMap::new();
+    active.insert(
+        user.to_owned(),
+        vec![
+            ActiveSession {
+                session_id: "os-session-a".to_owned(),
+                user: user.to_owned(),
+                uid,
+                serial: None, // Resolved via UserRecord.login_sessions binding!
+            },
+            ActiveSession {
+                session_id: "os-session-b".to_owned(),
+                user: user.to_owned(),
+                uid,
+                serial: None,
+            },
+        ],
+    );
+    let rt = MockSessionRuntime {
+        active: Mutex::new(active),
+        terminated: Mutex::new(Vec::new()),
+        killed_uids: Mutex::new(Vec::new()),
+        accepted_delta: 0,
+    };
+
+    // Revoke ONLY serial 101 (with user omitted, forcing serial lookup in UserRecord.login_sessions).
+    let broker_state = Arc::new(Mutex::new(MockBrokerState {
+        revocations: vec![RevocationEntry {
+            id: 1,
+            serial: Some(101),
+            user: None,
+            tombstone_id: None,
+        }],
+        seen_after_ids: Vec::new(),
+        submitted_attestations: Vec::new(),
+    }));
+    let (shutdown, handle) = spawn_mock_broker(&cfg.broker_node_socket, Arc::clone(&broker_state));
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+
+    let res = sync_revocations_once_at(&cfg, &broker, &krl_runner, &rt, now + 20)
+        .expect("serial-scoped revocation succeeds");
+    assert_eq!(res.terminated_users, vec![user]);
+
+    // Session A (serial 101) MUST be terminated; Session B (serial 202) MUST stay alive!
+    let remaining = rt.list_active_sessions().unwrap();
+    let user_sessions = remaining.get(user).expect("session B must remain active");
+    assert_eq!(user_sessions.len(), 1);
+    assert_eq!(user_sessions[0].session_id, "os-session-b");
+
+    // Now send a pod/user-wide revocation (serial: None, user: Some(user)) -> terminates Session B.
+    broker_state
+        .lock()
+        .unwrap()
+        .revocations
+        .push(RevocationEntry {
+            id: 2,
+            serial: None,
+            user: Some(user.to_owned()),
+            tombstone_id: None,
+        });
+    let res2 = sync_revocations_once_at(&cfg, &broker, &krl_runner, &rt, now + 30)
+        .expect("pod-wide revocation succeeds");
+    assert_eq!(res2.terminated_users, vec![user]);
+    assert!(!rt.list_active_sessions().unwrap().contains_key(user));
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn revocation_sync_sends_node_name_handles_incomplete_and_gates_attestation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    write_test_ca(&cfg);
+
+    let sk = SigningKey::from_bytes(&[9u8; 32]);
+    let ca_fp = keywarden_node::daemon::read_openssh_pubkey_fingerprint(&cfg.ca_public_key_file)
+        .expect("read test CA fp");
+    let mut ring = NodeKeyRing::new();
+    ring.insert_bytes(&cfg.node, sk.verifying_key().to_bytes())
+        .unwrap();
+
+    // Custom mock broker that records `node` and toggles `incomplete`.
+    let seen_nodes: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let incomplete_flag = Arc::new(AtomicBool::new(true));
+    let listener = UnixListener::bind(&cfg.broker_node_socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let seen_nodes_clone = Arc::clone(&seen_nodes);
+    let incomplete_clone = Arc::clone(&incomplete_flag);
+    let handle = thread::spawn(move || {
+        while !shutdown_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let resp = match req["op"].as_str() {
+                        Some("list_revocations") => {
+                            let node = req.get("node").and_then(Value::as_str).map(str::to_owned);
+                            seen_nodes_clone.lock().unwrap().push(node);
+                            let inc = incomplete_clone.load(Ordering::Relaxed);
+                            json!({
+                                "ok": true,
+                                "revocations": [{ "id": 5, "serial": 5005, "user": null }],
+                                "has_more": false,
+                                "next_cursor": 5,
+                                "incomplete": inc
+                            })
+                        }
+                        Some("submit_attestation") => json!({ "ok": true }),
+                        _ => json!({ "ok": false, "error": "unknown" }),
+                    };
+                    let mut out = serde_json::to_vec(&resp).unwrap();
+                    out.push(b'\n');
+                    let _ = writer.write_all(&out);
+                    let _ = writer.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
+    let krl_runner = RealKrlMockSshd::new(true);
+    let rt = idle_session_runtime();
+    let t0 = 1_750_000_000u64;
+
+    // Tick 1: broker returns `incomplete: true` -> node name sent, serial applied to KRL, but DB
+    // cursor does NOT advance past 0.
+    let res1 = sync_revocations_once_at(&cfg, &broker, &krl_runner, &rt, t0).unwrap();
+    assert!(res1.incomplete);
+    assert_eq!(res1.last_revocation_id, 0);
+    assert_eq!(
+        seen_nodes.lock().unwrap().as_slice(),
+        &[Some("node-alpha".to_owned())]
+    );
+    let rev1 = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(rev1.revoked_serials.contains(&5005));
+    assert_eq!(rev1.last_revocation_id, 0);
+    assert!(rev1.last_sync_incomplete);
+
+    // Attestation while incomplete MUST fail eligibility.
+    let now_dt = OffsetDateTime::from_unix_timestamp(t0 as i64).unwrap();
+    let att1 = attest_once(
+        &cfg,
+        &sk,
+        &StubProber {
+            ca_fingerprint: ca_fp.clone(),
+        },
+        &broker,
+        now_dt,
+    )
+    .unwrap();
+    assert!(!att1.revocation_sync_healthy);
+    assert!(!att1.attestation.revoked_keys_readable);
+    assert!(verify_attestation(
+        &att1.token,
+        &ring,
+        &ca_fp,
+        now_dt,
+        DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+        DEFAULT_ATTESTATION_SKEW_SECONDS,
+    )
+    .is_err());
+    let att_state1 = read_attestation_state(&cfg.state_dir).unwrap();
+    assert!(att_state1.revocation_sync_incomplete);
+    assert!(!att_state1.revocation_sync_healthy);
+
+    // Tick 2: broker returns `incomplete: false` -> cursor advances to 5 and sync is healthy.
+    incomplete_flag.store(false, Ordering::Relaxed);
+    let res2 = sync_revocations_once_at(&cfg, &broker, &krl_runner, &rt, t0 + 10).unwrap();
+    assert!(!res2.incomplete);
+    assert_eq!(res2.last_revocation_id, 5);
+
+    let now2 = OffsetDateTime::from_unix_timestamp((t0 + 15) as i64).unwrap();
+    let att2 = attest_once(
+        &cfg,
+        &sk,
+        &StubProber {
+            ca_fingerprint: ca_fp.clone(),
+        },
+        &broker,
+        now2,
+    )
+    .unwrap();
+    assert!(att2.revocation_sync_healthy);
+    assert_eq!(att2.revocation_cursor, 5);
+    assert_eq!(att2.revocation_sync_age_seconds, Some(5));
+    assert!(att2.attestation.revoked_keys_readable);
+    verify_attestation(
+        &att2.token,
+        &ring,
+        &ca_fp,
+        now2,
+        DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+        DEFAULT_ATTESTATION_SKEW_SECONDS,
+    )
+    .expect("healthy attestation must verify");
+
+    // Stale sync (past max_revocation_sync_age_seconds) MUST fail eligibility.
+    let stale_dt = OffsetDateTime::from_unix_timestamp(
+        (t0 + 10 + cfg.max_revocation_sync_age_seconds + 5) as i64,
+    )
+    .unwrap();
+    let att3 = attest_once(
+        &cfg,
+        &sk,
+        &StubProber {
+            ca_fingerprint: ca_fp.clone(),
+        },
+        &broker,
+        stale_dt,
+    )
+    .unwrap();
+    assert!(!att3.revocation_sync_healthy);
+    assert!(!att3.attestation.revoked_keys_readable);
+    assert!(verify_attestation(
+        &att3.token,
+        &ring,
+        &ca_fp,
+        stale_dt,
+        DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+        DEFAULT_ATTESTATION_SKEW_SECONDS,
+    )
+    .is_err());
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().expect("broker thread joined");
+}
+
+#[test]
+fn uid_allocation_avoids_passwd_and_state_collisions_and_prunes_safely() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = test_config(&tmp);
+    cfg.uid_base = 200_000;
+    cfg.uid_range = 4;
+    cfg.user_record_retention_seconds = 120;
+    cfg.passwd_file = tmp.path().join("passwd");
+
+    let user_a = "agent-0123456789";
+    let user_b = "agent-abcdef0123";
+    let base_uid_a = uid_for(user_a, &cfg);
+
+    // Put user_a's hash UID into /etc/passwd so allocation must probe to avoid collision.
+    fs::write(
+        &cfg.passwd_file,
+        format!("root:x:0:0:root:/root:/bin/sh\nhostuser:x:{base_uid_a}:1000::/home/h:/bin/sh\n"),
+    )
+    .unwrap();
+    let host_uids = read_passwd_uids(&cfg.passwd_file);
+    assert!(host_uids.contains(&base_uid_a));
+
+    let t0 = 1_750_000_000u64;
+    let kid_a = format!(
+        "v1,u={user_a},t=t1,p=p1,s=s1,a=a1,e={},n=node-alpha",
+        t0 + 1800
+    );
+    run_principals(&cfg, user_a, &kid_a, "1", t0, &TestHomeProvisioner).unwrap();
+
+    let rec_a = read_user_record(&cfg, user_a).unwrap().unwrap();
+    assert_ne!(
+        rec_a.uid, base_uid_a,
+        "must not collide with /etc/passwd UID"
+    );
+    assert!(rec_a.uid_probed);
+
+    // Even if /etc/passwd entry disappears later, existing user MUST keep its UID (migration-safe).
+    fs::write(&cfg.passwd_file, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+    let kid_a2 = format!(
+        "v1,u={user_a},t=t1,p=p1,s=s2,a=a2,e={},n=node-alpha",
+        t0 + 1800
+    );
+    run_principals(&cfg, user_a, &kid_a2, "2", t0 + 10, &TestHomeProvisioner).unwrap();
+    let rec_a2 = read_user_record(&cfg, user_a).unwrap().unwrap();
+    assert_eq!(rec_a2.uid, rec_a.uid);
+
+    // Varlink userdb must return the persisted probed UID.
+    let sock = tmp.path().join("userdb.sock");
+    let server = UserDbServer::bind(cfg.clone(), &sock).unwrap();
+    let srv_shutdown = server.shutdown_handle();
+    let srv_handle = thread::spawn(move || server.serve().unwrap());
+    let resp = varlink_call(
+        &sock,
+        &json!({
+            "method": "io.systemd.UserDatabase.GetUserRecord",
+            "parameters": { "userName": user_a, "service": cfg.service_name }
+        }),
+    );
+    assert_eq!(resp["parameters"]["record"]["uid"], rec_a.uid);
+    srv_shutdown.store(true, Ordering::Relaxed);
+    srv_handle.join().unwrap();
+
+    // Another user cannot be allocated user_a's active UID.
+    let uid_b = allocate_uid_for(
+        user_b,
+        &cfg,
+        std::slice::from_ref(&rec_a2),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_ne!(uid_b, rec_a2.uid);
+
+    // Legacy expired record sharing user_a's active UID must NOT kill user_a's processes,
+    // and expired records past retention with no active sessions are pruned cleanly.
+    let legacy_expired = UserRecord {
+        user: user_b.to_owned(),
+        uid: rec_a2.uid,
+        thread: "t2".to_owned(),
+        pod: "p2".to_owned(),
+        session: "s2".to_owned(),
+        approval: "a2".to_owned(),
+        serial: "9".to_owned(),
+        key_id: "v1".to_owned(),
+        node: cfg.node.clone(),
+        first_seen: t0,
+        last_login: t0,
+        expires: t0 + 100,
+        login_sessions: Vec::new(),
+        uid_probed: true,
+    };
+    write_user_record(&cfg, &legacy_expired).unwrap();
+
+    let rt = idle_session_runtime();
+    let summary = run_reap(&cfg, t0 + 300, &rt).expect("reap succeeds");
+    assert!(
+        rt.killed_uids.lock().unwrap().is_empty(),
+        "must skip kill_leftover_pids for UID shared with active user_a"
+    );
+    assert_eq!(summary.pruned_records, 1);
+    assert!(
+        read_user_record(&cfg, user_b).unwrap().is_none(),
+        "expired record past retention must be pruned"
+    );
+    assert!(
+        read_user_record(&cfg, user_a).unwrap().is_some(),
+        "active user record must be preserved"
+    );
+}
+
+#[test]
+fn atomic_write_uses_random_tmp_and_startup_cleans_orphans() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(&tmp);
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    fs::create_dir_all(cfg.users_dir()).unwrap();
+
+    // Pre-create the deterministic filename that the old counter-based implementation would hit.
+    let old_deterministic = cfg
+        .state_dir
+        .join(format!(".counters.json.tmp.{}.1", std::process::id()));
+    fs::write(&old_deterministic, b"stale").unwrap();
+    let stale_user_tmp = cfg
+        .users_dir()
+        .join(".agent-0123456789.json.tmp.42.deadbeef");
+    fs::write(&stale_user_tmp, b"stale").unwrap();
+    let keep_file = cfg.state_dir.join("keep.json");
+    fs::write(&keep_file, b"{}").unwrap();
+
+    // Symlink named like a temp file must NOT be followed or deleted.
+    let outside = tmp.path().join("outside-target.txt");
+    fs::write(&outside, b"important").unwrap();
+    let tmp_symlink = cfg.state_dir.join(".evil.json.tmp.1.abcd");
+    symlink(&outside, &tmp_symlink).unwrap();
+
+    // atomic_write must succeed despite the pre-existing deterministic temp file.
+    atomic_write(&cfg.state_dir.join("counters.json"), b"{}", 0o644)
+        .expect("random temp file avoids collision");
+
+    let removed = cleanup_stale_state_tmp_files(&cfg);
+    assert_eq!(removed, 2);
+    assert!(!old_deterministic.exists());
+    assert!(!stale_user_tmp.exists());
+    assert!(keep_file.exists());
+    assert!(outside.exists(), "symlink target must never be removed");
 }

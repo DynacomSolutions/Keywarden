@@ -1,6 +1,6 @@
 //! Node daemon for revocation KRL sync and signed node attestation (`keywarden node daemon`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -27,10 +27,11 @@ use crate::config::NodeConfig;
 use crate::error::NodeError;
 use crate::identity::is_valid_user;
 use crate::krl::{rebuild_and_install_krl, KrlRunner, SystemKrlRunner};
-use crate::reap::{SessionRuntime, SystemSessionRuntime};
+use crate::reap::{ActiveSession, SessionRuntime, SystemSessionRuntime};
 use crate::state::{
-    bump_counter, list_user_records, read_revocation_state, with_lock, write_attestation_state,
-    write_revocation_state, AttestationState, CounterKind, UserRecord,
+    bump_counter, cleanup_stale_state_tmp_files, list_user_records, read_attestation_state,
+    read_revocation_state, with_lock, write_attestation_state, write_revocation_state,
+    AttestationState, CounterKind, PendingTermination, UserRecord,
 };
 
 /// Default daemon tick interval (60 seconds).
@@ -92,6 +93,16 @@ fn log_spooled_bad_user_once(user: &str) {
     });
 }
 
+/// Paged revocation feed returned by the local broker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevocationFeed {
+    pub entries: Vec<RevocationEntry>,
+    /// True when the broker reported a degraded/incomplete feed (e.g. store read failure) or
+    /// pagination could not drain all pages. Callers must NOT advance the DB cursor past an
+    /// incomplete feed (F-11).
+    pub incomplete: bool,
+}
+
 /// Summary of one revocation sync pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationSyncResult {
@@ -99,6 +110,8 @@ pub struct RevocationSyncResult {
     pub last_revocation_id: u64,
     pub total_serials: usize,
     pub terminated_users: Vec<String>,
+    pub pending_terminations: usize,
+    pub incomplete: bool,
 }
 
 /// Summary of one attestation pass.
@@ -106,6 +119,9 @@ pub struct RevocationSyncResult {
 pub struct AttestResult {
     pub token: String,
     pub attestation: NodeAttestation,
+    pub revocation_cursor: u64,
+    pub revocation_sync_age_seconds: Option<u64>,
+    pub revocation_sync_healthy: bool,
 }
 
 /// Results of local node readiness probes.
@@ -119,8 +135,12 @@ pub struct ProbeResult {
 
 /// Client interface to the local broker root-only Unix socket.
 pub trait BrokerClient {
-    /// Lists revocation tombstones with `id > after_id`.
-    fn list_revocations(&self, after_id: u64) -> Result<Vec<RevocationEntry>, NodeError>;
+    /// Lists revocation tombstones with `id > after_id`, reporting `node` for broker lag metrics.
+    fn list_revocations(
+        &self,
+        after_id: u64,
+        node: Option<&str>,
+    ) -> Result<RevocationFeed, NodeError>;
 
     /// Submits a signed PASETO v4.public node attestation token.
     fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError>;
@@ -192,6 +212,8 @@ struct ListRevocationsReq<'a> {
     op: &'static str,
     after_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     spool_cursor: Option<&'a str>,
 }
 
@@ -204,6 +226,8 @@ struct ListRevocationsResp {
     has_more: bool,
     #[serde(default)]
     next_cursor: Option<u64>,
+    #[serde(default)]
+    incomplete: bool,
     #[serde(default)]
     next_spool_cursor: Option<String>,
     #[serde(default)]
@@ -224,15 +248,22 @@ struct SubmitAttestationResp {
 }
 
 impl BrokerClient for UnixBrokerClient {
-    fn list_revocations(&self, after_id: u64) -> Result<Vec<RevocationEntry>, NodeError> {
+    fn list_revocations(
+        &self,
+        after_id: u64,
+        node: Option<&str>,
+    ) -> Result<RevocationFeed, NodeError> {
         let mut all = Vec::new();
         let mut cursor = after_id;
         let mut spool_cursor: Option<String> = None;
+        let mut incomplete = false;
+        let mut drained = false;
 
         for _ in 0..MAX_REVOCATION_PAGES_PER_POLL {
             let req = ListRevocationsReq {
                 op: "list_revocations",
                 after_id: cursor,
+                node,
                 spool_cursor: spool_cursor.as_deref(),
             };
             let resp: ListRevocationsResp = self.send_request(&req)?;
@@ -242,6 +273,7 @@ impl BrokerClient for UnixBrokerClient {
                         .unwrap_or_else(|| "list_revocations failed".into()),
                 ));
             }
+            incomplete |= resp.incomplete;
             let page_max_id = resp
                 .revocations
                 .iter()
@@ -250,17 +282,25 @@ impl BrokerClient for UnixBrokerClient {
                 .unwrap_or(cursor);
             all.extend(resp.revocations);
             if !resp.has_more {
+                drained = true;
                 break;
             }
             let next_cur = resp.next_cursor.unwrap_or(page_max_id).max(cursor);
             let next_spool = resp.next_spool_cursor;
             if next_cur == cursor && next_spool == spool_cursor {
+                incomplete = true;
                 break;
             }
             cursor = next_cur;
             spool_cursor = next_spool;
         }
-        Ok(all)
+        if !drained {
+            incomplete = true;
+        }
+        Ok(RevocationFeed {
+            entries: all,
+            incomplete,
+        })
     }
 
     fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError> {
@@ -445,162 +485,427 @@ pub fn load_node_signing_key(path: &Path, strict_perms: bool) -> Result<SigningK
     Ok(SigningKey::from_bytes(&seed))
 }
 
-/// Runs one revocation sync cycle: fetches tombstones after `last_revocation_id`, updates the KRL
-/// atomically after `sshd -t`, persists `revocations.json`, and ends sessions of revoked users.
+/// Resolves the certificate serial linked to an active OS session, checking the runtime's
+/// direct session metadata first and falling back to `UserRecord.login_sessions` bindings.
+fn effective_session_serial(session: &ActiveSession, user_rec: Option<&UserRecord>) -> Option<u64> {
+    if let Some(serial) = session.serial {
+        return Some(serial);
+    }
+    user_rec.and_then(|rec| {
+        rec.login_sessions
+            .iter()
+            .rev()
+            .find(|ls| ls.os_session_id.as_deref() == Some(session.session_id.as_str()))
+            .map(|ls| ls.serial)
+    })
+}
+
+/// Returns the active OS session IDs of `pending.user` that must be terminated for `pending`.
+fn targeted_session_ids(
+    pending: &PendingTermination,
+    active_by_user: &BTreeMap<String, Vec<ActiveSession>>,
+    user_records_by_name: &BTreeMap<String, UserRecord>,
+) -> Vec<String> {
+    let Some(sessions) = active_by_user.get(&pending.user) else {
+        return Vec::new();
+    };
+    match pending.serial {
+        None => sessions.iter().map(|s| s.session_id.clone()).collect(),
+        Some(target_serial) => {
+            let rec = user_records_by_name.get(&pending.user);
+            sessions
+                .iter()
+                .filter(|s| match effective_session_serial(s, rec) {
+                    Some(serial) => serial == target_serial,
+                    // Fail safe for unlinked sessions: terminate them so no revoked shell survives,
+                    // while sparing any session explicitly bound to a different valid serial.
+                    None => true,
+                })
+                .map(|s| s.session_id.clone())
+                .collect()
+        }
+    }
+}
+
+/// Attempts to terminate every pending revocation target and verifies via `list_active_sessions`
+/// that no targeted sessions remain. Returns `(remaining_pending, terminated_users, total_ended, errors)`.
+fn drain_pending_terminations(
+    cfg: &NodeConfig,
+    pending: &BTreeSet<PendingTermination>,
+    session_runtime: &dyn SessionRuntime,
+) -> (BTreeSet<PendingTermination>, Vec<String>, u64, Vec<String>) {
+    if pending.is_empty() {
+        return (BTreeSet::new(), Vec::new(), 0, Vec::new());
+    }
+
+    let user_records_by_name: BTreeMap<String, UserRecord> = list_user_records(cfg)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.user.clone(), r))
+        .collect();
+
+    let active_by_user = match session_runtime.list_active_sessions() {
+        Ok(map) => map,
+        Err(err) => {
+            return (
+                pending.clone(),
+                Vec::new(),
+                0,
+                vec![format!("list_active_sessions failed: {err}")],
+            );
+        }
+    };
+
+    let mut attempted_ok: Vec<PendingTermination> = Vec::new();
+    let mut still_pending: BTreeSet<PendingTermination> = BTreeSet::new();
+    let mut total_ended = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+
+    for item in pending {
+        if !is_valid_user(&item.user) {
+            continue;
+        }
+        let targets = targeted_session_ids(item, &active_by_user, &user_records_by_name);
+        if targets.is_empty() {
+            attempted_ok.push(item.clone());
+            continue;
+        }
+
+        let term_res: Result<u64, NodeError> = match item.serial {
+            None => session_runtime.terminate_user_sessions(&item.user),
+            Some(_) => {
+                let mut ended_here = 0u64;
+                let mut item_errs = Vec::new();
+                for sid in &targets {
+                    match session_runtime.terminate_session(&item.user, sid) {
+                        Ok(()) => ended_here = ended_here.saturating_add(1),
+                        Err(err) => item_errs.push(err.to_string()),
+                    }
+                }
+                if item_errs.is_empty() {
+                    Ok(ended_here)
+                } else {
+                    Err(NodeError::Command(item_errs.join("; ")))
+                }
+            }
+        };
+
+        match term_res {
+            Ok(ended) => {
+                total_ended = total_ended.saturating_add(ended);
+                attempted_ok.push(item.clone());
+            }
+            Err(err) => {
+                eprintln!(
+                    "keywarden-node: failed to terminate revoked user {} (serial={:?}): {err}",
+                    item.user, item.serial
+                );
+                errors.push(format!("{}: {err}", item.user));
+                still_pending.insert(item.clone());
+            }
+        }
+    }
+
+    // Re-check active sessions to verify every targeted session actually ended before clearing
+    // its pending entry or advancing the persisted revocation cursor (F-05).
+    let mut terminated_users = Vec::new();
+    if !attempted_ok.is_empty() {
+        match session_runtime.list_active_sessions() {
+            Ok(after_active) => {
+                for item in attempted_ok {
+                    let remaining_targets =
+                        targeted_session_ids(&item, &after_active, &user_records_by_name);
+                    if remaining_targets.is_empty() {
+                        if !terminated_users.contains(&item.user) {
+                            terminated_users.push(item.user);
+                        }
+                    } else {
+                        errors.push(format!(
+                            "{}: sessions still active after termination ({})",
+                            item.user,
+                            remaining_targets.join(",")
+                        ));
+                        still_pending.insert(item);
+                    }
+                }
+            }
+            Err(err) => {
+                errors.push(format!("post-termination verification failed: {err}"));
+                for item in attempted_ok {
+                    still_pending.insert(item);
+                }
+            }
+        }
+    }
+
+    (still_pending, terminated_users, total_ended, errors)
+}
+
+/// Runs one revocation sync cycle using the system clock: fetches tombstones after
+/// `last_revocation_id`, updates the KRL atomically after `sshd -t`, durably persists pending
+/// terminations, verifies session termination, and advances the cursor only when confirmed.
 pub fn sync_revocations_once(
     cfg: &NodeConfig,
     broker: &dyn BrokerClient,
     krl_runner: &dyn KrlRunner,
     session_runtime: &dyn SessionRuntime,
 ) -> Result<RevocationSyncResult, NodeError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    sync_revocations_once_at(cfg, broker, krl_runner, session_runtime, now)
+}
+
+/// Runs one revocation sync cycle at the given Unix timestamp `now` (seconds).
+pub fn sync_revocations_once_at(
+    cfg: &NodeConfig,
+    broker: &dyn BrokerClient,
+    krl_runner: &dyn KrlRunner,
+    session_runtime: &dyn SessionRuntime,
+    now: u64,
+) -> Result<RevocationSyncResult, NodeError> {
     let lock_path = cfg.state_dir.join("revocations.lock");
-    let (applied_count, last_revocation_id, total_serials, affected_users) =
-        with_lock(&lock_path, || {
-            let mut state = read_revocation_state(&cfg.state_dir)?;
-            let mut entries = broker.list_revocations(state.last_revocation_id)?;
-            entries.sort_by_key(|e| e.id);
+    with_lock(&lock_path, || {
+        let mut state = read_revocation_state(&cfg.state_dir)?;
+        let feed = match broker.list_revocations(state.last_revocation_id, Some(&cfg.node)) {
+            Ok(feed) => feed,
+            Err(err) => {
+                state.last_sync_incomplete = true;
+                // Still retry any already-known pending terminations even if the broker is down.
+                if !state.pending_terminations.is_empty() {
+                    let (remaining, _, total_ended, _) = drain_pending_terminations(
+                        cfg,
+                        &state.pending_terminations,
+                        session_runtime,
+                    );
+                    state.pending_terminations = remaining;
+                    if total_ended > 0 {
+                        let _ = bump_counter(&cfg.state_dir, CounterKind::Ended, total_ended);
+                    }
+                }
+                let _ = write_revocation_state(&cfg.state_dir, &state);
+                return Err(err);
+            }
+        };
 
-            let mut applied_count = 0usize;
-            let mut newly_revoked_serials = BTreeSet::new();
-            let mut affected_users = BTreeSet::new();
-            // Read the user records at most once for each poll.
-            let mut user_records: Option<Vec<UserRecord>> = None;
+        let mut entries = feed.entries;
+        entries.sort_by_key(|e| e.id);
 
-            for entry in entries {
-                if entry.id == 0 {
-                    // The broker sends a spooled revoke that has no store id yet with id 0.
-                    // Apply it by serial. Do not move the cursor. Skip a serial that is
-                    // already revoked, so each poll does not repeat the work.
-                    let user = match entry.user.as_deref() {
-                        Some(u) if is_valid_user(u) => Some(u.to_owned()),
-                        Some(u) if !u.is_empty() => {
-                            log_spooled_bad_user_once(u);
-                            None
-                        }
-                        _ => None,
-                    };
-                    let applied_before = applied_count;
-                    match entry.serial {
-                        Some(serial) => {
-                            if state.revoked_serials.insert(serial) {
-                                newly_revoked_serials.insert(serial);
-                                applied_count += 1;
+        let mut applied_count = 0usize;
+        let mut newly_revoked_serials: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut candidate_cursor = state.last_revocation_id;
+        // Read the user records at most once for each poll.
+        let mut user_records: Option<Vec<UserRecord>> = None;
+
+        for entry in entries {
+            if entry.id == 0 {
+                // The broker sends a spooled revoke that has no store id yet with id 0.
+                // Apply it by serial. Do not move the cursor. Skip a serial that is
+                // already revoked, so each poll does not repeat the work.
+                let user = match entry.user.as_deref() {
+                    Some(u) if is_valid_user(u) => Some(u.to_owned()),
+                    Some(u) if !u.is_empty() => {
+                        log_spooled_bad_user_once(u);
+                        None
+                    }
+                    _ => None,
+                };
+                let applied_before = applied_count;
+                match entry.serial {
+                    Some(serial) => {
+                        if state.revoked_serials.insert(serial) {
+                            newly_revoked_serials.entry(serial).or_insert(0);
+                            applied_count += 1;
+                            if let Some(u) = user.clone() {
+                                state.pending_terminations.insert(PendingTermination {
+                                    user: u,
+                                    serial: Some(serial),
+                                    revocation_id: 0,
+                                });
                             }
                         }
-                        None => match user.as_deref() {
-                            // A pod-wide tombstone with no serial. The node keeps one record
-                            // for each user: the last login only. So this revokes the serial
-                            // of the last login. An older certificate of the pod stays out
-                            // of the KRL until its holder logs in again.
-                            Some(u) => {
-                                if user_records.is_none() {
-                                    user_records = Some(list_user_records(cfg).unwrap_or_default());
+                    }
+                    None => match user.as_deref() {
+                        // A pod-wide tombstone with no serial: revoke every serial known for this
+                        // user across both `rec.serial` and `rec.login_sessions` (F-08).
+                        Some(u) => {
+                            if user_records.is_none() {
+                                user_records = Some(list_user_records(cfg).unwrap_or_default());
+                            }
+                            for rec in user_records.iter().flatten().filter(|r| r.user == u) {
+                                if let Ok(serial) = rec.serial.parse::<u64>() {
+                                    if state.revoked_serials.insert(serial) {
+                                        newly_revoked_serials.entry(serial).or_insert(0);
+                                        applied_count += 1;
+                                    }
                                 }
-                                for rec in user_records.iter().flatten().filter(|r| r.user == u) {
-                                    if let Ok(serial) = rec.serial.parse::<u64>() {
-                                        if state.revoked_serials.insert(serial) {
-                                            newly_revoked_serials.insert(serial);
-                                            applied_count += 1;
-                                        }
+                                for ls in &rec.login_sessions {
+                                    if state.revoked_serials.insert(ls.serial) {
+                                        newly_revoked_serials.entry(ls.serial).or_insert(0);
+                                        applied_count += 1;
                                     }
                                 }
                             }
-                            None => log_spooled_unusable_once(entry.tombstone_id.as_deref()),
-                        },
-                    }
-                    // End sessions only when this poll revoked a new serial. A repeat poll
-                    // of the same spooled entry does nothing more (PR 30 rule).
-                    if applied_count > applied_before {
-                        if let Some(user) = user {
-                            affected_users.insert(user);
-                        }
-                    }
-                    continue;
-                }
-                if entry.id <= state.last_revocation_id {
-                    continue;
-                }
-                state.last_revocation_id = entry.id;
-                match entry.serial {
-                    Some(serial) => {
-                        state.revoked_serials.insert(serial);
-                        newly_revoked_serials.insert(serial);
-                    }
-                    None => eprintln!(
-                        "keywarden-node: revocation {} has no serial, skipping KRL entry",
-                        entry.id
-                    ),
-                }
-                if let Some(user) = entry.user {
-                    if is_valid_user(&user) {
-                        affected_users.insert(user);
-                    } else if !user.is_empty() {
-                        eprintln!(
-                            "keywarden-node: ignoring non-agent username '{user}' in revocation {}",
-                            entry.id
-                        );
-                    }
-                }
-                applied_count += 1;
-            }
-
-            if !newly_revoked_serials.is_empty() {
-                if let Ok(records) = list_user_records(cfg) {
-                    for rec in records {
-                        if !is_valid_user(&rec.user) {
-                            continue;
-                        }
-                        if let Ok(serial) = rec.serial.parse::<u64>() {
-                            if newly_revoked_serials.contains(&serial) {
-                                affected_users.insert(rec.user);
+                            if applied_count > applied_before {
+                                state.pending_terminations.insert(PendingTermination {
+                                    user: u.to_owned(),
+                                    serial: None,
+                                    revocation_id: 0,
+                                });
                             }
                         }
+                        None => log_spooled_unusable_once(entry.tombstone_id.as_deref()),
+                    },
+                }
+                continue;
+            }
+            if entry.id <= state.last_revocation_id {
+                continue;
+            }
+            if !feed.incomplete {
+                candidate_cursor = candidate_cursor.max(entry.id);
+            }
+            match entry.serial {
+                Some(serial) => {
+                    state.revoked_serials.insert(serial);
+                    newly_revoked_serials
+                        .entry(serial)
+                        .and_modify(|id| *id = (*id).min(entry.id))
+                        .or_insert(entry.id);
+                    if let Some(user) = entry.user {
+                        if is_valid_user(&user) {
+                            state.pending_terminations.insert(PendingTermination {
+                                user,
+                                serial: Some(serial),
+                                revocation_id: entry.id,
+                            });
+                        } else if !user.is_empty() {
+                            eprintln!(
+                                "keywarden-node: ignoring non-agent username '{user}' in revocation {}",
+                                entry.id
+                            );
+                        }
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "keywarden-node: revocation {} has no serial, skipping KRL entry",
+                        entry.id
+                    );
+                    if let Some(user) = entry.user {
+                        if is_valid_user(&user) {
+                            state.pending_terminations.insert(PendingTermination {
+                                user,
+                                serial: None,
+                                revocation_id: entry.id,
+                            });
+                        } else if !user.is_empty() {
+                            eprintln!(
+                                "keywarden-node: ignoring non-agent username '{user}' in revocation {}",
+                                entry.id
+                            );
+                        }
                     }
                 }
             }
-
-            if applied_count > 0 || !cfg.revoked_keys_file.exists() {
-                rebuild_and_install_krl(cfg, &state.revoked_serials, krl_runner)?;
-                write_revocation_state(&cfg.state_dir, &state)?;
-            }
-
-            Ok((
-                applied_count,
-                state.last_revocation_id,
-                state.revoked_serials.len(),
-                affected_users,
-            ))
-        })?;
-
-    let mut terminated_users = Vec::new();
-    let mut total_ended = 0u64;
-    for user in affected_users {
-        if !is_valid_user(&user) {
-            continue;
+            applied_count += 1;
         }
-        match session_runtime.terminate_user_sessions(&user) {
-            Ok(ended) => {
-                total_ended = total_ended.saturating_add(ended);
-                terminated_users.push(user);
+
+        // Link any newly revoked serial to every user record that holds it (either as latest
+        // `rec.serial` or in historical `rec.login_sessions`) so serial-scoped revocations never
+        // miss earlier sessions (F-08).
+        if !newly_revoked_serials.is_empty() {
+            if user_records.is_none() {
+                user_records = Some(list_user_records(cfg).unwrap_or_default());
             }
-            Err(err) => {
-                eprintln!("keywarden-node: failed to terminate revoked user {user}: {err}");
+            for rec in user_records.iter().flatten() {
+                if !is_valid_user(&rec.user) {
+                    continue;
+                }
+                let mut matched_serials: BTreeSet<u64> = BTreeSet::new();
+                if let Ok(serial) = rec.serial.parse::<u64>() {
+                    if newly_revoked_serials.contains_key(&serial) {
+                        matched_serials.insert(serial);
+                    }
+                }
+                for ls in &rec.login_sessions {
+                    if newly_revoked_serials.contains_key(&ls.serial) {
+                        matched_serials.insert(ls.serial);
+                    }
+                }
+                for serial in matched_serials {
+                    let rev_id = newly_revoked_serials.get(&serial).copied().unwrap_or(0);
+                    state.pending_terminations.insert(PendingTermination {
+                        user: rec.user.clone(),
+                        serial: Some(serial),
+                        revocation_id: rev_id,
+                    });
+                }
             }
         }
-    }
-    if total_ended > 0 {
-        let _ = bump_counter(&cfg.state_dir, CounterKind::Ended, total_ended);
-    }
 
-    Ok(RevocationSyncResult {
-        applied_count,
-        last_revocation_id,
-        total_serials,
-        terminated_users,
+        if applied_count > 0 || !cfg.revoked_keys_file.exists() {
+            rebuild_and_install_krl(cfg, &state.revoked_serials, krl_runner)?;
+        }
+
+        // Persist revoked serials and pending terminations BEFORE attempting session termination
+        // so a crash or termination failure never loses pending revocations (F-05).
+        state.last_sync_incomplete = feed.incomplete;
+        write_revocation_state(&cfg.state_dir, &state)?;
+
+        let (remaining_pending, terminated_users, total_ended, termination_errors) =
+            drain_pending_terminations(cfg, &state.pending_terminations, session_runtime);
+        state.pending_terminations = remaining_pending;
+
+        if total_ended > 0 {
+            let _ = bump_counter(&cfg.state_dir, CounterKind::Ended, total_ended);
+        }
+
+        // Advance the DB cursor ONLY when the feed was complete (F-11) and NEVER past any
+        // unconfirmed pending termination (F-05).
+        if !feed.incomplete {
+            let min_pending_db_id = state
+                .pending_terminations
+                .iter()
+                .filter(|p| p.revocation_id > 0)
+                .map(|p| p.revocation_id)
+                .min();
+            state.last_revocation_id = match min_pending_db_id {
+                None => candidate_cursor,
+                Some(min_id) => candidate_cursor
+                    .min(min_id.saturating_sub(1))
+                    .max(state.last_revocation_id),
+            };
+            if state.pending_terminations.is_empty() {
+                state.last_sync_ok_timestamp = now;
+            }
+        }
+
+        write_revocation_state(&cfg.state_dir, &state)?;
+
+        if !termination_errors.is_empty() {
+            return Err(NodeError::Command(format!(
+                "revocation session termination incomplete: {}",
+                termination_errors.join("; ")
+            )));
+        }
+
+        Ok(RevocationSyncResult {
+            applied_count,
+            last_revocation_id: state.last_revocation_id,
+            total_serials: state.revoked_serials.len(),
+            terminated_users,
+            pending_terminations: state.pending_terminations.len(),
+            incomplete: feed.incomplete,
+        })
     })
 }
 
 /// Runs one signed node attestation pass and submits it to the local broker.
+///
+/// Evaluates revocation sync health (staleness, `incomplete` broker feed, and pending
+/// terminations) and fails eligibility (`revoked_keys_readable = false`) when unhealthy (F-11).
 pub fn attest_once(
     cfg: &NodeConfig,
     signing_key: &SigningKey,
@@ -609,37 +914,60 @@ pub fn attest_once(
     now: OffsetDateTime,
 ) -> Result<AttestResult, NodeError> {
     let probe = prober.probe(cfg)?;
+    let rev_state = read_revocation_state(&cfg.state_dir)?;
+    let now_ts = u64::try_from(now.unix_timestamp()).unwrap_or(0);
+    let revocation_sync_age_seconds = (rev_state.last_sync_ok_timestamp > 0)
+        .then(|| now_ts.saturating_sub(rev_state.last_sync_ok_timestamp));
+    let revocation_sync_healthy = !rev_state.last_sync_incomplete
+        && rev_state.pending_terminations.is_empty()
+        && revocation_sync_age_seconds
+            .is_some_and(|age| age <= cfg.max_revocation_sync_age_seconds);
+
     let timestamp = format_utc_rfc3339(now).map_err(|e| NodeError::Attestation(e.to_string()))?;
     let attestation = NodeAttestation {
         node: cfg.node.clone(),
         ca_fingerprint: probe.ca_fingerprint,
         timestamp,
         sshd_config_ok: probe.sshd_config_ok,
-        revoked_keys_readable: probe.revoked_keys_readable,
+        revoked_keys_readable: probe.revoked_keys_readable && revocation_sync_healthy,
         loopback_test_ok: probe.loopback_test_ok,
     };
     let token = sign_attestation(signing_key, &attestation)
         .map_err(|e| NodeError::Attestation(e.to_string()))?;
     broker.submit_attestation(&token)?;
 
-    if attestation.sshd_config_ok
+    let prev_att = read_attestation_state(&cfg.state_dir).unwrap_or_default();
+    let all_ok = attestation.sshd_config_ok
         && attestation.revoked_keys_readable
-        && attestation.loopback_test_ok
-    {
-        let ts = u64::try_from(now.unix_timestamp()).unwrap_or(0);
-        write_attestation_state(
-            &cfg.state_dir,
-            &AttestationState {
-                last_ok_timestamp: ts,
+        && attestation.loopback_test_ok;
+    write_attestation_state(
+        &cfg.state_dir,
+        &AttestationState {
+            last_ok_timestamp: if all_ok {
+                now_ts
+            } else {
+                prev_att.last_ok_timestamp
             },
-        )?;
-    }
+            revocation_cursor: rev_state.last_revocation_id,
+            revocation_sync_age_seconds,
+            revocation_sync_healthy,
+            revocation_sync_incomplete: rev_state.last_sync_incomplete,
+            pending_terminations: rev_state.pending_terminations.len(),
+        },
+    )?;
 
-    Ok(AttestResult { token, attestation })
+    Ok(AttestResult {
+        token,
+        attestation,
+        revocation_cursor: rev_state.last_revocation_id,
+        revocation_sync_age_seconds,
+        revocation_sync_healthy,
+    })
 }
 
 /// Runs the production daemon loop (`keywarden node daemon`).
 pub fn run_daemon_live(cfg: &NodeConfig, strict_perms: bool) -> Result<(), NodeError> {
+    cleanup_stale_state_tmp_files(cfg);
     let signing_key = load_node_signing_key(&cfg.node_signing_key_file, strict_perms)?;
     let broker = UnixBrokerClient::new(&cfg.broker_node_socket);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -668,6 +996,7 @@ pub fn run_daemon_loop(
     interval: Duration,
     shutdown: &AtomicBool,
 ) {
+    cleanup_stale_state_tmp_files(cfg);
     while !shutdown.load(Ordering::Relaxed) {
         if let Err(err) = sync_revocations_once(cfg, broker, krl_runner, session_runtime) {
             eprintln!("keywarden-node: revocation sync failed: {err}");

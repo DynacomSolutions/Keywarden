@@ -1,10 +1,10 @@
 //! Expired session reaper and Prometheus textfile metrics (`keywarden node reap`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,10 +14,10 @@ use rustix::process::{
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{is_valid_user, uid_for};
+use crate::identity::{is_valid_allocated_uid, is_valid_user, read_passwd_uids};
 use crate::state::{
     atomic_write, bump_counter, list_user_records, read_attestation_state, read_counters,
-    read_revocation_state, CounterKind, Counters,
+    read_revocation_state, remove_user_record_if_expired, CounterKind, Counters,
 };
 
 /// Grace period in seconds after expiry before killing leftover processes by PID.
@@ -31,6 +31,7 @@ pub struct ReapSummary {
     pub ended_sessions: u64,
     pub accepted_logins_delta: u64,
     pub leftovers_killed: u64,
+    pub pruned_records: u64,
     pub counters: Counters,
 }
 
@@ -40,12 +41,17 @@ pub struct ActiveSession {
     pub session_id: String,
     pub user: String,
     pub uid: u32,
+    /// Certificate serial linked to this OS session when known (e.g. from leader env or state).
+    pub serial: Option<u64>,
 }
 
 /// Abstraction over `loginctl`, `/proc` PID termination, and `journalctl` for testability.
 pub trait SessionRuntime {
     /// Lists active sessions keyed by username.
     fn list_active_sessions(&self) -> Result<BTreeMap<String, Vec<ActiveSession>>, NodeError>;
+
+    /// Terminates a single active OS session `session_id` belonging to `user`.
+    fn terminate_session(&self, user: &str, session_id: &str) -> Result<(), NodeError>;
 
     /// Terminates active sessions for `user` and returns the number of sessions ended.
     fn terminate_user_sessions(&self, user: &str) -> Result<u64, NodeError>;
@@ -57,18 +63,73 @@ pub trait SessionRuntime {
     fn count_accepted_logins(&self, cfg: &NodeConfig) -> Result<u64, NodeError>;
 }
 
+/// Configurable subprocess-backed session runtime using `loginctl`, `/proc`, and `journalctl`.
+#[derive(Debug, Clone)]
+pub struct CommandSessionRuntime {
+    loginctl_bin: PathBuf,
+}
+
+impl CommandSessionRuntime {
+    /// Creates a runtime backed by a custom `loginctl` executable path (useful for deterministic tests).
+    #[must_use]
+    pub fn new(loginctl_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            loginctl_bin: loginctl_bin.into(),
+        }
+    }
+
+    /// Creates a runtime backed by the system `loginctl` in `PATH`.
+    #[must_use]
+    pub fn system() -> Self {
+        Self::new("loginctl")
+    }
+
+    fn read_session_cert_serial(&self, session_id: &str) -> Option<u64> {
+        let output = Command::new(&self.loginctl_bin)
+            .args(["show-session", session_id, "-p", "Leader", "--value"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let leader_pid = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        if leader_pid <= 1 {
+            return None;
+        }
+        let environ = fs::read(format!("/proc/{leader_pid}/environ")).ok()?;
+        for entry in environ.split(|&b| b == 0) {
+            if let Some(val) = entry.strip_prefix(b"KEYWARDEN_CERT_SERIAL=") {
+                if let Ok(text) = std::str::from_utf8(val) {
+                    if let Ok(serial) = text.trim().parse::<u64>() {
+                        return Some(serial);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Production runtime using `loginctl`, `/proc` + `kill_process`, and `journalctl`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSessionRuntime;
 
-impl SessionRuntime for SystemSessionRuntime {
+impl SessionRuntime for CommandSessionRuntime {
     fn list_active_sessions(&self) -> Result<BTreeMap<String, Vec<ActiveSession>>, NodeError> {
-        let output = Command::new("loginctl")
+        let output = Command::new(&self.loginctl_bin)
             .args(["list-sessions", "--no-legend"])
             .output()
             .map_err(|e| NodeError::Command(format!("loginctl list-sessions failed: {e}")))?;
         if !output.status.success() {
-            return Ok(BTreeMap::new());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(NodeError::Command(format!(
+                "loginctl list-sessions exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut by_user: BTreeMap<String, Vec<ActiveSession>> = BTreeMap::new();
@@ -87,6 +148,7 @@ impl SessionRuntime for SystemSessionRuntime {
                 continue;
             };
             if is_valid_user(user) {
+                let serial = self.read_session_cert_serial(session_id);
                 by_user
                     .entry(user.to_owned())
                     .or_default()
@@ -94,10 +156,39 @@ impl SessionRuntime for SystemSessionRuntime {
                         session_id: session_id.to_owned(),
                         user: user.to_owned(),
                         uid,
+                        serial,
                     });
             }
         }
         Ok(by_user)
+    }
+
+    fn terminate_session(&self, user: &str, session_id: &str) -> Result<(), NodeError> {
+        if !is_valid_user(user) {
+            return Err(NodeError::Permission(format!(
+                "refusing to terminate session for non-agent user '{user}'"
+            )));
+        }
+        if session_id.trim().is_empty() {
+            return Err(NodeError::Command("empty session_id".into()));
+        }
+        let output = Command::new(&self.loginctl_bin)
+            .args(["terminate-session", session_id])
+            .output()
+            .map_err(|e| {
+                NodeError::Command(format!(
+                    "loginctl terminate-session {session_id} failed: {e}"
+                ))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(NodeError::Command(format!(
+                "loginctl terminate-session {session_id} exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+        Ok(())
     }
 
     fn terminate_user_sessions(&self, user: &str) -> Result<u64, NodeError> {
@@ -106,30 +197,74 @@ impl SessionRuntime for SystemSessionRuntime {
                 "refusing to terminate sessions for non-agent user '{user}'"
             )));
         }
-        let active = self.list_active_sessions().unwrap_or_default();
+        let active = self.list_active_sessions()?;
         let sessions = active.get(user).cloned().unwrap_or_default();
+        if sessions.is_empty() {
+            return Ok(0);
+        }
         let mut ended = 0u64;
+        let mut errors = Vec::new();
         for session in &sessions {
-            let status = Command::new("loginctl")
-                .args(["terminate-session", &session.session_id])
-                .status();
-            if let Ok(st) = status {
-                if st.success() {
-                    ended = ended.saturating_add(1);
-                }
+            match self.terminate_session(user, &session.session_id) {
+                Ok(()) => ended = ended.saturating_add(1),
+                Err(err) => errors.push(err.to_string()),
             }
         }
-        if ended == 0 {
-            let status = Command::new("loginctl")
+        if !errors.is_empty() {
+            let fallback = Command::new(&self.loginctl_bin)
                 .args(["terminate-user", user])
-                .status();
-            if let Ok(st) = status {
-                if st.success() && !sessions.is_empty() {
+                .output();
+            match fallback {
+                Ok(out) if out.status.success() => {
+                    let remaining = self.list_active_sessions()?;
+                    if remaining.get(user).is_some_and(|s| !s.is_empty()) {
+                        return Err(NodeError::Command(format!(
+                            "sessions for {user} still active after terminate-user fallback (initial errors: {})",
+                            errors.join("; ")
+                        )));
+                    }
                     ended = sessions.len() as u64;
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(NodeError::Command(format!(
+                        "loginctl terminate-user {user} exited with {}: {} (session errors: {})",
+                        out.status,
+                        stderr.trim(),
+                        errors.join("; ")
+                    )));
+                }
+                Err(e) => {
+                    return Err(NodeError::Command(format!(
+                        "loginctl terminate-user {user} failed: {e} (session errors: {})",
+                        errors.join("; ")
+                    )));
                 }
             }
         }
         Ok(ended)
+    }
+
+    fn kill_leftover_pids(&self, cfg: &NodeConfig, uid: u32) -> Result<u64, NodeError> {
+        SystemSessionRuntime.kill_leftover_pids(cfg, uid)
+    }
+
+    fn count_accepted_logins(&self, cfg: &NodeConfig) -> Result<u64, NodeError> {
+        SystemSessionRuntime.count_accepted_logins(cfg)
+    }
+}
+
+impl SessionRuntime for SystemSessionRuntime {
+    fn list_active_sessions(&self) -> Result<BTreeMap<String, Vec<ActiveSession>>, NodeError> {
+        CommandSessionRuntime::system().list_active_sessions()
+    }
+
+    fn terminate_session(&self, user: &str, session_id: &str) -> Result<(), NodeError> {
+        CommandSessionRuntime::system().terminate_session(user, session_id)
+    }
+
+    fn terminate_user_sessions(&self, user: &str) -> Result<u64, NodeError> {
+        CommandSessionRuntime::system().terminate_user_sessions(user)
     }
 
     fn kill_leftover_pids(&self, cfg: &NodeConfig, uid: u32) -> Result<u64, NodeError> {
@@ -346,22 +481,37 @@ pub fn run_reap(
 ) -> Result<ReapSummary, NodeError> {
     let records = list_user_records(cfg)?;
     let active_by_user = runtime.list_active_sessions()?;
+    let rev_state = read_revocation_state(&cfg.state_dir)?;
+    let host_uids = read_passwd_uids(&cfg.passwd_file);
     let my_uid = getuid().as_raw();
+
+    // Collect UIDs belonging to unexpired user records so expired records that somehow share a
+    // UID (e.g. legacy pre-F-12 state) never kill a live agent's processes (F-12).
+    let active_uids: BTreeSet<u32> = records
+        .iter()
+        .filter(|r| is_valid_user(&r.user) && r.expires > now)
+        .map(|r| r.uid)
+        .collect();
+    let pending_users: BTreeSet<&str> = rev_state
+        .pending_terminations
+        .iter()
+        .map(|p| p.user.as_str())
+        .collect();
 
     let mut active_sessions = 0u64;
     let mut oldest_session_seconds = 0u64;
     let mut ended_sessions = 0u64;
     let mut leftovers_killed = 0u64;
+    let mut pruned_records = 0u64;
 
     for rec in &records {
         if !is_valid_user(&rec.user) {
             continue;
         }
-        let expected_uid = uid_for(&rec.user, cfg);
-        if rec.uid != expected_uid {
+        if !is_valid_allocated_uid(rec, cfg, &records, &host_uids) {
             eprintln!(
-                "keywarden-node: skipping user record {} with mismatched uid {} (expected {})",
-                rec.user, rec.uid, expected_uid
+                "keywarden-node: skipping user record {} with invalid or colliding uid {}",
+                rec.user, rec.uid
             );
             continue;
         }
@@ -371,11 +521,14 @@ pub fn run_reap(
             .unwrap_or(&[]);
 
         if rec.expires <= now {
+            let mut session_clear = user_sessions.is_empty();
             if !user_sessions.is_empty() {
                 let ended = runtime.terminate_user_sessions(&rec.user)?;
                 ended_sessions = ended_sessions.saturating_add(ended);
+                session_clear = ended >= user_sessions.len() as u64;
             }
             if cfg.kill_leftovers
+                && !active_uids.contains(&rec.uid)
                 && now.saturating_sub(rec.expires) >= LEFTOVER_KILL_GRACE_SECONDS
                 && rec.uid >= cfg.uid_base
                 && rec.uid < cfg.uid_base.saturating_add(cfg.uid_range)
@@ -384,6 +537,18 @@ pub fn run_reap(
             {
                 let killed = runtime.kill_leftover_pids(cfg, rec.uid)?;
                 leftovers_killed = leftovers_killed.saturating_add(killed);
+            }
+            if session_clear
+                && !pending_users.contains(rec.user.as_str())
+                && now.saturating_sub(rec.expires) >= cfg.user_record_retention_seconds
+                && remove_user_record_if_expired(
+                    cfg,
+                    &rec.user,
+                    now,
+                    cfg.user_record_retention_seconds,
+                )?
+            {
+                pruned_records = pruned_records.saturating_add(1);
             }
         } else if !user_sessions.is_empty() {
             active_sessions = active_sessions.saturating_add(user_sessions.len() as u64);
@@ -403,7 +568,6 @@ pub fn run_reap(
     }
 
     let counters = read_counters(&cfg.state_dir)?;
-    let rev_state = read_revocation_state(&cfg.state_dir)?;
     let att_state = read_attestation_state(&cfg.state_dir)?;
 
     let ca_installed = match fs::read(&cfg.ca_public_key_file) {
@@ -411,7 +575,20 @@ pub fn run_reap(
         _ => 0u64,
     };
 
-    let prom = render_prometheus_metrics(
+    let sync_age_seconds: i64 = if rev_state.last_sync_ok_timestamp > 0 {
+        i64::try_from(now.saturating_sub(rev_state.last_sync_ok_timestamp)).unwrap_or(i64::MAX)
+    } else {
+        -1
+    };
+    let sync_healthy = u64::from(
+        !rev_state.last_sync_incomplete
+            && rev_state.pending_terminations.is_empty()
+            && rev_state.last_sync_ok_timestamp > 0
+            && now.saturating_sub(rev_state.last_sync_ok_timestamp)
+                <= cfg.max_revocation_sync_age_seconds,
+    );
+
+    let prom = render_prometheus_metrics_with_health(
         &cfg.node,
         ca_installed,
         active_sessions,
@@ -420,6 +597,9 @@ pub fn run_reap(
         rev_state.last_revocation_id,
         att_state.last_ok_timestamp,
         rev_state.revoked_serials.len() as u64,
+        sync_age_seconds,
+        sync_healthy,
+        rev_state.pending_terminations.len() as u64,
     );
     let prom_path = cfg.textfile_dir.join("agent_ssh.prom");
     atomic_write(&prom_path, prom.as_bytes(), 0o644)?;
@@ -430,6 +610,7 @@ pub fn run_reap(
         ended_sessions,
         accepted_logins_delta,
         leftovers_killed,
+        pruned_records,
         counters,
     })
 }
@@ -446,6 +627,37 @@ pub fn render_prometheus_metrics(
     revocation_last_id: u64,
     attestation_last_ok_timestamp: u64,
     krl_serials: u64,
+) -> String {
+    render_prometheus_metrics_with_health(
+        node,
+        ca_installed,
+        sessions_active,
+        session_oldest_seconds,
+        counters,
+        revocation_last_id,
+        attestation_last_ok_timestamp,
+        krl_serials,
+        -1,
+        0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Renders Prometheus textfile metrics including revocation sync age, health, and pending terminations.
+#[must_use]
+pub fn render_prometheus_metrics_with_health(
+    node: &str,
+    ca_installed: u64,
+    sessions_active: u64,
+    session_oldest_seconds: u64,
+    counters: &Counters,
+    revocation_last_id: u64,
+    attestation_last_ok_timestamp: u64,
+    krl_serials: u64,
+    revocation_sync_age_seconds: i64,
+    revocation_sync_healthy: u64,
+    pending_terminations: u64,
 ) -> String {
     let n = escape_prom_label(node);
     format!(
@@ -473,7 +685,16 @@ pub fn render_prometheus_metrics(
          keywarden_node_attestation_last_ok_timestamp_seconds{{node=\"{n}\"}} {attestation_last_ok_timestamp}\n\
          # HELP keywarden_node_krl_serials Number of certificate serials present in the node KRL.\n\
          # TYPE keywarden_node_krl_serials gauge\n\
-         keywarden_node_krl_serials{{node=\"{n}\"}} {krl_serials}\n",
+         keywarden_node_krl_serials{{node=\"{n}\"}} {krl_serials}\n\
+         # HELP keywarden_node_revocation_sync_age_seconds Age in seconds since the last complete revocation sync (-1 if never synced).\n\
+         # TYPE keywarden_node_revocation_sync_age_seconds gauge\n\
+         keywarden_node_revocation_sync_age_seconds{{node=\"{n}\"}} {revocation_sync_age_seconds}\n\
+         # HELP keywarden_node_revocation_sync_healthy Whether revocation sync is healthy and up to date (1 or 0).\n\
+         # TYPE keywarden_node_revocation_sync_healthy gauge\n\
+         keywarden_node_revocation_sync_healthy{{node=\"{n}\"}} {revocation_sync_healthy}\n\
+         # HELP keywarden_node_revocation_pending_terminations Number of revoked sessions awaiting confirmed termination.\n\
+         # TYPE keywarden_node_revocation_pending_terminations gauge\n\
+         keywarden_node_revocation_pending_terminations{{node=\"{n}\"}} {pending_terminations}\n",
         counters.accepted, counters.rejected, counters.ended
     )
 }
