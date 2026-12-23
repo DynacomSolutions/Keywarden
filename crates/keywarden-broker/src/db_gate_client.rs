@@ -53,6 +53,13 @@ pub trait DbGateTransport: Send + Sync + fmt::Debug {
         &self,
         active_pod_hashes: Option<BTreeSet<String>>,
     ) -> Result<SweepResponse, BrokerError>;
+
+    /// Scrapes Prometheus text metrics from `keywarden-db-gate` (M3).
+    async fn metrics(&self) -> Result<String, BrokerError> {
+        Err(BrokerError::DbGateUnavailable(
+            "db-gate metrics not supported by transport".to_owned(),
+        ))
+    }
 }
 
 /// Client that calls `keywarden-db-gate` over its private Unix domain socket.
@@ -225,6 +232,30 @@ impl DbGateClient {
         }
     }
 
+    /// Scrapes Prometheus text metrics from `keywarden-db-gate` (M3).
+    pub async fn metrics(&self) -> Result<String, BrokerError> {
+        match self.call(&DbGateRequest::Metrics).await? {
+            DbGateResponse::Metrics {
+                ok: true,
+                prometheus,
+                ..
+            } => Ok(prometheus),
+            DbGateResponse::Error {
+                code,
+                retryable,
+                error,
+                ..
+            } => Err(BrokerError::DbGateFailed {
+                code,
+                message: error,
+                retryable,
+            }),
+            other => Err(BrokerError::DbGateUnavailable(format!(
+                "unexpected db-gate metrics response: {other:?}"
+            ))),
+        }
+    }
+
     async fn call(&self, req: &DbGateRequest) -> Result<DbGateResponse, BrokerError> {
         tokio::time::timeout(self.timeout, self.call_inner(req))
             .await
@@ -327,5 +358,9 @@ impl DbGateTransport for DbGateClient {
         active_pod_hashes: Option<BTreeSet<String>>,
     ) -> Result<SweepResponse, BrokerError> {
         Self::sweep(self, active_pod_hashes).await
+    }
+
+    async fn metrics(&self) -> Result<String, BrokerError> {
+        Self::metrics(self).await
     }
 }

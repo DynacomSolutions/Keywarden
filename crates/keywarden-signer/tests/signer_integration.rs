@@ -478,7 +478,10 @@ fn legacy_grant_extends_and_amends_after_duration_cap_drops() {
     let extended = signer
         .sign(&h.base_req(&["node-a"], Some(5), Some(legacy_extend)))
         .unwrap();
-    assert_eq!(extended.valid_before, initial.valid_before + 300);
+    // F-07 Option (a): individual certificate lifetime stays capped at 60m while
+    // the overall grant window extends by 5 minutes.
+    assert_eq!(extended.valid_before, initial.valid_before);
+    assert_eq!(extended.grant_expires_at, Some(initial.valid_before + 300));
     assert_eq!(h.stored_approval_version(), u64::from(SUPPORTED_VERSION));
     h.rewrite_grant_as_old_writer(|_| {});
     let amend = h.token(
@@ -555,8 +558,16 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
         assert!(!stdout.contains("permit-agent-forwarding"));
     }
 
-    // 2. Duplicate jti rejection
-    let dup_err = svc.sign(&req1).expect_err("duplicate jti refused");
+    // 2. F-06: identical jti retry is idempotent (returns the same certificate/serial),
+    // while a duplicate jti with mismatched request binding is refused with DuplicateJti.
+    let retry_resp = svc.sign(&req1).expect("identical jti retry is idempotent");
+    assert_eq!(retry_resp.serial, resp1.serial);
+    assert_eq!(retry_resp.certificate, resp1.certificate);
+    let mut mismatch_req = req1.clone();
+    mismatch_req.thread = "thr-other".to_owned();
+    let dup_err = svc
+        .sign(&mismatch_req)
+        .expect_err("duplicate jti with mismatched binding refused");
     assert!(matches!(dup_err, SignerError::DuplicateJti));
 
     // 3. Amend sign: add node-b (minutes == 0, keeps window_end)
@@ -607,9 +618,11 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
         let resp = svc
             .sign(&h.base_req(&["node-a", "node-b"], Some(60), Some(tok_ext)))
             .expect("extend within 240m succeeds");
+        // F-07 Option (a): per-certificate TTL stays <= 60m while grant_expires_at extends up to 240m.
+        assert_eq!(resp.valid_before, resp1.valid_after + 3600);
         assert_eq!(
-            resp.valid_before,
-            resp1.valid_after + ((idx as u64 + 2) * 3600)
+            resp.grant_expires_at,
+            Some(resp1.valid_after + ((idx as u64 + 2) * 3600))
         );
     }
 
@@ -632,7 +645,11 @@ fn first_sign_extend_amend_resign_and_cert_validation() {
     let resign_resp = svc
         .sign(&resign_req)
         .expect("re-sign succeeds after token expiry");
-    assert_eq!(resign_resp.valid_before, resp1.valid_after + 4 * 3600);
+    assert_eq!(resign_resp.valid_before, resp1.valid_after + 15 * 60 + 3600);
+    assert_eq!(
+        resign_resp.grant_expires_at,
+        Some(resp1.valid_after + 4 * 3600)
+    );
     assert_ne!(resign_resp.serial, resp1.serial);
 
     // Wrong key fingerprint on re-sign must fail.
@@ -818,17 +835,23 @@ fn rollout_state_persistence_and_concurrent_flock_race() {
         }));
     }
 
-    let mut ok_count = 0usize;
-    let mut dup_count = 0usize;
+    let mut serials = std::collections::BTreeSet::new();
+    let mut certs = std::collections::BTreeSet::new();
     for handle in handles {
         match handle.join().expect("thread join") {
-            Ok(_) => ok_count += 1,
-            Err(SignerError::DuplicateJti) => dup_count += 1,
+            Ok(resp) => {
+                serials.insert(resp.serial);
+                certs.insert(resp.certificate);
+            }
             Err(other) => panic!("unexpected error in flock race: {other:?}"),
         }
     }
-    assert_eq!(ok_count, 1, "exactly one concurrent request may spend jti");
-    assert_eq!(dup_count, threads - 1);
+    assert_eq!(
+        serials.len(),
+        1,
+        "concurrent identical jti retries must return the single signed certificate"
+    );
+    assert_eq!(certs.len(), 1);
 }
 
 fn rpc_call(sock: &Path, req: &RpcRequest) -> RpcResponse {
@@ -1909,4 +1932,59 @@ fn signer_rejects_invalid_key_id_before_spending_nonce() {
         .sign(&ok_req)
         .expect("token nonce must still be unspent after invalid key_id rejections");
     assert!(resp.key_id.contains(&format!("t={}", ok_req.thread)));
+}
+
+#[test]
+fn f06_revoke_and_reapprove_and_idempotent_jti() {
+    let h = TestHarness::new();
+    let svc = h.service();
+
+    // 1. Issue initial grant and verify identical jti retry is idempotent.
+    let jti1 = "jti_f06_initial_000001";
+    let tok1 = h.token(TokenKind::Ssh, &["node-a"], 30, jti1, false);
+    let req1 = h.base_req(&["node-a"], Some(30), Some(tok1));
+    let resp1 = svc.sign(&req1).expect("initial sign");
+    let retry1 = svc.sign(&req1).expect("idempotent jti retry");
+    assert_eq!(retry1.serial, resp1.serial);
+    assert_eq!(retry1.certificate, resp1.certificate);
+
+    // 2. Revoke the grant in signer state.
+    let revoked = svc
+        .revoke_grant(&keywarden_signer::RevokeGrantRequest {
+            pod: req1.pod.clone(),
+            session: Some(req1.session.clone()),
+        })
+        .expect("revoke_grant");
+    assert_eq!(revoked.removed, 1);
+
+    // Re-sign and replay of the revoked grant's jti must both fail.
+    let resign_err = svc
+        .sign(&h.base_req(&["node-a"], None, None))
+        .expect_err("re-sign after revoke must fail");
+    assert!(matches!(resign_err, SignerError::GrantNotFound));
+    let replay_err = svc
+        .sign(&req1)
+        .expect_err("replaying revoked grant jti must fail");
+    assert!(matches!(replay_err, SignerError::DuplicateJti));
+
+    // 3. A fresh owner approval (new jti) for the same (pod, session) succeeds immediately.
+    let jti2 = "jti_f06_reapprove_0002";
+    let tok2 = h.token(TokenKind::Ssh, &["node-a"], 30, jti2, false);
+    let req2 = h.base_req(&["node-a"], Some(30), Some(tok2));
+    let resp2 = svc.sign(&req2).expect("re-approval after revoke succeeds");
+    assert_ne!(resp2.serial, resp1.serial);
+
+    // 4. Even without an explicit revoke RPC, a fresh owner approval cleanly replaces
+    // an existing grant and invalidates the old jti's idempotent cache.
+    let jti3 = "jti_f06_replace_000003";
+    let tok3 = h.token(TokenKind::Ssh, &["node-a"], 45, jti3, false);
+    let req3 = h.base_req(&["node-a"], Some(45), Some(tok3));
+    let resp3 = svc
+        .sign(&req3)
+        .expect("fresh approval replaces prior grant");
+    assert_ne!(resp3.serial, resp2.serial);
+    let old_replay = svc
+        .sign(&req2)
+        .expect_err("replaced grant jti must not replay");
+    assert!(matches!(old_replay, SignerError::DuplicateJti));
 }

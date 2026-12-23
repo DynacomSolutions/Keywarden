@@ -132,10 +132,58 @@ fn check_update_allowed(g: &Inner, grant: &GrantRecord) -> Result<(), BrokerErro
     }
 }
 
-/// Returns `grant` with the serials, `child_pods`, and `approval_tokens` already stored on
-/// the row preserved first, so an update never drops a serial, child pod, or approval token
-/// that a concurrent re-sign, extend, amend, or delegated grant wrote (the Postgres store does
-/// the same in SQL).
+/// Merges `stored.metadata` and `incoming` object keys, deduplicating append-only arrays
+/// (`child_pods`, `child_serials`, `approval_tokens`) and keeping `cert_expires_at` monotonic.
+fn merge_grant_metadata(
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> serde_json::Value {
+    let Some(incoming_obj) = incoming.as_object() else {
+        return incoming.clone();
+    };
+    let mut merged = match stored.as_object() {
+        Some(stored_obj) => stored_obj.clone(),
+        None => serde_json::Map::new(),
+    };
+    for (k, v) in incoming_obj {
+        merged.insert(k.clone(), v.clone());
+    }
+    for array_key in ["child_pods", "child_serials", "approval_tokens"] {
+        if let Some(stored_items) = stored.get(array_key).and_then(serde_json::Value::as_array) {
+            let mut combined = stored_items.clone();
+            if let Some(new_items) = incoming_obj
+                .get(array_key)
+                .and_then(serde_json::Value::as_array)
+            {
+                for item in new_items {
+                    if !combined.contains(item) {
+                        combined.push(item.clone());
+                    }
+                }
+            }
+            merged.insert(array_key.to_owned(), serde_json::Value::Array(combined));
+        }
+    }
+    if let (Some(old_exp), Some(new_exp)) = (
+        stored
+            .get("cert_expires_at")
+            .and_then(serde_json::Value::as_u64),
+        incoming_obj
+            .get("cert_expires_at")
+            .and_then(serde_json::Value::as_u64),
+    ) {
+        merged.insert(
+            "cert_expires_at".to_owned(),
+            serde_json::Value::from(old_exp.max(new_exp)),
+        );
+    }
+    serde_json::Value::Object(merged)
+}
+
+/// Returns `grant` with the serials, `child_pods`, `child_serials`, and `approval_tokens`
+/// already stored on the row preserved first, so an update never drops a serial, child pod,
+/// or approval token that a concurrent re-sign, extend, amend, or delegated grant wrote
+/// (the Postgres store does the same in SQL).
 fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
     let mut merged = grant.clone();
     if let Some(stored) = g.grants.get(&grant.id) {
@@ -146,30 +194,28 @@ fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
             }
         }
         merged.serials = serials;
-
-        for array_key in ["child_pods", "child_serials", "approval_tokens"] {
-            if let Some(stored_items) = stored
-                .metadata
-                .get(array_key)
-                .and_then(serde_json::Value::as_array)
-            {
-                if let Some(obj) = merged.metadata.as_object_mut() {
-                    let mut combined = stored_items.clone();
-                    if let Some(new_items) =
-                        obj.get(array_key).and_then(serde_json::Value::as_array)
-                    {
-                        for item in new_items {
-                            if !combined.contains(item) {
-                                combined.push(item.clone());
-                            }
-                        }
-                    }
-                    obj.insert(array_key.to_owned(), serde_json::Value::Array(combined));
-                }
-            }
-        }
+        merged.expires_at = stored.expires_at.max(grant.expires_at);
+        merged.metadata = merge_grant_metadata(&stored.metadata, &grant.metadata);
     }
     merged
+}
+
+/// Append-only re-sign update: preserves `nodes`, `expires_at`, `principal`, `key_fingerprint`,
+/// and `state` from the stored row while merging `serials`, `metadata`, and `updated_at` (F-10).
+fn with_resign_append(g: &Inner, grant: &GrantRecord) -> GrantRecord {
+    if let Some(stored) = g.grants.get(&grant.id) {
+        let mut merged = stored.clone();
+        for s in &grant.serials {
+            if !merged.serials.contains(s) {
+                merged.serials.push(*s);
+            }
+        }
+        merged.metadata = merge_grant_metadata(&stored.metadata, &grant.metadata);
+        merged.updated_at = stored.updated_at.max(grant.updated_at);
+        merged
+    } else {
+        grant.clone()
+    }
 }
 
 /// Applies a [`GrantChange`] to `g`. The caller restores `g` when this returns an error.
@@ -185,10 +231,27 @@ fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerE
             }
         }
         GrantWrite::Update => check_update_allowed(g, grant)?,
+        GrantWrite::AppendResign => match g.grants.get(&grant.id) {
+            None => {
+                return Err(BrokerError::Store(format!(
+                    "grant '{}' not found",
+                    grant.id
+                )));
+            }
+            Some(stored) if stored.state != GrantState::Active => {
+                return Err(BrokerError::GrantConflict(format!(
+                    "grant '{}' is {} and cannot be updated",
+                    grant.id,
+                    stored.state.as_str()
+                )));
+            }
+            Some(_) => {}
+        },
     }
     let merged = match change.write {
         GrantWrite::Insert => grant.clone(),
         GrantWrite::Update => with_stored_serials(g, grant),
+        GrantWrite::AppendResign => with_resign_append(g, grant),
     };
     g.grants.insert(grant.id.clone(), merged);
     if let Some(ref event) = change.event {

@@ -1167,6 +1167,12 @@ where
                         if *sweep_rx.borrow() {
                             break;
                         }
+                        let _ = sweep_svc
+                            .resign_expiring_ssh_grants(std::time::Duration::from_secs(10 * 60))
+                            .await;
+                        if *sweep_rx.borrow() {
+                            break;
+                        }
                         tick_count = tick_count.wrapping_add(1);
                         if tick_count % REVOCATION_PRUNE_EVERY_TICKS == 0 {
                             let _ = sweep_svc.prune_expired_revocations().await;

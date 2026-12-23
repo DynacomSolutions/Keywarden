@@ -40,54 +40,94 @@ macro_rules! revocation_order_lock_cte {
 /// concurrent grant updates (`$8::jsonb` is the incoming metadata).
 macro_rules! merge_grant_metadata_sql {
     () => {
-        "CASE WHEN jsonb_typeof($8::jsonb) = 'object' THEN ($8::jsonb \
-           || CASE \
-                WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                  AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
-                THEN jsonb_build_object('child_pods', COALESCE( \
-                  (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                    SELECT elem, min(ord) AS first_ord FROM ( \
-                      SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
-                      UNION ALL \
-                      SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
-                    ) u GROUP BY elem \
-                  ) d), '[]'::jsonb)) \
-                WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                  AND NOT jsonb_exists($8::jsonb, 'child_pods') \
-                THEN jsonb_build_object('child_pods', metadata->'child_pods') \
-                ELSE '{}'::jsonb END \
-           || CASE \
-                WHEN jsonb_typeof(metadata->'child_serials') = 'array' \
-                  AND jsonb_typeof($8::jsonb->'child_serials') = 'array' \
-                THEN jsonb_build_object('child_serials', COALESCE( \
-                  (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                    SELECT elem, min(ord) AS first_ord FROM ( \
-                      SELECT elem, ord FROM jsonb_array_elements(metadata->'child_serials') WITH ORDINALITY AS a(elem, ord) \
-                      UNION ALL \
-                      SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_serials') WITH ORDINALITY AS b(elem, ord) \
-                    ) u GROUP BY elem \
-                  ) d), '[]'::jsonb)) \
-                WHEN jsonb_typeof(metadata->'child_serials') = 'array' \
-                  AND NOT jsonb_exists($8::jsonb, 'child_serials') \
-                THEN jsonb_build_object('child_serials', metadata->'child_serials') \
-                ELSE '{}'::jsonb END \
-           || CASE \
-                WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
-                  AND jsonb_typeof($8::jsonb->'approval_tokens') = 'array' \
-                THEN jsonb_build_object('approval_tokens', COALESCE( \
-                  (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                    SELECT elem, min(ord) AS first_ord FROM ( \
-                      SELECT elem, ord FROM jsonb_array_elements(metadata->'approval_tokens') WITH ORDINALITY AS a(elem, ord) \
-                      UNION ALL \
-                      SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'approval_tokens') WITH ORDINALITY AS b(elem, ord) \
-                    ) u GROUP BY elem \
-                  ) d), '[]'::jsonb)) \
-                WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
-                  AND NOT jsonb_exists($8::jsonb, 'approval_tokens') \
-                THEN jsonb_build_object('approval_tokens', metadata->'approval_tokens') \
-                ELSE '{}'::jsonb END \
-         ) ELSE $8::jsonb END"
+        merge_grant_metadata_sql!("$8")
     };
+    ($param:literal) => {
+        concat!(
+            "CASE WHEN jsonb_typeof(", $param, "::jsonb) = 'object' THEN (",
+            "CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END || ",
+            $param, "::jsonb",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'child_pods') = 'array' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'child_pods') = 'array' ",
+            "     THEN jsonb_build_object('child_pods', COALESCE( ",
+            "       (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( ",
+            "         SELECT elem, min(ord) AS first_ord FROM ( ",
+            "           SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) ",
+            "           UNION ALL ",
+            "           SELECT elem, ord + 1000000 FROM jsonb_array_elements(", $param, "::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) ",
+            "         ) u GROUP BY elem ",
+            "       ) d), '[]'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'child_pods') = 'array' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'child_pods') ",
+            "     THEN jsonb_build_object('child_pods', metadata->'child_pods') ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'child_serials') = 'array' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'child_serials') = 'array' ",
+            "     THEN jsonb_build_object('child_serials', COALESCE( ",
+            "       (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( ",
+            "         SELECT elem, min(ord) AS first_ord FROM ( ",
+            "           SELECT elem, ord FROM jsonb_array_elements(metadata->'child_serials') WITH ORDINALITY AS a(elem, ord) ",
+            "           UNION ALL ",
+            "           SELECT elem, ord + 1000000 FROM jsonb_array_elements(", $param, "::jsonb->'child_serials') WITH ORDINALITY AS b(elem, ord) ",
+            "         ) u GROUP BY elem ",
+            "       ) d), '[]'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'child_serials') = 'array' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'child_serials') ",
+            "     THEN jsonb_build_object('child_serials', metadata->'child_serials') ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'approval_tokens') = 'array' ",
+            "     THEN jsonb_build_object('approval_tokens', COALESCE( ",
+            "       (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( ",
+            "         SELECT elem, min(ord) AS first_ord FROM ( ",
+            "           SELECT elem, ord FROM jsonb_array_elements(metadata->'approval_tokens') WITH ORDINALITY AS a(elem, ord) ",
+            "           UNION ALL ",
+            "           SELECT elem, ord + 1000000 FROM jsonb_array_elements(", $param, "::jsonb->'approval_tokens') WITH ORDINALITY AS b(elem, ord) ",
+            "         ) u GROUP BY elem ",
+            "       ) d), '[]'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'approval_tokens') ",
+            "     THEN jsonb_build_object('approval_tokens', metadata->'approval_tokens') ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'cert_expires_at') = 'number' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'cert_expires_at') = 'number' ",
+            "     THEN jsonb_build_object('cert_expires_at', GREATEST((metadata->>'cert_expires_at')::bigint, (", $param, "::jsonb->>'cert_expires_at')::bigint)) ",
+            "     ELSE '{}'::jsonb END ",
+            ") ELSE ", $param, "::jsonb END"
+        )
+    };
+}
+
+/// Classifies a central nonce spend conflict (F-15).
+///
+/// On a retry after a transient database error (`is_retry == true`), an existing row whose
+/// `grant_id` matches this attempt's `expected_grant_id` proves our earlier attempt committed
+/// before the connection dropped and returns [`SpendOutcome::Spent`]. Any conflict with a
+/// different `grant_id` or on a first attempt returns [`SpendOutcome::AlreadySpent`].
+pub(crate) fn classify_spend_conflict(
+    inserted: bool,
+    prior_grant_id: Option<&str>,
+    cancelled: bool,
+    expected_grant_id: &str,
+    is_retry: bool,
+) -> SpendOutcome {
+    if inserted {
+        return SpendOutcome::Spent;
+    }
+    if cancelled {
+        return SpendOutcome::Cancelled;
+    }
+    if let Some(existing_gid) = prior_grant_id {
+        if is_retry && existing_gid == expected_grant_id {
+            return SpendOutcome::Spent;
+        }
+        return SpendOutcome::AlreadySpent;
+    }
+    SpendOutcome::AlreadySpent
 }
 use crate::store::{
     AuditRecord, GrantChange, GrantEvent, GrantKind, GrantRecord, GrantState, GrantWrite,
@@ -371,10 +411,19 @@ impl PostgresStore {
         F: FnMut(Arc<Client>) -> Fut,
         Fut: std::future::Future<Output = Result<T, BrokerError>>,
     {
+        self.run_with_retry_attempt(|client, _attempt| f(client))
+            .await
+    }
+
+    async fn run_with_retry_attempt<T, F, Fut>(&self, mut f: F) -> Result<T, BrokerError>
+    where
+        F: FnMut(Arc<Client>, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BrokerError>>,
+    {
         let attempts = self.cfg.max_retries.max(1);
         for attempt in 1..=attempts {
             let client = self.get_client().await?;
-            let outcome = match tokio::time::timeout(QUERY_TIMEOUT, f(client)).await {
+            let outcome = match tokio::time::timeout(QUERY_TIMEOUT, f(client, attempt)).await {
                 Ok(res) => res,
                 Err(_) => Err(BrokerError::StoreUnavailable(
                     "postgres query timed out".to_owned(),
@@ -410,38 +459,64 @@ impl PostgresStore {
     ) -> Result<SpendOutcome, BrokerError> {
         // Single atomic statement on the pooled client: insert unless cancelled,
         // and report what was already there, so no per-call connection is needed.
+        // On a retry after a transient connection drop (attempt > 1), compare the
+        // stored grant_id against this attempt's grant_id so an already-committed
+        // insert is treated as Spent rather than AlreadySpent (F-15).
         let sql = format!(
             "WITH cancelled AS (SELECT 1 FROM approval_cancel WHERE jti = $1), \
-             prior AS (SELECT 1 FROM {table} WHERE jti = $1), \
+             prior AS (SELECT grant_id FROM {table} WHERE jti = $1), \
              ins AS ( \
                INSERT INTO {table} (jti, grant_id, spent_at) \
                SELECT $1, $2, $3 \
                WHERE NOT EXISTS (SELECT 1 FROM cancelled) \
                ON CONFLICT (jti) DO NOTHING RETURNING 1) \
              SELECT (SELECT count(*) FROM ins) AS inserted, \
-                    EXISTS (SELECT 1 FROM prior) AS prior, \
+                    (SELECT grant_id FROM prior LIMIT 1) AS prior_grant_id, \
                     EXISTS (SELECT 1 FROM cancelled) AS cancelled"
         );
-        self.run_with_retry(|client| {
+        let lookup_sql = format!("SELECT grant_id FROM {table} WHERE jti = $1");
+        self.run_with_retry_attempt(|client, attempt| {
             let sql = sql.clone();
+            let lookup_sql = lookup_sql.clone();
             async move {
                 let row = client
                     .query_one(&sql, &[&jti, &grant_id, &at])
                     .await
                     .map_err(|e| self.classify_pg_error(e))?;
                 let inserted: i64 = row.get("inserted");
-                let prior: bool = row.get("prior");
+                let prior_grant_id: Option<String> = row.get("prior_grant_id");
                 let cancelled: bool = row.get("cancelled");
-                Ok(if inserted > 0 {
-                    SpendOutcome::Spent
-                } else if prior {
-                    SpendOutcome::AlreadySpent
-                } else if cancelled {
-                    SpendOutcome::Cancelled
-                } else {
-                    // Lost a concurrent insert race on the same jti.
-                    SpendOutcome::AlreadySpent
-                })
+                let is_retry = attempt > 1;
+                if inserted > 0 {
+                    return Ok(SpendOutcome::Spent);
+                }
+                if let Some(ref existing_gid) = prior_grant_id {
+                    return Ok(classify_spend_conflict(
+                        false,
+                        Some(existing_gid.as_str()),
+                        cancelled,
+                        grant_id,
+                        is_retry,
+                    ));
+                }
+                if cancelled {
+                    return Ok(SpendOutcome::Cancelled);
+                }
+                if is_retry {
+                    let existing = client
+                        .query_opt(&lookup_sql, &[&jti])
+                        .await
+                        .map_err(|e| self.classify_pg_error(e))?
+                        .map(|r| r.get::<_, String>("grant_id"));
+                    return Ok(classify_spend_conflict(
+                        false,
+                        existing.as_deref(),
+                        false,
+                        grant_id,
+                        true,
+                    ));
+                }
+                Ok(SpendOutcome::AlreadySpent)
             }
         })
         .await
@@ -584,7 +659,7 @@ impl Store for PostgresStore {
         grant_id: &str,
         at: OffsetDateTime,
     ) -> Result<SpendOutcome, BrokerError> {
-        self.run_with_retry(|client| async move {
+        self.run_with_retry_attempt(|client, attempt| async move {
             // The upsert locks the scope row and returns its latest committed value,
             // even if a denial committed after the snapshot of this statement.
             let row = client
@@ -617,16 +692,26 @@ impl Store for PostgresStore {
             if row.get("spent") {
                 return Ok(SpendOutcome::Spent);
             }
+            let is_retry = attempt > 1;
+            let prior = client
+                .query_opt(
+                    "SELECT grant_id FROM approval_spent WHERE jti = $1",
+                    &[&jti],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?
+                .map(|r| r.get::<_, String>("grant_id"));
+            if prior.is_some() {
+                return Ok(classify_spend_conflict(
+                    false,
+                    prior.as_deref(),
+                    false,
+                    grant_id,
+                    is_retry,
+                ));
+            }
             if row.get::<_, bool>("cancelled") {
-                // A spend that held the scope lock can commit after our statement
-                // took its snapshot. Use a fresh snapshot to detect that spent nonce.
-                let prior = client
-                    .query_opt("SELECT 1 FROM approval_spent WHERE jti = $1", &[&jti])
-                    .await
-                    .map_err(|e| self.classify_pg_error(e))?;
-                if prior.is_none() {
-                    return Ok(SpendOutcome::Cancelled);
-                }
+                return Ok(SpendOutcome::Cancelled);
             }
             Ok(SpendOutcome::AlreadySpent)
         })
@@ -1273,12 +1358,12 @@ impl Store for PostgresStore {
                 sql.push_str(concat!(
                     "UPDATE \"grant\" \
                      SET principal = $2, key_fingerprint = $3, nodes = $4, \
-                         expires_at = $5, state = $6, \
+                         expires_at = GREATEST(expires_at, $5), state = $6, \
                          serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
                              WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
                          metadata = ",
-                    merge_grant_metadata_sql!(),
-                    ", updated_at = $9 \
+                    merge_grant_metadata_sql!("$8"),
+                    ", updated_at = GREATEST(updated_at, $9) \
                      WHERE id = $1 AND (state = 'active' OR $6 = 'revoked') \
                      RETURNING 1"
                 ));
@@ -1289,6 +1374,24 @@ impl Store for PostgresStore {
                     &grant.nodes,
                     &grant.expires_at,
                     &state,
+                    &serials,
+                    &grant.metadata,
+                    &grant.updated_at,
+                ]);
+            }
+            GrantWrite::AppendResign => {
+                sql.push_str(concat!(
+                    "UPDATE \"grant\" \
+                     SET serials = ARRAY(SELECT x FROM unnest(serials || $2::bigint[]) \
+                             WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
+                         metadata = ",
+                    merge_grant_metadata_sql!("$3"),
+                    ", updated_at = GREATEST(updated_at, $4) \
+                     WHERE id = $1 AND state = 'active' \
+                     RETURNING 1"
+                ));
+                params.extend_from_slice(&[
+                    &grant.id,
                     &serials,
                     &grant.metadata,
                     &grant.updated_at,
@@ -1914,5 +2017,46 @@ mod tests {
         let after = store.get_client().await.expect("client after migrate");
         assert_eq!(show(&after, "lock_timeout").await, want_lock);
         assert_eq!(show(&after, "statement_timeout").await, want_stmt);
+    }
+
+    #[test]
+    fn f15_classify_spend_conflict_checks_grant_id_and_retry() {
+        // Inserted row is always Spent.
+        assert_eq!(
+            classify_spend_conflict(true, None, false, "grt-1", false),
+            SpendOutcome::Spent
+        );
+
+        // First attempt conflict is always AlreadySpent (or Cancelled), even if grant_id matches.
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-1"), false, "grt-1", false),
+            SpendOutcome::AlreadySpent
+        );
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-1"), true, "grt-1", false),
+            SpendOutcome::Cancelled
+        );
+
+        // Retry after post-commit connection drop: matching grant_id is idempotent Spent.
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-1"), false, "grt-1", true),
+            SpendOutcome::Spent
+        );
+
+        // Retry with a different stored grant_id must still reject as AlreadySpent.
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-other"), false, "grt-1", true),
+            SpendOutcome::AlreadySpent
+        );
+        assert_eq!(
+            classify_spend_conflict(false, None, false, "grt-1", true),
+            SpendOutcome::AlreadySpent
+        );
+
+        // Cancelled nonce stays Cancelled even on retry with matching grant_id.
+        assert_eq!(
+            classify_spend_conflict(false, Some("grt-1"), true, "grt-1", true),
+            SpendOutcome::Cancelled
+        );
     }
 }

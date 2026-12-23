@@ -1373,7 +1373,7 @@ impl Store for HangingStore {
     }
     async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
         self.gate().await;
-        if change.write == GrantWrite::Update {
+        if matches!(change.write, GrantWrite::Update | GrantWrite::AppendResign) {
             self.race_revoke(&change.grant).await;
         }
         self.inner.write_grant_change(change).await
@@ -4176,5 +4176,323 @@ async fn owner_revoke_audit_budget_stays_bounded_under_hanging_store_for_many_gr
     assert!(
         prom.contains("keywarden_audit_write_failures_total{op=\"audit\"} 25\n"),
         "all 25 audit fallbacks must be accounted in metrics:\n{prom}"
+    );
+}
+
+#[tokio::test]
+async fn f06_revoke_notifies_signer_and_allows_immediate_reapproval() {
+    let fx = Fixture::new().await;
+    let pod = "88888888-8888-8888-8888-888888888881";
+    let sess = "sess-f06-reapprove";
+    let first = fx.issue(pod, sess, "jti-f06-first-0123456789abcdef").await;
+
+    // Revoke the grant through the broker (which notifies the signer).
+    fx.service
+        .revoke(peer_for(pod), revoke_req(Some(sess), None, None))
+        .await
+        .expect("revoke");
+
+    // Re-sign without a fresh token must fail.
+    let resign_err = fx
+        .service
+        .request_ssh(
+            peer_for(pod),
+            SshAccessRequest {
+                request_id: None,
+                session: sess.to_owned(),
+                user: keywarden_token::derive_principal(pod),
+                thread: "thread".to_owned(),
+                principal: keywarden_token::derive_principal(pod),
+                public_key: fx.user_key.clone(),
+                nodes: vec!["node-a".to_owned()],
+                minutes: Some(20),
+                token: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("re-sign after revoke must fail");
+    assert_eq!(resign_err.code(), "grant_error");
+
+    // A fresh owner approval for the SAME (pod, session) must succeed immediately.
+    let second = fx.issue(pod, sess, "jti-f06-second-0123456789abcde").await;
+    assert_ne!(second.grant_id, first.grant_id);
+    assert_ne!(second.sign.serial, first.sign.serial);
+}
+
+#[tokio::test]
+async fn f07_extend_caps_cert_ttl_auto_resigns_and_lists_grant_expiries() {
+    let fx = Fixture::new().await;
+    let pod = "88888888-8888-8888-8888-888888888882";
+    let sess = "sess-f07-cap";
+    let now = OffsetDateTime::now_utc();
+    let tok_init = make_token(
+        &fx.signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        fx.deployment_id,
+        TokenKind::Ssh,
+        pod,
+        sess,
+        vec!["node-a".to_owned()],
+        60,
+        "jti-f07-init-0123456789abcdef0",
+        now,
+    );
+    let init = fx
+        .service
+        .request_ssh(
+            peer_for(pod),
+            SshAccessRequest {
+                request_id: None,
+                session: sess.to_owned(),
+                user: keywarden_token::derive_principal(pod),
+                thread: "thr-f07".to_owned(),
+                principal: keywarden_token::derive_principal(pod),
+                public_key: fx.user_key.clone(),
+                nodes: vec!["node-a".to_owned()],
+                minutes: Some(60),
+                token: Some(tok_init),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("initial 60m sign");
+
+    // Extend by another 60m (120m total grant window). Per-cert TTL must remain <= 60m.
+    let tok_ext = make_token(
+        &fx.signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        fx.deployment_id,
+        TokenKind::SshExtend,
+        pod,
+        sess,
+        vec!["node-a".to_owned()],
+        60,
+        "jti-f07-ext-0123456789abcdef01",
+        now,
+    );
+    let ext = fx
+        .service
+        .request_ssh(
+            peer_for(pod),
+            SshAccessRequest {
+                request_id: None,
+                session: sess.to_owned(),
+                user: keywarden_token::derive_principal(pod),
+                thread: "thr-f07".to_owned(),
+                principal: keywarden_token::derive_principal(pod),
+                public_key: fx.user_key.clone(),
+                nodes: vec!["node-a".to_owned()],
+                minutes: Some(60),
+                token: Some(tok_ext),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("extend sign");
+    assert_eq!(ext.grant_id, init.grant_id);
+    assert!(
+        ext.sign.valid_before <= ext.sign.valid_after + 3600,
+        "per-cert TTL must be capped at 60m: valid_after={}, valid_before={}",
+        ext.sign.valid_after,
+        ext.sign.valid_before
+    );
+    assert!(
+        ext.sign.grant_expires_at.unwrap_or(0) >= ext.sign.valid_after + 7100,
+        "grant window must extend to ~120m: {:?}",
+        ext.sign.grant_expires_at
+    );
+
+    // list_grant_expiries reports the active cert expiry for node-a.
+    let expiries = fx
+        .service
+        .list_grant_expiries("node-a")
+        .await
+        .expect("list_grant_expiries");
+    assert_eq!(expiries.len(), 1);
+    assert_eq!(expiries[0].pod, pod);
+    assert_eq!(expiries[0].session, sess);
+    assert_eq!(expiries[0].expires_at, ext.sign.valid_before);
+    assert_eq!(expiries[0].serial, Some(ext.sign.serial));
+
+    // Auto re-sign with a 70-minute lead time picks up the 60m cert inside the 120m window.
+    let resigned = fx
+        .service
+        .resign_expiring_ssh_grants(StdDuration::from_secs(70 * 60))
+        .await
+        .expect("resign_expiring_ssh_grants");
+    assert_eq!(resigned, 1);
+
+    let stored = fx
+        .store
+        .get_grant(&init.grant_id)
+        .await
+        .expect("get grant")
+        .expect("grant present");
+    assert_eq!(
+        stored.serials.len(),
+        3,
+        "init + extend + auto_resign serials"
+    );
+}
+
+#[tokio::test]
+async fn f10_concurrent_resigns_preserve_all_serials() {
+    let fx = Fixture::new().await;
+    let pod = "88888888-8888-8888-8888-888888888883";
+    let sess = "sess-f10-race";
+    let init = fx.issue(pod, sess, "jti-f10-init-0123456789abcdef0").await;
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8usize {
+        let svc = Arc::clone(&fx.service);
+        let pub_key = fx.user_key.clone();
+        set.spawn(async move {
+            svc.request_ssh(
+                peer_for(pod),
+                SshAccessRequest {
+                    request_id: None,
+                    session: sess.to_owned(),
+                    user: keywarden_token::derive_principal(pod),
+                    thread: "thr-f10".to_owned(),
+                    principal: keywarden_token::derive_principal(pod),
+                    public_key: pub_key,
+                    nodes: vec!["node-a".to_owned()],
+                    minutes: Some(20),
+                    token: None,
+                    sa_token: None,
+                },
+            )
+            .await
+        });
+    }
+
+    let mut expected_serials = std::collections::BTreeSet::from([init.sign.serial]);
+    while let Some(joined) = set.join_next().await {
+        let resp = joined
+            .expect("task join")
+            .expect("concurrent re-sign succeeds");
+        expected_serials.insert(resp.sign.serial);
+    }
+    assert_eq!(
+        expected_serials.len(),
+        9,
+        "all 8 re-signs must mint unique serials"
+    );
+
+    let stored = fx
+        .store
+        .get_grant(&init.grant_id)
+        .await
+        .expect("get grant")
+        .expect("grant present");
+    let stored_set: std::collections::BTreeSet<u64> = stored.serials.iter().copied().collect();
+    assert_eq!(
+        stored_set, expected_serials,
+        "concurrent re-signs must not lose any serial"
+    );
+}
+
+#[tokio::test]
+async fn f17_malformed_key_id_rejected_before_spending_central_nonce() {
+    let fx = Fixture::new().await;
+    let pod = "88888888-8888-8888-8888-888888888884";
+    let sess = "sess-f17-kid";
+    let tok = make_token(
+        &fx.signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        fx.deployment_id,
+        TokenKind::Ssh,
+        pod,
+        sess,
+        vec!["node-a".to_owned()],
+        20,
+        "jti-f17-broker-0123456789abcde",
+        OffsetDateTime::now_utc(),
+    );
+
+    let err = fx
+        .service
+        .request_ssh(
+            peer_for(pod),
+            SshAccessRequest {
+                request_id: None,
+                session: sess.to_owned(),
+                user: keywarden_token::derive_principal(pod),
+                thread: "bad/thread@id".to_owned(),
+                principal: keywarden_token::derive_principal(pod),
+                public_key: fx.user_key.clone(),
+                nodes: vec!["node-a".to_owned()],
+                minutes: Some(20),
+                token: Some(tok.clone()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("malformed key_id thread must fail");
+    assert_eq!(err.code(), "invalid_request");
+
+    // Retrying the exact same token with a valid thread ID must succeed, proving the
+    // central nonce was NOT spent by the rejected request.
+    let ok = fx
+        .service
+        .request_ssh(
+            peer_for(pod),
+            SshAccessRequest {
+                request_id: None,
+                session: sess.to_owned(),
+                user: keywarden_token::derive_principal(pod),
+                thread: "good-thread-id".to_owned(),
+                principal: keywarden_token::derive_principal(pod),
+                public_key: fx.user_key.clone(),
+                nodes: vec!["node-a".to_owned()],
+                minutes: Some(20),
+                token: Some(tok),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("central nonce must still be unspent after invalid key_id rejection");
+    assert!(ok.sign.key_id.contains("t=good-thread-id"));
+}
+
+#[tokio::test]
+async fn r2_owner_revoke_healthy_store_writes_all_audits_without_short_circuit() {
+    // Healthy store with 4 grants: owner_revoke must write all audit records and report
+    // zero audit_write_failures.
+    let fx = Fixture::new().await;
+    let pod = "88888888-8888-8888-8888-888888888885";
+    for i in 0..4usize {
+        fx.issue(
+            pod,
+            &format!("sess-r2-healthy-{i}"),
+            &format!("jti-r2-healthy-{i}-0123456789abcd"),
+        )
+        .await;
+    }
+
+    let resp = fx
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "ops-healthy-test".to_owned(),
+            grant_id: None,
+            pod: Some(pod.to_owned()),
+            thread_id: None,
+            include_descendants: false,
+            reason: Some("healthy store audit completeness test".to_owned()),
+        })
+        .await
+        .expect("owner_revoke succeeds");
+
+    assert_eq!(resp.revoked_grant_ids.len(), 4);
+    assert!(resp.flushed);
+    assert!(!resp.incomplete);
+    let prom = fx.service.metrics().render_prometheus(None);
+    assert!(
+        !prom.contains("keywarden_audit_write_failures_total{op=\"audit\"}"),
+        "healthy store must not record any audit write failure:\n{prom}"
     );
 }

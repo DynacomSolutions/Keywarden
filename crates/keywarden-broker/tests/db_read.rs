@@ -566,3 +566,22 @@ async fn agent_unix_socket_rpc_db_read_and_query_round_trip() {
     let _ = task.await;
     h.stop().await;
 }
+
+#[tokio::test]
+async fn m3_broker_metrics_includes_db_gate_prometheus_and_handles_unreachable_gate() {
+    let h = DbReadHarness::start(|_| {}).await;
+    let svc = Arc::clone(&h.service);
+    let body = svc.render_metrics().await;
+    assert!(
+        body.contains("keywarden_db_gate_"),
+        "broker /metrics must include keywarden-db-gate Prometheus metrics:\n{body}"
+    );
+    h.stop().await;
+
+    // After stopping db-gate, broker /metrics must still succeed gracefully without panicking.
+    let degraded = svc.render_metrics().await;
+    assert!(
+        degraded.contains("keywarden_"),
+        "broker /metrics must still render broker metrics when db-gate is unreachable"
+    );
+}

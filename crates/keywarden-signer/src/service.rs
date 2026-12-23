@@ -24,7 +24,9 @@ use crate::cert::{
 };
 use crate::error::{ensure, SignerError as E};
 use crate::metrics::SignerMetrics;
-use crate::state::{grant_map_key, GrantRecord, StateStore, DEFAULT_PRUNE_MARGIN_SECONDS};
+use crate::state::{
+    grant_map_key, CachedSignResult, GrantRecord, StateStore, DEFAULT_PRUNE_MARGIN_SECONDS,
+};
 use crate::targets::StaticTargets;
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,9 @@ pub struct SignerConfig {
     pub node_keys: NodeKeyRing,
     pub max_grant_minutes: u32,
     pub max_window_minutes: u32,
+    /// Maximum lifetime of any single issued SSH certificate (defaults to 60 minutes,
+    /// matching `keywarden-node`'s `max_minutes` limit even when `max_window_minutes` is 240).
+    pub max_cert_minutes: u32,
     pub token_clock_skew_seconds: i64,
     pub attestation_max_age_seconds: i64,
     pub attestation_clock_skew_seconds: i64,
@@ -58,6 +63,7 @@ impl SignerConfig {
             node_keys,
             max_grant_minutes: DEFAULT_MAX_GRANT_MINUTES,
             max_window_minutes: DEFAULT_MAX_WINDOW_MINUTES,
+            max_cert_minutes: DEFAULT_MAX_GRANT_MINUTES,
             token_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECONDS,
             attestation_max_age_seconds: DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
             attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
@@ -120,7 +126,25 @@ pub struct SignResponse {
     pub principals: Vec<String>,
     pub valid_after: u64,
     pub valid_before: u64,
+    /// Overall approved grant window expiry (RFC/Unix seconds), which may exceed
+    /// `valid_before` when the per-certificate TTL cap (60m) is shorter than the
+    /// extended grant window (up to 240m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at: Option<u64>,
     pub approved_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeGrantRequest {
+    pub pod: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeGrantResponse {
+    pub removed: usize,
 }
 
 type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -177,6 +201,28 @@ impl SignerService {
 
     pub fn render_metrics(&self) -> String {
         self.metrics.render_prometheus()
+    }
+
+    /// Removes revoked grant record(s) from signer state so they cannot be re-signed
+    /// and subsequent owner re-approvals for the same pod/session start cleanly.
+    pub fn revoke_grant(&self, req: &RevokeGrantRequest) -> Result<RevokeGrantResponse, E> {
+        ensure(!req.pod.is_empty(), E::InvalidRequest("empty pod".into()))?;
+        let removed = self.state.transact(|state| {
+            let removed = if let Some(ref session) = req.session {
+                let key = grant_map_key(&req.pod, session);
+                state
+                    .signed_by_jti
+                    .retain(|_, c| !(c.pod == req.pod && c.session == *session));
+                usize::from(state.grants.remove(&key).is_some())
+            } else {
+                let before = state.grants.len();
+                state.grants.retain(|_, g| g.pod != req.pod);
+                state.signed_by_jti.retain(|_, c| c.pod != req.pod);
+                before - state.grants.len()
+            };
+            Ok(removed)
+        })?;
+        Ok(RevokeGrantResponse { removed })
     }
 
     pub fn sign(&self, req: &SignRequest) -> Result<SignResponse, E> {
@@ -357,14 +403,35 @@ impl SignerService {
         let max_win = Duration::minutes(i64::from(self.cfg.max_window_minutes));
 
         self.state.transact(|state| {
-            ensure(!state.spent_jti.contains_key(&claims.jti), E::DuplicateJti)?;
+            if state.spent_jti.contains_key(&claims.jti) {
+                let now_epoch = u64::try_from(now.unix_timestamp()).unwrap_or(u64::MAX);
+                let grant_active = state.grants.get(&key).is_some_and(|g| {
+                    parse_utc_rfc3339(&g.window_end, "window_end").is_ok_and(|end| now < end)
+                });
+                if grant_active {
+                    if let Some(cached) = state.signed_by_jti.get(&claims.jti) {
+                        let same_binding = cached.pod == req.pod
+                            && cached.session == req.session
+                            && cached.user == req.user
+                            && cached.thread == req.thread
+                            && cached.principal == req.principal
+                            && cached.key_fingerprint == key_fp
+                            && cached.nodes == *req_nodes
+                            && cached.minutes == req.minutes
+                            && cached.request_id == req.request_id;
+                        if same_binding && cached.response.valid_before > now_epoch {
+                            return Ok(cached.response.clone());
+                        }
+                    }
+                }
+                return Err(E::DuplicateJti);
+            }
             let (valid_before, approved) = match claims.kind {
                 TokenKind::Ssh => {
                     ensure(*req_nodes == tok_nodes, nm("nodes != ssh"))?;
-                    if let Some(g) = state.grants.get(&key) {
-                        let old_end = parse_utc_rfc3339(&g.window_end, "window_end")?;
-                        ensure(now >= old_end, E::GrantAlreadyExists)?;
-                    }
+                    // A freshly signed owner approval (new verified jti) cleanly replaces any
+                    // prior grant for this (pod, session), including one that was revoked
+                    // before its old window elapsed (F-06).
                     let end = now + Duration::minutes(i64::from(claims.minutes));
                     ensure(end <= now + max_win, E::WindowCapExceeded)?;
                     (end, tok_nodes.clone())
@@ -453,9 +520,39 @@ impl SignerService {
             };
 
             self.cfg.static_targets.check_token(&approved, &claims)?;
-            let resp = self.issue_cert(req, user_key, &claims.jti, now, valid_before, &approved)?;
+            let resp = self.issue_cert(
+                req,
+                user_key,
+                &claims.jti,
+                now,
+                valid_before,
+                valid_before,
+                &approved,
+            )?;
             let end_str = format_utc_rfc3339(valid_before)?;
+            if claims.kind == TokenKind::Ssh {
+                // Invalidate cached idempotent results from any prior grant for this (pod, session)
+                // while keeping spent_jti intact so older tokens can never be replayed.
+                state
+                    .signed_by_jti
+                    .retain(|_, c| !(c.pod == req.pod && c.session == req.session));
+            }
             state.spent_jti.insert(claims.jti.clone(), now_str.clone());
+            state.signed_by_jti.insert(
+                claims.jti.clone(),
+                CachedSignResult {
+                    pod: req.pod.clone(),
+                    session: req.session.clone(),
+                    user: req.user.clone(),
+                    thread: req.thread.clone(),
+                    principal: req.principal.clone(),
+                    key_fingerprint: key_fp.to_owned(),
+                    nodes: req_nodes.clone(),
+                    minutes: req.minutes,
+                    request_id: req.request_id.clone(),
+                    response: resp.clone(),
+                },
+            );
             if claims.kind == TokenKind::Ssh {
                 state.grants.insert(
                     key,
@@ -555,6 +652,7 @@ impl SignerService {
                 &last_jti,
                 now,
                 valid_before,
+                win_end,
                 &g.approved_nodes,
             )?;
             g.approval_version = version;
@@ -666,6 +764,7 @@ impl SignerService {
                     &last_jti,
                     now,
                     valid_before,
+                    win_end,
                     &g.approved_nodes,
                 )?;
                 g.serials.push(resp.serial);
@@ -805,7 +904,15 @@ impl SignerService {
                 E::NodeSetMismatch("outside approved".into()),
             )?;
             let valid_before = delegated_valid_before(now, win_end, req.minutes)?;
-            let resp = self.issue_cert(req, user_key, &last_jti, now, valid_before, &approved)?;
+            let resp = self.issue_cert(
+                req,
+                user_key,
+                &last_jti,
+                now,
+                valid_before,
+                win_end,
+                &approved,
+            )?;
             state.prune(
                 now,
                 self.cfg.token_clock_skew_seconds,
@@ -816,6 +923,7 @@ impl SignerService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn issue_cert(
         &self,
         req: &SignRequest,
@@ -823,9 +931,18 @@ impl SignerService {
         approval: &str,
         after: OffsetDateTime,
         before: OffsetDateTime,
+        window_end: OffsetDateTime,
         approved: &BTreeSet<String>,
     ) -> Result<SignResponse, E> {
         let bt = |_| E::InvalidRequest("bad time".into());
+        // Cap individual SSH certificate lifetime to `max_cert_minutes` (default 60m,
+        // matching `keywarden-node`'s `max_minutes`) even when the approved grant window
+        // extends up to 240m (F-07 Option a).
+        let before = if self.cfg.max_cert_minutes > 0 {
+            before.min(after + Duration::minutes(i64::from(self.cfg.max_cert_minutes)))
+        } else {
+            before
+        };
         // No certificate for a static target outlives `max_minutes` from now.
         let before = match self.cfg.static_targets.life_cap(approved) {
             Some(cap) => before.min(after + Duration::minutes(i64::from(cap))),
@@ -833,6 +950,7 @@ impl SignerService {
         };
         let a = u64::try_from(after.unix_timestamp()).map_err(bt)?;
         let b = u64::try_from(before.unix_timestamp()).map_err(bt)?;
+        let win_b = u64::try_from(window_end.unix_timestamp()).map_err(bt)?;
         let kid = CertKeyId {
             user: &req.user,
             thread: &req.thread,
@@ -855,6 +973,7 @@ impl SignerService {
             principals: s.principals,
             valid_after: s.valid_after,
             valid_before: s.valid_before,
+            grant_expires_at: Some(win_b),
             approved_nodes: approved.iter().cloned().collect(),
         })
     }

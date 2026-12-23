@@ -744,6 +744,17 @@ where
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Active SSH grant expiry renewal entry returned to a node daemon (F-07 Option a).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGrantExpiry {
+    pub user: String,
+    pub pod: String,
+    pub session: String,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<u64>,
+}
+
 /// Pod identity fields from a shadow tee payload.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1585,7 +1596,24 @@ impl BrokerService {
                 None
             }
         };
-        self.metrics.render_prometheus(signer_text.as_deref())
+        let mut rendered = self.metrics.render_prometheus(signer_text.as_deref());
+        // M3 (WS-E1 carry-over): scrape and append keywarden-db-gate Prometheus metrics
+        // when db-gate is configured, gracefully ignoring errors or timeouts.
+        if let Some(ref db_gate) = self.cfg.db_gate {
+            if let Ok(Ok(db_text)) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), db_gate.metrics()).await
+            {
+                let trimmed = db_text.trim();
+                if !trimmed.is_empty() {
+                    if !rendered.ends_with('\n') {
+                        rendered.push('\n');
+                    }
+                    rendered.push_str(trimmed);
+                    rendered.push('\n');
+                }
+            }
+        }
+        rendered
     }
 
     /// Handles `status` for a caller pod.
@@ -1723,6 +1751,16 @@ impl BrokerService {
                 "nodes must not be empty".to_owned(),
             ));
         }
+        // F-17 (broker side): validate SSH certificate key ID fields before spending
+        // the central approval nonce so malformed fields cannot burn owner approvals.
+        keywarden_signer::validate_request_key_id_fields(
+            &req.user,
+            &req.thread,
+            &peer.pod_uid,
+            &req.session,
+            &req.nodes,
+        )
+        .map_err(|e| BrokerError::InvalidRequest(format!("invalid SSH key ID field: {e}")))?;
         if req.request_id.is_some() && req.token.as_deref().is_none_or(str::is_empty) {
             return Err(BrokerError::InvalidRequest(
                 "a request ID requires its signed SSH approval token".to_owned(),
@@ -1986,12 +2024,20 @@ impl BrokerService {
                 i64::try_from(sign_resp.valid_before).unwrap_or(i64::MAX),
             )
             .unwrap_or(now + Duration::minutes(i64::from(claims.minutes)));
+            // F-07 Option (a): track the overall grant window separately from the
+            // per-certificate TTL cap (60m) so extended grants keep their full window.
+            let grant_expires_at = sign_resp
+                .grant_expires_at
+                .and_then(|ts| {
+                    OffsetDateTime::from_unix_timestamp(i64::try_from(ts).unwrap_or(i64::MAX)).ok()
+                })
+                .unwrap_or(valid_before);
             self.remember_grant(
                 &peer.pod_uid,
                 &grant_id,
                 &req.session,
                 sign_resp.serial,
-                valid_before,
+                grant_expires_at,
                 scoped_meta
                     .as_ref()
                     .map(|m| m.owner_thread_id.as_str())
@@ -2005,6 +2051,8 @@ impl BrokerService {
                         "user": req.user,
                         "thread": req.thread,
                         "jti": claims.jti,
+                        "public_key": req.public_key,
+                        "cert_expires_at": sign_resp.valid_before,
                         "approval_tokens": [raw_token],
                     });
                     if let Some(ref scoped) = scoped_meta {
@@ -2022,7 +2070,7 @@ impl BrokerService {
                         key_fingerprint: Some(key_fp),
                         nodes: sign_resp.approved_nodes.clone(),
                         first_grant_at: valid_after,
-                        expires_at: valid_before,
+                        expires_at: grant_expires_at,
                         state: GrantState::Active,
                         approver: claims.approver.clone(),
                         issuer: claims.iss.clone(),
@@ -2038,8 +2086,11 @@ impl BrokerService {
                         BrokerError::GrantError("grant vanished during update".to_owned())
                     })?;
                     record.nodes = sign_resp.approved_nodes.clone();
-                    record.expires_at = valid_before;
+                    record.expires_at = grant_expires_at;
                     record.serials.push(sign_resp.serial);
+                    if let Some(obj) = record.metadata.as_object_mut() {
+                        obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
+                    }
                     record_approval_token(&mut record.metadata, raw_token);
                     record.updated_at = now;
                     let action = if claims.kind == TokenKind::SshExtend {
@@ -2089,7 +2140,7 @@ impl BrokerService {
                         e,
                         match write {
                             GrantWrite::Insert => "insert_grant",
-                            GrantWrite::Update => "update_grant",
+                            GrantWrite::Update | GrantWrite::AppendResign => "update_grant",
                         },
                     );
                 })?;
@@ -2158,6 +2209,9 @@ impl BrokerService {
                     .as_deref(),
             );
             record.serials.push(sign_resp.serial);
+            if let Some(obj) = record.metadata.as_object_mut() {
+                obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
+            }
             record.updated_at = now;
             let event = NewGrantEvent {
                 grant_id: record.id.clone(),
@@ -2171,7 +2225,7 @@ impl BrokerService {
             };
             self.store
                 .write_grant_change(&GrantChange {
-                    write: GrantWrite::Update,
+                    write: GrantWrite::AppendResign,
                     grant: record.clone(),
                     event: Some(event),
                     audit: None,
@@ -2301,6 +2355,9 @@ impl BrokerService {
                     session: req.session.clone(),
                 },
             )?;
+            if let Some(obj) = parent.metadata.as_object_mut() {
+                obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
+            }
             parent.updated_at = now;
 
             let event = NewGrantEvent {
@@ -2340,7 +2397,7 @@ impl BrokerService {
             if let Err(err) = self
                 .store
                 .write_grant_change(&GrantChange {
-                    write: GrantWrite::Update,
+                    write: GrantWrite::AppendResign,
                     grant: parent.clone(),
                     event: Some(event),
                     audit: Some(audit),
@@ -5052,11 +5109,48 @@ impl BrokerService {
             }
         }
 
-        // B2: When a store lookup failed during a filtered revoke and the target was not found
-        // in local owned grants, return a retryable StoreUnavailable error instead of treating a
-        // delegated-only or empty local result as authoritative.
+        // B2 + PR #44 follow-up: When a store lookup failed during a filtered revoke and
+        // the target was not found in local owned grants, spool any known in-memory delegated
+        // certificate tombstones FIRST so the child pod's certificate is revoked immediately
+        // on local nodes, then return a retryable StoreUnavailable error.
         if let Some(ref store_err) = scope.store_error {
             if filtered && selected_owned.is_empty() {
+                if !selected_delegated.is_empty() {
+                    let mut revoked_serials = BTreeSet::new();
+                    for d in &selected_delegated {
+                        let tombstone_id = format!("grant:{}:{}", d.grant_id, d.serial);
+                        if self.is_delegated_serial_revoked(&d.grant_id, d.serial, now) {
+                            revoked_serials.insert(d.serial);
+                            continue;
+                        }
+                        let item = SpooledRevocation {
+                            tombstone_id,
+                            serial: Some(d.serial),
+                            grant_id: d.grant_id.clone(),
+                            pod: peer.pod_uid.clone(),
+                            session: Some(d.session.clone()),
+                            nodes: req.nodes.clone(),
+                            reason: reason.clone(),
+                            created_at: now,
+                            record_only: true,
+                            grant_ids: Vec::new(),
+                            thread_id: None,
+                        };
+                        self.spool.enqueue_async(item.clone()).await?;
+                        let _ = self.revoke_tx.send(item);
+                        self.mark_delegated_serial_revoked(
+                            &d.grant_id,
+                            d.serial,
+                            d.expires_at,
+                            now,
+                        );
+                        revoked_serials.insert(d.serial);
+                    }
+                    self.forget_delegated_serials(&peer.pod_uid, &revoked_serials);
+                    let depth = self.spool.depth_async().await.unwrap_or(1);
+                    self.metrics.set_revoke_spool_depth(depth);
+                    self.metrics.record_revoke("spooled");
+                }
                 return Err(BrokerError::StoreUnavailable(format!(
                     "cannot verify grant ownership while store is unavailable: {store_err}"
                 )));
@@ -5198,6 +5292,15 @@ impl BrokerService {
             }
             self.forget_delegated_for_grants(&all_revoked_ids);
             confirmed_revoked_grant_ids.extend(all_revoked_ids);
+
+            // F-06: Best-effort notify keywarden-signer to remove revoked grants from its
+            // state so they cannot be re-signed and re-approval starts cleanly.
+            let mut notified_signer = BTreeSet::new();
+            for g in &selected_owned {
+                if notified_signer.insert((g.owner_pod.clone(), g.session.clone())) {
+                    let _ = self.signer.revoke(&g.owner_pod, Some(&g.session)).await;
+                }
+            }
         }
 
         // H5: Process delegated certificates independently of `selected_owned` so a pod holding
@@ -5602,6 +5705,19 @@ impl BrokerService {
         }
         self.forget_delegated_for_grants(&all_revoked_ids);
 
+        // F-06: Best-effort notify keywarden-signer to clear revoked grants from signer state.
+        let mut notified_signer = BTreeSet::new();
+        for g in matched.values() {
+            if notified_signer.insert((g.pod.clone(), g.session.clone())) {
+                let _ = self.signer.revoke(&g.pod, Some(&g.session)).await;
+            }
+        }
+        for g in &local_targets {
+            if notified_signer.insert((g.owner_pod.clone(), g.session.clone())) {
+                let _ = self.signer.revoke(&g.owner_pod, Some(&g.session)).await;
+            }
+        }
+
         let flush = tokio::time::timeout(
             REVOKE_STORE_BUDGET.saturating_sub(budget_start.elapsed()),
             self.spool.flush_to_store(self.store.as_ref()),
@@ -5654,6 +5770,7 @@ impl BrokerService {
             .collect();
 
         let audit_deadline = Instant::now() + OWNER_REVOKE_AUDIT_BUDGET;
+        let store_degraded = !flushed || incomplete;
         let mut store_audit_unhealthy = false;
         for (gid, kind, pod, session) in audit_targets {
             let details = json!({
@@ -5672,15 +5789,21 @@ impl BrokerService {
                 details: details.clone(),
                 created_at: now,
             };
+            // PR #44 follow-up: only enforce the 500 ms total audit budget when the store is
+            // already degraded or after an audit write error/timeout; never drop audit records
+            // while a healthy store is succeeding.
             let remaining = audit_deadline.saturating_duration_since(Instant::now());
-            let event_ok = if store_audit_unhealthy || remaining.is_zero() {
+            let budget_exhausted = store_degraded && remaining.is_zero();
+            let event_timeout = if store_degraded {
+                remaining.min(REVOKE_LOOKUP_TIMEOUT)
+            } else {
+                REVOKE_LOOKUP_TIMEOUT
+            };
+            let event_ok = if store_audit_unhealthy || budget_exhausted {
                 false
             } else {
-                match tokio::time::timeout(
-                    remaining.min(REVOKE_LOOKUP_TIMEOUT),
-                    self.store.append_grant_event(&event),
-                )
-                .await
+                match tokio::time::timeout(event_timeout, self.store.append_grant_event(&event))
+                    .await
                 {
                     Ok(Ok(_)) => true,
                     Ok(Err(BrokerError::StoreUnavailable(_))) | Err(_) => {
@@ -5705,15 +5828,16 @@ impl BrokerService {
                 created_at: now,
             };
             let remaining = audit_deadline.saturating_duration_since(Instant::now());
-            let audit_ok = if store_audit_unhealthy || remaining.is_zero() {
+            let budget_exhausted = store_degraded && remaining.is_zero();
+            let audit_timeout = if store_degraded {
+                remaining.min(REVOKE_LOOKUP_TIMEOUT)
+            } else {
+                REVOKE_LOOKUP_TIMEOUT
+            };
+            let audit_ok = if store_audit_unhealthy || budget_exhausted {
                 false
             } else {
-                match tokio::time::timeout(
-                    remaining.min(REVOKE_LOOKUP_TIMEOUT),
-                    self.store.append_audit(&audit),
-                )
-                .await
-                {
+                match tokio::time::timeout(audit_timeout, self.store.append_audit(&audit)).await {
                     Ok(Ok(_)) => true,
                     Ok(Err(_)) | Err(_) => {
                         store_audit_unhealthy = true;
@@ -6237,6 +6361,285 @@ impl BrokerService {
             incomplete,
             next_spool_cursor,
         })
+    }
+
+    /// Automatically re-signs active SSH grants whose current certificate is approaching
+    /// expiry while the overall approved grant window remains active (F-07 Option a).
+    pub async fn resign_expiring_ssh_grants(
+        &self,
+        lead_time: std::time::Duration,
+    ) -> Result<usize, BrokerError> {
+        let now = self.now();
+        let grants = self.store.list_active_grants(now).await.inspect_err(|_| {
+            self.metrics.record_store_error("list_active_grants");
+        })?;
+        let lead_secs = i64::try_from(lead_time.as_secs()).unwrap_or(i64::MAX);
+        let renew_cutoff = u64::try_from((now + Duration::seconds(lead_secs)).unix_timestamp())
+            .unwrap_or(u64::MAX);
+        let mut resigned = 0usize;
+
+        for mut g in grants {
+            if g.kind != GrantKind::Ssh || g.state != GrantState::Active || g.expires_at <= now {
+                continue;
+            }
+            let grant_expires_epoch = u64::try_from(g.expires_at.unix_timestamp()).unwrap_or(0);
+            let Some(cert_expires_at) = g
+                .metadata
+                .get("cert_expires_at")
+                .and_then(serde_json::Value::as_u64)
+            else {
+                continue;
+            };
+            if cert_expires_at >= grant_expires_epoch || cert_expires_at > renew_cutoff {
+                continue;
+            }
+            let Some(public_key) = g
+                .metadata
+                .get("public_key")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if self
+                .has_pending_revoke(&g.pod, &g.session, Some(&g.id))
+                .await
+                .unwrap_or(true)
+            {
+                continue;
+            }
+
+            let attested_nodes: Vec<String> = g
+                .nodes
+                .iter()
+                .filter(|n| !self.cfg.static_targets.contains(n))
+                .cloned()
+                .collect();
+            let loaded = match self.load_attestations(&attested_nodes, now).await {
+                Ok(l) => l,
+                Err(_) => {
+                    self.metrics.record_store_error("get_node_attestation");
+                    continue;
+                }
+            };
+            let mut att_tokens = Vec::with_capacity(attested_nodes.len());
+            let mut all_ready = true;
+            for node in &attested_nodes {
+                let Some(rec) = loaded.get(node).and_then(Option::as_ref) else {
+                    all_ready = false;
+                    break;
+                };
+                if !attestation_ready(rec, now) {
+                    all_ready = false;
+                    break;
+                }
+                att_tokens.push(rec.token.clone());
+            }
+            if !all_ready {
+                continue;
+            }
+
+            let user = g
+                .metadata
+                .get("user")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| g.approver.clone());
+            let thread = g
+                .metadata
+                .get("thread")
+                .or_else(|| g.metadata.get("owner_thread_id"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto-resign")
+                .to_owned();
+            let principal = g
+                .principal
+                .clone()
+                .unwrap_or_else(|| derive_principal(&g.pod));
+
+            let sign_req = SignRequest {
+                pod: g.pod.clone(),
+                session: g.session.clone(),
+                user,
+                thread,
+                principal,
+                public_key,
+                nodes: g.nodes.clone(),
+                minutes: None,
+                token: None,
+                request_id: None,
+                attestations: att_tokens,
+                delegated_from_pod: None,
+                delegated_from_session: None,
+                delegated_thread_id: None,
+                delegated_ancestor_thread_ids: None,
+                delegated_approval_tokens: None,
+                parent_first_grant_at: None,
+                parent_expires_at: None,
+            };
+            let sign_resp = match self.signer.sign(sign_req).await {
+                Ok(resp) => {
+                    self.metrics.record_signer_call("sign", "ok");
+                    resp
+                }
+                Err(_) => {
+                    self.metrics.record_signer_call("sign", "error");
+                    continue;
+                }
+            };
+
+            g.serials.push(sign_resp.serial);
+            if let Some(obj) = g.metadata.as_object_mut() {
+                obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
+            }
+            g.updated_at = now;
+
+            let event = NewGrantEvent {
+                grant_id: g.id.clone(),
+                event_type: "auto_resign".to_owned(),
+                actor: "broker".to_owned(),
+                details: json!({
+                    "serial": sign_resp.serial,
+                    "valid_before": sign_resp.valid_before,
+                    "grant_expires_at": grant_expires_epoch,
+                    "nodes": g.nodes,
+                }),
+                created_at: now,
+            };
+            let audit = NewAuditRecord {
+                kind: GrantKind::Ssh.as_str().to_owned(),
+                action: "auto_resign".to_owned(),
+                pod: Some(g.pod.clone()),
+                session: Some(g.session.clone()),
+                issuer: Some(g.issuer.clone()),
+                approver: Some(g.approver.clone()),
+                result: "ok".to_owned(),
+                details: json!({
+                    "grant_id": g.id,
+                    "serial": sign_resp.serial,
+                    "valid_before": sign_resp.valid_before,
+                    "grant_expires_at": grant_expires_epoch,
+                }),
+                created_at: now,
+            };
+            if let Err(err) = self
+                .store
+                .write_grant_change(&GrantChange {
+                    write: GrantWrite::AppendResign,
+                    grant: g.clone(),
+                    event: Some(event),
+                    audit: Some(audit),
+                })
+                .await
+            {
+                self.record_grant_write_error(&err, "update_grant");
+                if matches!(err, BrokerError::GrantConflict(_)) {
+                    let _ = self
+                        .store
+                        .record_revocation(&NewRevocation {
+                            tombstone_id: Some(format!("grant:{}:{}", g.id, sign_resp.serial)),
+                            serial: Some(sign_resp.serial),
+                            grant_id: g.id.clone(),
+                            pod: g.pod.clone(),
+                            nodes: g.nodes.clone(),
+                            reason: "grant revoked during auto-resign".to_owned(),
+                            created_at: now,
+                        })
+                        .await;
+                }
+                continue;
+            }
+
+            let owner_thread = g
+                .metadata
+                .get("owner_thread_id")
+                .or_else(|| g.metadata.get("t3_ssh_owner_thread"))
+                .and_then(serde_json::Value::as_str);
+            self.remember_grant(
+                &g.pod,
+                &g.id,
+                &g.session,
+                sign_resp.serial,
+                g.expires_at,
+                owner_thread,
+            );
+            self.metrics
+                .record_grant(GrantKind::Ssh.as_str(), "auto_resign");
+            resigned += 1;
+        }
+
+        Ok(resigned)
+    }
+
+    /// Returns active SSH grant expiry renewal records for `node` so the node daemon
+    /// can renew on-disk session expiry records when certificates are re-signed within
+    /// a multi-hour grant window (F-07 Option a).
+    pub async fn list_grant_expiries(
+        &self,
+        node: &str,
+    ) -> Result<Vec<NodeGrantExpiry>, BrokerError> {
+        let t0 = Instant::now();
+        let node = node.trim();
+        if node.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = self.now();
+        let grants = self.store.list_active_grants(now).await.inspect_err(|_| {
+            self.metrics.record_store_error("list_active_grants");
+        })?;
+        let mut out = Vec::new();
+        for g in grants {
+            if g.kind != GrantKind::Ssh || g.state != GrantState::Active || g.expires_at <= now {
+                continue;
+            }
+            if !g.nodes.iter().any(|n| n == node) {
+                continue;
+            }
+            if self
+                .has_pending_revoke(&g.pod, &g.session, Some(&g.id))
+                .await
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let grant_expires = u64::try_from(g.expires_at.unix_timestamp()).unwrap_or(0);
+            let expires_at = g
+                .metadata
+                .get("cert_expires_at")
+                .and_then(serde_json::Value::as_u64)
+                .map(|c| c.min(grant_expires))
+                .unwrap_or(grant_expires);
+
+            out.push(NodeGrantExpiry {
+                user: g
+                    .principal
+                    .clone()
+                    .unwrap_or_else(|| derive_principal(&g.pod)),
+                pod: g.pod.clone(),
+                session: g.session.clone(),
+                expires_at,
+                serial: g.serials.last().copied(),
+            });
+
+            let mut child_latest: BTreeMap<(String, String), u64> = BTreeMap::new();
+            for cs in extract_child_serials(&g.metadata) {
+                child_latest.insert((cs.pod, cs.session), cs.serial);
+            }
+            for ((pod, session), serial) in child_latest {
+                out.push(NodeGrantExpiry {
+                    user: derive_principal(&pod),
+                    pod,
+                    session,
+                    expires_at,
+                    serial: Some(serial),
+                });
+            }
+        }
+        self.metrics
+            .observe_request("node", "list_grant_expiries", t0.elapsed().as_secs_f64());
+        Ok(out)
     }
 }
 
