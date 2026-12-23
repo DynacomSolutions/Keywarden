@@ -31,17 +31,22 @@ pub use principals::{
     MAX_EXPIRY_SLACK_SECONDS,
 };
 pub use reap::{
-    count_accepted_logins_with_bin, is_accepted_agent_login_line, render_prometheus_metrics,
-    render_prometheus_metrics_with_health, run_reap, run_reap_live, ActiveSession,
-    CommandSessionRuntime, ReapSummary, SessionRuntime, SystemSessionRuntime,
+    count_accepted_logins_with_bin, is_accepted_agent_login_line, parse_sshd_accepted_cert_serial,
+    render_prometheus_metrics, render_prometheus_metrics_with_health, run_reap, run_reap_live,
+    ActiveSession, CommandSessionRuntime, JournalSessionSerialResolver, ReapSummary,
+    SessionRuntime, SessionSerialResolver, SystemSessionRuntime,
+    DEFAULT_TERMINATION_VERIFY_POLL_INTERVAL, DEFAULT_TERMINATION_VERIFY_TIMEOUT,
     LEFTOVER_KILL_GRACE_SECONDS,
 };
 pub use state::{
-    atomic_write, bind_os_session_serial, bump_counter, cleanup_stale_state_tmp_files,
-    cleanup_stale_tmp_files, list_user_records, read_attestation_state, read_counters,
-    read_revocation_state, read_user_record, remove_user_record_if_expired, with_lock,
-    write_attestation_state, write_revocation_state, write_user_record, AttestationState,
-    CounterKind, Counters, LoginSessionRecord, PendingTermination, RevocationState, UserRecord,
+    allocate_and_reserve_uid_locked, atomic_write, bind_os_session_serial, bump_counter,
+    cleanup_stale_state_tmp_files, cleanup_stale_state_tmp_files_older_than,
+    cleanup_stale_tmp_files, cleanup_stale_tmp_files_older_than, list_user_records,
+    read_attestation_state, read_counters, read_revocation_state, read_uid_map, read_user_record,
+    remove_user_record_if_expired, with_lock, write_attestation_state, write_revocation_state,
+    write_uid_map, write_user_record, AttestationState, CounterKind, Counters, LoginSessionRecord,
+    PendingTermination, RevocationState, UidReservation, UserRecord, KEYWARDEN_TMP_PREFIX,
+    STALE_TMP_MIN_AGE, UID_RESERVATION_TTL_SECONDS,
 };
 pub use userdb::{
     UserDbServer, MAX_CONNS, MAX_VARLINK_MESSAGE_BYTES, VARLINK_CONN_LIFETIME, VARLINK_CONN_TIMEOUT,

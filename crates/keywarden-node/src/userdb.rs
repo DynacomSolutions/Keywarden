@@ -8,7 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use listenfd::ListenFd;
 use rustix::event::{poll, PollFd, PollFlags};
@@ -17,8 +17,11 @@ use serde_json::{json, Value};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{allocate_uid_for, is_valid_user, read_passwd_uids, uid_for};
-use crate::state::{list_user_records, read_user_record, UserRecord};
+use crate::identity::{is_valid_user, read_passwd_uids};
+use crate::state::{
+    allocate_and_reserve_uid_locked, list_user_records, read_uid_map, read_user_record, with_lock,
+    UserRecord,
+};
 
 /// Maximum Varlink message size in bytes (64 KiB).
 pub const MAX_VARLINK_MESSAGE_BYTES: usize = 64 * 1024;
@@ -335,14 +338,27 @@ fn handle_get_user_record(params: &Value, cfg: &NodeConfig) -> Value {
         if !is_valid_user(name) {
             return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
         }
-        let stored = read_user_record(cfg, name).ok().flatten();
-        let uid = match stored.as_ref() {
-            Some(rec) => rec.uid,
-            None => {
-                let records = list_user_records(cfg).unwrap_or_default();
-                let host_uids = read_passwd_uids(&cfg.passwd_file);
-                allocate_uid_for(name, cfg, &records, &host_uids)
-                    .unwrap_or_else(|_| uid_for(name, cfg))
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let lock_path = cfg.state_dir.join(".lock");
+        let resolved = with_lock(&lock_path, || {
+            let stored = read_user_record(cfg, name)?;
+            let uid = match stored.as_ref() {
+                Some(rec) => rec.uid,
+                None => {
+                    let records = list_user_records(cfg)?;
+                    let host_uids = read_passwd_uids(&cfg.passwd_file)?;
+                    allocate_and_reserve_uid_locked(cfg, name, now, &records, &host_uids)?
+                }
+            };
+            Ok((uid, stored))
+        });
+        let (uid, stored) = match resolved {
+            Ok(pair) => pair,
+            Err(_) => {
+                return varlink_error("io.systemd.UserDatabase.NoRecordFound", json!({}));
             }
         };
         if let Some(expected_uid) = req_uid {
@@ -358,6 +374,13 @@ fn handle_get_user_record(params: &Value, cfg: &NodeConfig) -> Value {
             for rec in records {
                 if is_valid_user(&rec.user) && rec.uid == uid {
                     return user_record_reply(&rec.user, uid, Some(&rec), cfg);
+                }
+            }
+        }
+        if let Ok(uid_map) = read_uid_map(&cfg.state_dir) {
+            for (user, res) in uid_map {
+                if is_valid_user(&user) && res.uid == uid {
+                    return user_record_reply(&user, uid, None, cfg);
                 }
             }
         }

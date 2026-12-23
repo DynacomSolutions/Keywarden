@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -27,7 +27,10 @@ use crate::config::NodeConfig;
 use crate::error::NodeError;
 use crate::identity::is_valid_user;
 use crate::krl::{rebuild_and_install_krl, KrlRunner, SystemKrlRunner};
-use crate::reap::{ActiveSession, SessionRuntime, SystemSessionRuntime};
+use crate::reap::{
+    ActiveSession, SessionRuntime, SystemSessionRuntime, DEFAULT_TERMINATION_VERIFY_POLL_INTERVAL,
+    DEFAULT_TERMINATION_VERIFY_TIMEOUT,
+};
 use crate::state::{
     bump_counter, cleanup_stale_state_tmp_files, list_user_records, read_attestation_state,
     read_revocation_state, with_lock, write_attestation_state, write_revocation_state,
@@ -528,27 +531,31 @@ fn targeted_session_ids(
 }
 
 /// Attempts to terminate every pending revocation target and verifies via `list_active_sessions`
-/// that no targeted sessions remain. Returns `(remaining_pending, terminated_users, total_ended, errors)`.
+/// (with a short bounded poll window for async systemd-logind scope stops, M2) that no targeted
+/// sessions remain.
+///
+/// Returns `(remaining_pending, cleared_items, terminated_users, total_ended, errors)`.
 fn drain_pending_terminations(
-    cfg: &NodeConfig,
     pending: &BTreeSet<PendingTermination>,
+    user_records_by_name: &BTreeMap<String, UserRecord>,
     session_runtime: &dyn SessionRuntime,
-) -> (BTreeSet<PendingTermination>, Vec<String>, u64, Vec<String>) {
+) -> (
+    BTreeSet<PendingTermination>,
+    Vec<PendingTermination>,
+    Vec<String>,
+    u64,
+    Vec<String>,
+) {
     if pending.is_empty() {
-        return (BTreeSet::new(), Vec::new(), 0, Vec::new());
+        return (BTreeSet::new(), Vec::new(), Vec::new(), 0, Vec::new());
     }
-
-    let user_records_by_name: BTreeMap<String, UserRecord> = list_user_records(cfg)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| (r.user.clone(), r))
-        .collect();
 
     let active_by_user = match session_runtime.list_active_sessions() {
         Ok(map) => map,
         Err(err) => {
             return (
                 pending.clone(),
+                Vec::new(),
                 Vec::new(),
                 0,
                 vec![format!("list_active_sessions failed: {err}")],
@@ -565,7 +572,7 @@ fn drain_pending_terminations(
         if !is_valid_user(&item.user) {
             continue;
         }
-        let targets = targeted_session_ids(item, &active_by_user, &user_records_by_name);
+        let targets = targeted_session_ids(item, &active_by_user, user_records_by_name);
         if targets.is_empty() {
             attempted_ok.push(item.clone());
             continue;
@@ -606,39 +613,64 @@ fn drain_pending_terminations(
         }
     }
 
-    // Re-check active sessions to verify every targeted session actually ended before clearing
-    // its pending entry or advancing the persisted revocation cursor (F-05).
+    // Re-check active sessions (with bounded polling for async logind stops, M2) to verify every
+    // targeted session actually ended before clearing its pending entry or advancing cursor (F-05).
+    let mut cleared_items = Vec::new();
     let mut terminated_users = Vec::new();
     if !attempted_ok.is_empty() {
-        match session_runtime.list_active_sessions() {
-            Ok(after_active) => {
-                for item in attempted_ok {
-                    let remaining_targets =
-                        targeted_session_ids(&item, &after_active, &user_records_by_name);
-                    if remaining_targets.is_empty() {
-                        if !terminated_users.contains(&item.user) {
-                            terminated_users.push(item.user);
+        let deadline = Instant::now() + DEFAULT_TERMINATION_VERIFY_TIMEOUT;
+        let mut remaining_to_verify = attempted_ok;
+        loop {
+            match session_runtime.list_active_sessions() {
+                Ok(after_active) => {
+                    let mut next_remaining = Vec::new();
+                    for item in remaining_to_verify {
+                        let remaining_targets =
+                            targeted_session_ids(&item, &after_active, user_records_by_name);
+                        if remaining_targets.is_empty() {
+                            if !terminated_users.contains(&item.user) {
+                                terminated_users.push(item.user.clone());
+                            }
+                            cleared_items.push(item);
+                        } else {
+                            next_remaining.push((item, remaining_targets));
                         }
-                    } else {
-                        errors.push(format!(
-                            "{}: sessions still active after termination ({})",
-                            item.user,
-                            remaining_targets.join(",")
-                        ));
+                    }
+                    if next_remaining.is_empty() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        for (item, remaining_targets) in next_remaining {
+                            errors.push(format!(
+                                "{}: sessions still active after termination ({})",
+                                item.user,
+                                remaining_targets.join(",")
+                            ));
+                            still_pending.insert(item);
+                        }
+                        break;
+                    }
+                    remaining_to_verify = next_remaining.into_iter().map(|(i, _)| i).collect();
+                    std::thread::sleep(DEFAULT_TERMINATION_VERIFY_POLL_INTERVAL);
+                }
+                Err(err) => {
+                    errors.push(format!("post-termination verification failed: {err}"));
+                    for item in remaining_to_verify {
                         still_pending.insert(item);
                     }
-                }
-            }
-            Err(err) => {
-                errors.push(format!("post-termination verification failed: {err}"));
-                for item in attempted_ok {
-                    still_pending.insert(item);
+                    break;
                 }
             }
         }
     }
 
-    (still_pending, terminated_users, total_ended, errors)
+    (
+        still_pending,
+        cleared_items,
+        terminated_users,
+        total_ended,
+        errors,
+    )
 }
 
 /// Runs one revocation sync cycle using the system clock: fetches tombstones after
@@ -674,9 +706,14 @@ pub fn sync_revocations_once_at(
                 state.last_sync_incomplete = true;
                 // Still retry any already-known pending terminations even if the broker is down.
                 if !state.pending_terminations.is_empty() {
-                    let (remaining, _, total_ended, _) = drain_pending_terminations(
-                        cfg,
+                    let user_records_by_name: BTreeMap<String, UserRecord> = list_user_records(cfg)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| (r.user.clone(), r))
+                        .collect();
+                    let (remaining, _, _, total_ended, _) = drain_pending_terminations(
                         &state.pending_terminations,
+                        &user_records_by_name,
                         session_runtime,
                     );
                     state.pending_terminations = remaining;
@@ -694,9 +731,9 @@ pub fn sync_revocations_once_at(
 
         let mut applied_count = 0usize;
         let mut newly_revoked_serials: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut processed_db_ids: BTreeSet<u64> = BTreeSet::new();
+        let mut spooled_user_only: BTreeSet<String> = BTreeSet::new();
         let mut candidate_cursor = state.last_revocation_id;
-        // Read the user records at most once for each poll.
-        let mut user_records: Option<Vec<UserRecord>> = None;
 
         for entry in entries {
             if entry.id == 0 {
@@ -711,13 +748,12 @@ pub fn sync_revocations_once_at(
                     }
                     _ => None,
                 };
-                let applied_before = applied_count;
                 match entry.serial {
                     Some(serial) => {
                         if state.revoked_serials.insert(serial) {
                             newly_revoked_serials.entry(serial).or_insert(0);
                             applied_count += 1;
-                            if let Some(u) = user.clone() {
+                            if let Some(u) = user {
                                 state.pending_terminations.insert(PendingTermination {
                                     user: u,
                                     serial: Some(serial),
@@ -726,43 +762,26 @@ pub fn sync_revocations_once_at(
                             }
                         }
                     }
-                    None => match user.as_deref() {
-                        // A pod-wide tombstone with no serial: revoke every serial known for this
-                        // user across both `rec.serial` and `rec.login_sessions` (F-08).
+                    None => match user {
                         Some(u) => {
-                            if user_records.is_none() {
-                                user_records = Some(list_user_records(cfg).unwrap_or_default());
-                            }
-                            for rec in user_records.iter().flatten().filter(|r| r.user == u) {
-                                if let Ok(serial) = rec.serial.parse::<u64>() {
-                                    if state.revoked_serials.insert(serial) {
-                                        newly_revoked_serials.entry(serial).or_insert(0);
-                                        applied_count += 1;
-                                    }
-                                }
-                                for ls in &rec.login_sessions {
-                                    if state.revoked_serials.insert(ls.serial) {
-                                        newly_revoked_serials.entry(ls.serial).or_insert(0);
-                                        applied_count += 1;
-                                    }
-                                }
-                            }
-                            if applied_count > applied_before {
-                                state.pending_terminations.insert(PendingTermination {
-                                    user: u.to_owned(),
-                                    serial: None,
-                                    revocation_id: 0,
-                                });
-                            }
+                            spooled_user_only.insert(u);
                         }
                         None => log_spooled_unusable_once(entry.tombstone_id.as_deref()),
                     },
                 }
                 continue;
             }
-            if entry.id <= state.last_revocation_id {
+            // Skip DB revocations already covered by `last_revocation_id` or already applied and
+            // verified terminated while an earlier revocation holds the cursor (M1).
+            if entry.id <= state.last_revocation_id
+                || state.applied_revocation_ids.contains(&entry.id)
+            {
+                if !feed.incomplete {
+                    candidate_cursor = candidate_cursor.max(entry.id);
+                }
                 continue;
             }
+            processed_db_ids.insert(entry.id);
             if !feed.incomplete {
                 candidate_cursor = candidate_cursor.max(entry.id);
             }
@@ -812,71 +831,186 @@ pub fn sync_revocations_once_at(
             applied_count += 1;
         }
 
-        // Link any newly revoked serial to every user record that holds it (either as latest
-        // `rec.serial` or in historical `rec.login_sessions`) so serial-scoped revocations never
-        // miss earlier sessions (F-08).
-        if !newly_revoked_serials.is_empty() {
-            if user_records.is_none() {
-                user_records = Some(list_user_records(cfg).unwrap_or_default());
-            }
-            for rec in user_records.iter().flatten() {
-                if !is_valid_user(&rec.user) {
-                    continue;
-                }
-                let mut matched_serials: BTreeSet<u64> = BTreeSet::new();
-                if let Ok(serial) = rec.serial.parse::<u64>() {
-                    if newly_revoked_serials.contains_key(&serial) {
-                        matched_serials.insert(serial);
+        // Resolve spooled pod-wide user revocations into KRL serials before KRL build.
+        let mut user_records_error: Option<NodeError> = None;
+        if !spooled_user_only.is_empty() {
+            match list_user_records(cfg) {
+                Ok(records) => {
+                    for u in &spooled_user_only {
+                        let before = applied_count;
+                        for rec in records.iter().filter(|r| &r.user == u) {
+                            if let Ok(serial) = rec.serial.parse::<u64>() {
+                                if state.revoked_serials.insert(serial) {
+                                    newly_revoked_serials.entry(serial).or_insert(0);
+                                    applied_count += 1;
+                                }
+                            }
+                            for ls in &rec.login_sessions {
+                                if state.revoked_serials.insert(ls.serial) {
+                                    newly_revoked_serials.entry(ls.serial).or_insert(0);
+                                    applied_count += 1;
+                                }
+                            }
+                        }
+                        if applied_count > before {
+                            state.pending_terminations.insert(PendingTermination {
+                                user: u.clone(),
+                                serial: None,
+                                revocation_id: 0,
+                            });
+                        }
                     }
                 }
-                for ls in &rec.login_sessions {
-                    if newly_revoked_serials.contains_key(&ls.serial) {
-                        matched_serials.insert(ls.serial);
+                Err(err) => {
+                    for u in &spooled_user_only {
+                        state.pending_terminations.insert(PendingTermination {
+                            user: u.clone(),
+                            serial: None,
+                            revocation_id: 0,
+                        });
                     }
-                }
-                for serial in matched_serials {
-                    let rev_id = newly_revoked_serials.get(&serial).copied().unwrap_or(0);
-                    state.pending_terminations.insert(PendingTermination {
-                        user: rec.user.clone(),
-                        serial: Some(serial),
-                        revocation_id: rev_id,
-                    });
+                    user_records_error = Some(err);
                 }
             }
         }
 
+        // Install the KRL FIRST so no new login with a revoked serial can race past it (B1).
+        // If KRL build/validation fails, record the error and mark sync unhealthy, but DO NOT
+        // skip persisting and draining pending terminations on this tick (B4).
+        let mut krl_error: Option<NodeError> = None;
         if applied_count > 0 || !cfg.revoked_keys_file.exists() {
-            rebuild_and_install_krl(cfg, &state.revoked_serials, krl_runner)?;
+            if let Err(err) = rebuild_and_install_krl(cfg, &state.revoked_serials, krl_runner) {
+                krl_error = Some(err);
+            }
+        }
+
+        // AFTER KRL install, read all user records (failing closed on unreadable files, B1) and
+        // compare ALL revoked serials against every user record & login_sessions entry so logins
+        // that raced during KRL build are never missed (B1).
+        let mut user_records_by_name: BTreeMap<String, UserRecord> = BTreeMap::new();
+        let mut user_serial_login_at: BTreeMap<(String, u64), u64> = BTreeMap::new();
+        match list_user_records(cfg) {
+            Ok(records) => {
+                for rec in records {
+                    if !is_valid_user(&rec.user) {
+                        continue;
+                    }
+                    let mut serial_latest_login: BTreeMap<u64, u64> = BTreeMap::new();
+                    if let Ok(serial) = rec.serial.parse::<u64>() {
+                        serial_latest_login
+                            .entry(serial)
+                            .and_modify(|ts| *ts = (*ts).max(rec.last_login))
+                            .or_insert(rec.last_login);
+                    }
+                    for ls in &rec.login_sessions {
+                        serial_latest_login
+                            .entry(ls.serial)
+                            .and_modify(|ts| *ts = (*ts).max(ls.login_at))
+                            .or_insert(ls.login_at);
+                    }
+                    for (serial, latest_login_at) in serial_latest_login {
+                        if !state.revoked_serials.contains(&serial) {
+                            continue;
+                        }
+                        user_serial_login_at.insert((rec.user.clone(), serial), latest_login_at);
+                        let already_cleared = state
+                            .cleared_user_serials
+                            .get(&rec.user)
+                            .and_then(|m| m.get(&serial))
+                            .copied()
+                            .is_some_and(|cleared_at| cleared_at >= latest_login_at);
+                        if !already_cleared {
+                            let rev_id = newly_revoked_serials.get(&serial).copied().unwrap_or(0);
+                            state.pending_terminations.insert(PendingTermination {
+                                user: rec.user.clone(),
+                                serial: Some(serial),
+                                revocation_id: rev_id,
+                            });
+                        }
+                    }
+                    user_records_by_name.insert(rec.user.clone(), rec);
+                }
+            }
+            Err(err) => {
+                if user_records_error.is_none() {
+                    user_records_error = Some(err);
+                }
+            }
         }
 
         // Persist revoked serials and pending terminations BEFORE attempting session termination
-        // so a crash or termination failure never loses pending revocations (F-05).
-        state.last_sync_incomplete = feed.incomplete;
+        // so a crash or termination failure never loses pending revocations (F-05, B4).
+        let sync_degraded = feed.incomplete || krl_error.is_some() || user_records_error.is_some();
+        state.last_sync_incomplete = sync_degraded;
         write_revocation_state(&cfg.state_dir, &state)?;
 
-        let (remaining_pending, terminated_users, total_ended, termination_errors) =
-            drain_pending_terminations(cfg, &state.pending_terminations, session_runtime);
+        let (remaining_pending, cleared_items, terminated_users, total_ended, termination_errors) =
+            drain_pending_terminations(
+                &state.pending_terminations,
+                &user_records_by_name,
+                session_runtime,
+            );
         state.pending_terminations = remaining_pending;
+
+        // Record cleared `(user, serial)` login timestamps so already-terminated serial revocations
+        // are not replayed against newer valid sessions (B1, M1).
+        for item in &cleared_items {
+            if let Some(serial) = item.serial {
+                let cleared_at = user_serial_login_at
+                    .get(&(item.user.clone(), serial))
+                    .copied()
+                    .unwrap_or(now);
+                state
+                    .cleared_user_serials
+                    .entry(item.user.clone())
+                    .or_default()
+                    .entry(serial)
+                    .and_modify(|ts| *ts = (*ts).max(cleared_at))
+                    .or_insert(cleared_at);
+            }
+        }
 
         if total_ended > 0 {
             let _ = bump_counter(&cfg.state_dir, CounterKind::Ended, total_ended);
         }
 
-        // Advance the DB cursor ONLY when the feed was complete (F-11) and NEVER past any
-        // unconfirmed pending termination (F-05).
-        if !feed.incomplete {
-            let min_pending_db_id = state
-                .pending_terminations
-                .iter()
-                .filter(|p| p.revocation_id > 0)
-                .map(|p| p.revocation_id)
-                .min();
+        let pending_db_ids: BTreeSet<u64> = state
+            .pending_terminations
+            .iter()
+            .filter(|p| p.revocation_id > 0)
+            .map(|p| p.revocation_id)
+            .collect();
+
+        // Record DB revocation IDs above `last_revocation_id` that have been applied and confirmed
+        // terminated so they are not replayed while an earlier failed user holds the cursor (M1).
+        if krl_error.is_none() && user_records_error.is_none() {
+            for id in processed_db_ids {
+                if id > state.last_revocation_id && !pending_db_ids.contains(&id) {
+                    state.applied_revocation_ids.insert(id);
+                }
+            }
+            for item in &cleared_items {
+                if item.revocation_id > state.last_revocation_id
+                    && !pending_db_ids.contains(&item.revocation_id)
+                {
+                    state.applied_revocation_ids.insert(item.revocation_id);
+                }
+            }
+        }
+
+        // Advance the DB cursor ONLY when the feed was complete (F-11), KRL succeeded (B4), all
+        // user records were readable (B1), and NEVER past any unconfirmed pending termination (F-05).
+        if !sync_degraded {
+            let min_pending_db_id = pending_db_ids.iter().next().copied();
             state.last_revocation_id = match min_pending_db_id {
                 None => candidate_cursor,
                 Some(min_id) => candidate_cursor
                     .min(min_id.saturating_sub(1))
                     .max(state.last_revocation_id),
             };
+            state
+                .applied_revocation_ids
+                .retain(|&id| id > state.last_revocation_id);
             if state.pending_terminations.is_empty() {
                 state.last_sync_ok_timestamp = now;
             }
@@ -884,6 +1018,12 @@ pub fn sync_revocations_once_at(
 
         write_revocation_state(&cfg.state_dir, &state)?;
 
+        if let Some(err) = krl_error {
+            return Err(err);
+        }
+        if let Some(err) = user_records_error {
+            return Err(err);
+        }
         if !termination_errors.is_empty() {
             return Err(NodeError::Command(format!(
                 "revocation session termination incomplete: {}",
@@ -906,6 +1046,11 @@ pub fn sync_revocations_once_at(
 ///
 /// Evaluates revocation sync health (staleness, `incomplete` broker feed, and pending
 /// terminations) and fails eligibility (`revoked_keys_readable = false`) when unhealthy (F-11).
+///
+/// `NodeAttestation` keeps its exact wire schema (`#[serde(deny_unknown_fields)]` in
+/// `keywarden-signer`) for rolling-upgrade compatibility with existing verifiers (L2); sync
+/// cursor, age, and health details are recorded in `attestation.json`, [`AttestResult`], and
+/// Prometheus textfile metrics.
 pub fn attest_once(
     cfg: &NodeConfig,
     signing_key: &SigningKey,

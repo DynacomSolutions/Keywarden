@@ -6,7 +6,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::process::{
     getuid, kill_process, pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal,
@@ -22,6 +23,13 @@ use crate::state::{
 
 /// Grace period in seconds after expiry before killing leftover processes by PID.
 pub const LEFTOVER_KILL_GRACE_SECONDS: u64 = 60;
+
+/// Default bounded poll window after `loginctl terminate-session`/`terminate-user` to allow
+/// systemd-logind's asynchronous scope stop job to finish (M2).
+pub const DEFAULT_TERMINATION_VERIFY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Poll interval while waiting for systemd-logind to clear a terminating session (M2).
+pub const DEFAULT_TERMINATION_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(75);
 
 /// Summary returned by a single `reap` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,18 +71,154 @@ pub trait SessionRuntime {
     fn count_accepted_logins(&self, cfg: &NodeConfig) -> Result<u64, NodeError>;
 }
 
+/// Resolves the SSH certificate serial linked to an active OS login session (B2, F-08).
+///
+/// Implementations MUST NOT trust unprivileged user process environment variables (M3).
+pub trait SessionSerialResolver: std::fmt::Debug + Send + Sync {
+    /// Resolves the certificate serial for `session_id` of `user`, given its optional
+    /// systemd-logind `Leader` PID.
+    fn resolve_serial(&self, user: &str, session_id: &str, leader_pid: Option<u32>) -> Option<u64>;
+}
+
+/// Production [`SessionSerialResolver`] that walks the logind `Leader` process ancestry in
+/// `/proc` and queries `journalctl -u <sshd_unit> _PID=<pid>` for OpenSSH's kernel-authenticated
+/// `"Accepted publickey for <user> ... (serial <N>)"` log lines (B2, F-08, M3).
+#[derive(Debug, Clone)]
+pub struct JournalSessionSerialResolver {
+    journalctl_bin: PathBuf,
+    sshd_unit: String,
+    proc_root: PathBuf,
+}
+
+impl JournalSessionSerialResolver {
+    /// Creates a resolver using the given `journalctl` executable and `sshd` systemd unit.
+    #[must_use]
+    pub fn new(journalctl_bin: impl Into<PathBuf>, sshd_unit: impl Into<String>) -> Self {
+        Self {
+            journalctl_bin: journalctl_bin.into(),
+            sshd_unit: sshd_unit.into(),
+            proc_root: PathBuf::from("/proc"),
+        }
+    }
+
+    /// Creates a resolver backed by the system `journalctl` in `PATH` and `sshd.service`.
+    #[must_use]
+    pub fn system() -> Self {
+        Self::new("journalctl", "sshd.service")
+    }
+
+    /// Overrides the `/proc` root directory (useful for deterministic tests).
+    #[must_use]
+    pub fn with_proc_root(mut self, proc_root: impl Into<PathBuf>) -> Self {
+        self.proc_root = proc_root.into();
+        self
+    }
+
+    fn collect_candidate_pids(&self, leader_pid: u32) -> Vec<u32> {
+        let mut pids = Vec::with_capacity(4);
+        let mut current = leader_pid;
+        for _ in 0..4 {
+            if current <= 1 || pids.contains(&current) {
+                break;
+            }
+            pids.push(current);
+            match read_proc_ppid(&self.proc_root, current) {
+                Some(ppid) if ppid > 1 => current = ppid,
+                _ => break,
+            }
+        }
+        pids
+    }
+}
+
+impl SessionSerialResolver for JournalSessionSerialResolver {
+    fn resolve_serial(
+        &self,
+        user: &str,
+        _session_id: &str,
+        leader_pid: Option<u32>,
+    ) -> Option<u64> {
+        if !is_valid_user(user) {
+            return None;
+        }
+        let leader = leader_pid.filter(|&p| p > 1)?;
+        for pid in self.collect_candidate_pids(leader) {
+            let output = Command::new(&self.journalctl_bin)
+                .arg("-u")
+                .arg(&self.sshd_unit)
+                .arg(format!("_PID={pid}"))
+                .args(["--no-pager", "-o", "cat", "-n", "50"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                continue;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines().rev() {
+                if let Some(serial) = parse_sshd_accepted_cert_serial(line, user) {
+                    return Some(serial);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Parses an OpenSSH `sshd` `"Accepted publickey for <user> ... (serial <N>)"` journal line and
+/// returns the certificate serial when the line matches `expected_user` (B2, F-08).
+#[must_use]
+pub fn parse_sshd_accepted_cert_serial(line: &str, expected_user: &str) -> Option<u64> {
+    if !is_valid_user(expected_user) || !line.contains("Accepted ") {
+        return None;
+    }
+    let (_, after_for) = line.split_once(" for ")?;
+    let user = after_for.split_whitespace().next()?;
+    if user != expected_user {
+        return None;
+    }
+    let (_, after_serial) = after_for.split_once("(serial ")?;
+    let (digits, _) = after_serial.split_once(')')?;
+    digits.trim().parse::<u64>().ok()
+}
+
+fn read_proc_ppid(proc_root: &Path, raw_pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(proc_root.join(raw_pid.to_string()).join("stat")).ok()?;
+    let after_comm = stat.rfind(')')?;
+    let rest = stat.get(after_comm + 1..)?;
+    // Fields after `)` in `/proc/<pid>/stat`: state (0), ppid (1).
+    rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
 /// Configurable subprocess-backed session runtime using `loginctl`, `/proc`, and `journalctl`.
 #[derive(Debug, Clone)]
 pub struct CommandSessionRuntime {
     loginctl_bin: PathBuf,
+    serial_resolver: Arc<dyn SessionSerialResolver>,
+    verify_timeout: Duration,
+    verify_poll_interval: Duration,
 }
 
 impl CommandSessionRuntime {
     /// Creates a runtime backed by a custom `loginctl` executable path (useful for deterministic tests).
     #[must_use]
     pub fn new(loginctl_bin: impl Into<PathBuf>) -> Self {
+        Self::with_serial_resolver(
+            loginctl_bin,
+            Arc::new(JournalSessionSerialResolver::system()),
+        )
+    }
+
+    /// Creates a runtime with a custom `loginctl` executable and [`SessionSerialResolver`] (B2).
+    #[must_use]
+    pub fn with_serial_resolver(
+        loginctl_bin: impl Into<PathBuf>,
+        serial_resolver: Arc<dyn SessionSerialResolver>,
+    ) -> Self {
         Self {
             loginctl_bin: loginctl_bin.into(),
+            serial_resolver,
+            verify_timeout: DEFAULT_TERMINATION_VERIFY_TIMEOUT,
+            verify_poll_interval: DEFAULT_TERMINATION_VERIFY_POLL_INTERVAL,
         }
     }
 
@@ -84,7 +228,7 @@ impl CommandSessionRuntime {
         Self::new("loginctl")
     }
 
-    fn read_session_cert_serial(&self, session_id: &str) -> Option<u64> {
+    fn read_session_leader_pid(&self, session_id: &str) -> Option<u32> {
         let output = Command::new(&self.loginctl_bin)
             .args(["show-session", session_id, "-p", "Leader", "--value"])
             .output()
@@ -92,24 +236,11 @@ impl CommandSessionRuntime {
         if !output.status.success() {
             return None;
         }
-        let leader_pid = String::from_utf8_lossy(&output.stdout)
+        String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse::<u32>()
-            .ok()?;
-        if leader_pid <= 1 {
-            return None;
-        }
-        let environ = fs::read(format!("/proc/{leader_pid}/environ")).ok()?;
-        for entry in environ.split(|&b| b == 0) {
-            if let Some(val) = entry.strip_prefix(b"KEYWARDEN_CERT_SERIAL=") {
-                if let Ok(text) = std::str::from_utf8(val) {
-                    if let Ok(serial) = text.trim().parse::<u64>() {
-                        return Some(serial);
-                    }
-                }
-            }
-        }
-        None
+            .ok()
+            .filter(|&pid| pid > 1)
     }
 }
 
@@ -148,7 +279,10 @@ impl SessionRuntime for CommandSessionRuntime {
                 continue;
             };
             if is_valid_user(user) {
-                let serial = self.read_session_cert_serial(session_id);
+                let leader_pid = self.read_session_leader_pid(session_id);
+                let serial = self
+                    .serial_resolver
+                    .resolve_serial(user, session_id, leader_pid);
                 by_user
                     .entry(user.to_owned())
                     .or_default()
@@ -216,12 +350,19 @@ impl SessionRuntime for CommandSessionRuntime {
                 .output();
             match fallback {
                 Ok(out) if out.status.success() => {
-                    let remaining = self.list_active_sessions()?;
-                    if remaining.get(user).is_some_and(|s| !s.is_empty()) {
-                        return Err(NodeError::Command(format!(
-                            "sessions for {user} still active after terminate-user fallback (initial errors: {})",
-                            errors.join("; ")
-                        )));
+                    let deadline = Instant::now() + self.verify_timeout;
+                    loop {
+                        let remaining = self.list_active_sessions()?;
+                        if remaining.get(user).is_none_or(Vec::is_empty) {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(NodeError::Command(format!(
+                                "sessions for {user} still active after terminate-user fallback (initial errors: {})",
+                                errors.join("; ")
+                            )));
+                        }
+                        std::thread::sleep(self.verify_poll_interval);
                     }
                     ended = sessions.len() as u64;
                 }
@@ -482,7 +623,7 @@ pub fn run_reap(
     let records = list_user_records(cfg)?;
     let active_by_user = runtime.list_active_sessions()?;
     let rev_state = read_revocation_state(&cfg.state_dir)?;
-    let host_uids = read_passwd_uids(&cfg.passwd_file);
+    let host_uids = read_passwd_uids(&cfg.passwd_file)?;
     let my_uid = getuid().as_raw();
 
     // Collect UIDs belonging to unexpired user records so expired records that somehow share a
@@ -503,18 +644,24 @@ pub fn run_reap(
     let mut ended_sessions = 0u64;
     let mut leftovers_killed = 0u64;
     let mut pruned_records = 0u64;
+    let mut reap_errors: Vec<String> = Vec::new();
 
+    let empty_host_uids = BTreeSet::new();
     for rec in &records {
         if !is_valid_user(&rec.user) {
             continue;
         }
-        if !is_valid_allocated_uid(rec, cfg, &records, &host_uids) {
+        // Reject tampered records whose UID does not match the user's hash or probed allocation.
+        if !is_valid_allocated_uid(rec, cfg, &records, &empty_host_uids) {
             eprintln!(
-                "keywarden-node: skipping user record {} with invalid or colliding uid {}",
+                "keywarden-node: skipping tampered user record {} with mismatched uid {}",
                 rec.user, rec.uid
             );
             continue;
         }
+        // Apply the `/etc/passwd` UID collision guard ONLY to `kill_leftover_pids` (B6).
+        // Expired sessions are ALWAYS terminated by validated username via `loginctl`.
+        let uid_safe_for_kill = !host_uids.contains(&rec.uid);
         let user_sessions = active_by_user
             .get(&rec.user)
             .map(Vec::as_slice)
@@ -523,9 +670,22 @@ pub fn run_reap(
         if rec.expires <= now {
             let mut session_clear = user_sessions.is_empty();
             if !user_sessions.is_empty() {
-                let ended = runtime.terminate_user_sessions(&rec.user)?;
-                ended_sessions = ended_sessions.saturating_add(ended);
-                session_clear = ended >= user_sessions.len() as u64;
+                // Isolate per-user termination failures so remaining expired users are still
+                // reaped and Prometheus metrics are still written (B3).
+                match runtime.terminate_user_sessions(&rec.user) {
+                    Ok(ended) => {
+                        ended_sessions = ended_sessions.saturating_add(ended);
+                        session_clear = ended >= user_sessions.len() as u64;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "keywarden-node: failed to terminate expired user {}: {err}",
+                            rec.user
+                        );
+                        reap_errors.push(format!("{}: {err}", rec.user));
+                        session_clear = false;
+                    }
+                }
             }
             if cfg.kill_leftovers
                 && !active_uids.contains(&rec.uid)
@@ -535,20 +695,40 @@ pub fn run_reap(
                 && rec.uid > 0
                 && rec.uid != my_uid
             {
-                let killed = runtime.kill_leftover_pids(cfg, rec.uid)?;
-                leftovers_killed = leftovers_killed.saturating_add(killed);
+                if uid_safe_for_kill {
+                    match runtime.kill_leftover_pids(cfg, rec.uid) {
+                        Ok(killed) => leftovers_killed = leftovers_killed.saturating_add(killed),
+                        Err(err) => {
+                            eprintln!(
+                                "keywarden-node: failed to kill leftover pids for {} (uid {}): {err}",
+                                rec.user, rec.uid
+                            );
+                            reap_errors.push(format!("{} (uid {}): {err}", rec.user, rec.uid));
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "keywarden-node: skipping kill_leftover_pids for {} due to invalid or colliding uid {}",
+                        rec.user, rec.uid
+                    );
+                }
             }
             if session_clear
                 && !pending_users.contains(rec.user.as_str())
                 && now.saturating_sub(rec.expires) >= cfg.user_record_retention_seconds
-                && remove_user_record_if_expired(
+            {
+                match remove_user_record_if_expired(
                     cfg,
                     &rec.user,
                     now,
                     cfg.user_record_retention_seconds,
-                )?
-            {
-                pruned_records = pruned_records.saturating_add(1);
+                ) {
+                    Ok(true) => pruned_records = pruned_records.saturating_add(1),
+                    Ok(false) => {}
+                    Err(err) => {
+                        reap_errors.push(format!("prune {}: {err}", rec.user));
+                    }
+                }
             }
         } else if !user_sessions.is_empty() {
             active_sessions = active_sessions.saturating_add(user_sessions.len() as u64);
@@ -603,6 +783,13 @@ pub fn run_reap(
     );
     let prom_path = cfg.textfile_dir.join("agent_ssh.prom");
     atomic_write(&prom_path, prom.as_bytes(), 0o644)?;
+
+    if !reap_errors.is_empty() {
+        return Err(NodeError::Command(format!(
+            "reap completed with errors: {}",
+            reap_errors.join("; ")
+        )));
+    }
 
     Ok(ReapSummary {
         active_sessions,

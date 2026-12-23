@@ -13,14 +13,16 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use keywarden_node::{
     allocate_uid_for, atomic_write, attest_once, bind_os_session_serial,
-    cleanup_stale_state_tmp_files, count_accepted_logins_with_bin, ensure_home_dir,
-    is_accepted_agent_login_line, is_valid_user, load_node_signing_key, parse_key_id,
-    read_attestation_state, read_counters, read_passwd_uids, read_revocation_state,
-    read_user_record, rebuild_and_install_krl, run_principals, run_reap, sync_revocations_once,
+    cleanup_stale_state_tmp_files, cleanup_stale_state_tmp_files_older_than,
+    count_accepted_logins_with_bin, ensure_home_dir, is_accepted_agent_login_line, is_valid_user,
+    load_node_signing_key, parse_key_id, parse_sshd_accepted_cert_serial, read_attestation_state,
+    read_counters, read_passwd_uids, read_revocation_state, read_user_record,
+    rebuild_and_install_krl, run_principals, run_reap, sync_revocations_once,
     sync_revocations_once_at, uid_for, write_revocation_state, write_user_record, ActiveSession,
-    CommandSessionRuntime, HomeProvisioner, KrlRunner, NodeConfig, NodeError, NodeProber,
-    ProbeResult, RevocationEntry, RevocationState, SessionRuntime, SystemKrlRunner,
-    SystemSessionRuntime, UnixBrokerClient, UserDbServer, UserRecord,
+    CommandSessionRuntime, HomeProvisioner, JournalSessionSerialResolver, KrlRunner, NodeConfig,
+    NodeError, NodeProber, PendingTermination, ProbeResult, RevocationEntry, RevocationState,
+    SessionRuntime, SystemKrlRunner, SystemSessionRuntime, UnixBrokerClient, UserDbServer,
+    UserRecord, KEYWARDEN_TMP_PREFIX,
 };
 use keywarden_signer::attestation::{
     verify_attestation, NodeKeyRing, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
@@ -579,7 +581,7 @@ fn krl_builder_atomic_rename_and_real_ssh_keygen_verify() {
         seen[0]
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(".krl.tmp.")),
+            .is_some_and(|n| n.starts_with(".keywarden-krl.tmp.")),
         "expected temporary candidate KRL filename, got {}",
         seen[0].display()
     );
@@ -2336,7 +2338,7 @@ fn uid_allocation_avoids_passwd_and_state_collisions_and_prunes_safely() {
         format!("root:x:0:0:root:/root:/bin/sh\nhostuser:x:{base_uid_a}:1000::/home/h:/bin/sh\n"),
     )
     .unwrap();
-    let host_uids = read_passwd_uids(&cfg.passwd_file);
+    let host_uids = read_passwd_uids(&cfg.passwd_file).unwrap();
     assert!(host_uids.contains(&base_uid_a));
 
     let t0 = 1_750_000_000u64;
@@ -2433,32 +2435,734 @@ fn atomic_write_uses_random_tmp_and_startup_cleans_orphans() {
     fs::create_dir_all(&cfg.state_dir).unwrap();
     fs::create_dir_all(cfg.users_dir()).unwrap();
 
-    // Pre-create the deterministic filename that the old counter-based implementation would hit.
-    let old_deterministic = cfg
-        .state_dir
-        .join(format!(".counters.json.tmp.{}.1", std::process::id()));
-    fs::write(&old_deterministic, b"stale").unwrap();
-    let stale_user_tmp = cfg
-        .users_dir()
-        .join(".agent-0123456789.json.tmp.42.deadbeef");
-    fs::write(&stale_user_tmp, b"stale").unwrap();
+    // Keywarden-owned orphaned temp files.
+    let kw_state_tmp = cfg.state_dir.join(format!(
+        "{KEYWARDEN_TMP_PREFIX}counters.json.tmp.{}.1",
+        std::process::id()
+    ));
+    fs::write(&kw_state_tmp, b"stale").unwrap();
+    let kw_user_tmp = cfg.users_dir().join(format!(
+        "{KEYWARDEN_TMP_PREFIX}agent-0123456789.json.tmp.42.deadbeef"
+    ));
+    fs::write(&kw_user_tmp, b"stale").unwrap();
+
+    // Another program's `.tmp.` file in the same dir must NOT be touched (L1).
+    let foreign_tmp = cfg.state_dir.join(".other-tool.conf.tmp.99.cafe");
+    fs::write(&foreign_tmp, b"foreign").unwrap();
+
     let keep_file = cfg.state_dir.join("keep.json");
     fs::write(&keep_file, b"{}").unwrap();
 
-    // Symlink named like a temp file must NOT be followed or deleted.
+    // Symlink named like a Keywarden temp file must NOT be followed or deleted.
     let outside = tmp.path().join("outside-target.txt");
     fs::write(&outside, b"important").unwrap();
-    let tmp_symlink = cfg.state_dir.join(".evil.json.tmp.1.abcd");
+    let tmp_symlink = cfg
+        .state_dir
+        .join(format!("{KEYWARDEN_TMP_PREFIX}evil.json.tmp.1.abcd"));
     symlink(&outside, &tmp_symlink).unwrap();
 
-    // atomic_write must succeed despite the pre-existing deterministic temp file.
+    // atomic_write must succeed despite pre-existing temp files.
     atomic_write(&cfg.state_dir.join("counters.json"), b"{}", 0o644)
         .expect("random temp file avoids collision");
 
-    let removed = cleanup_stale_state_tmp_files(&cfg);
+    // Default cleanup respects STALE_TMP_MIN_AGE so fresh concurrent temp files survive (L1).
+    let removed_fresh = cleanup_stale_state_tmp_files(&cfg);
+    assert_eq!(removed_fresh, 0, "fresh temp files must not be deleted");
+    assert!(kw_state_tmp.exists());
+
+    // Cleanup with zero min_age removes only Keywarden-prefixed regular files.
+    let removed = cleanup_stale_state_tmp_files_older_than(&cfg, Duration::ZERO);
     assert_eq!(removed, 2);
-    assert!(!old_deterministic.exists());
-    assert!(!stale_user_tmp.exists());
+    assert!(!kw_state_tmp.exists());
+    assert!(!kw_user_tmp.exists());
+    assert!(
+        foreign_tmp.exists(),
+        "foreign temp file must not be removed"
+    );
     assert!(keep_file.exists());
     assert!(outside.exists(), "symlink target must never be removed");
+}
+
+// ===== Regression tests for all 14 PR #46 Opus 5.6 review PoCs (B1–B6, M1–M5, L1–L2) =====
+
+struct FnKrl<F: Fn() -> Result<(), NodeError>>(F);
+impl<F: Fn() -> Result<(), NodeError>> KrlRunner for FnKrl<F> {
+    fn build_krl(&self, out: &Path, _ca: &Path, _s: &BTreeSet<u64>) -> Result<(), NodeError> {
+        fs::write(out, b"krl").unwrap();
+        Ok(())
+    }
+    fn validate_sshd(&self, _c: &NodeConfig, _p: &Path) -> Result<(), NodeError> {
+        (self.0)()
+    }
+}
+
+struct FeedBroker {
+    entries: Vec<(u64, Option<u64>, Option<String>)>,
+    incomplete: bool,
+}
+
+impl keywarden_node::BrokerClient for FeedBroker {
+    fn list_revocations(
+        &self,
+        after: u64,
+        _n: Option<&str>,
+    ) -> Result<keywarden_node::RevocationFeed, NodeError> {
+        Ok(keywarden_node::RevocationFeed {
+            entries: self
+                .entries
+                .iter()
+                .filter(|e| e.0 > after)
+                .map(|e| RevocationEntry {
+                    id: e.0,
+                    serial: e.1,
+                    user: e.2.clone(),
+                    tombstone_id: None,
+                })
+                .collect(),
+            incomplete: self.incomplete,
+        })
+    }
+    fn submit_attestation(&self, _a: &str) -> Result<(), NodeError> {
+        Ok(())
+    }
+}
+
+fn rev_kid(user: &str, s: &str, exp: u64) -> String {
+    format!("v1,u={user},t=t1,p=p1,s={s},a=a1,e={exp},n=node-alpha")
+}
+
+fn rev_sess(id: &str, user: &str) -> ActiveSession {
+    ActiveSession {
+        session_id: id.into(),
+        user: user.into(),
+        uid: 1,
+        serial: None,
+    }
+}
+
+fn rev_rt_with(list: Vec<ActiveSession>) -> MockSessionRuntime {
+    let rt = idle_session_runtime();
+    for s in list {
+        rt.active
+            .lock()
+            .unwrap()
+            .entry(s.user.clone())
+            .or_default()
+            .push(s);
+    }
+    rt
+}
+
+fn rev_ids(rt: &MockSessionRuntime, user: &str) -> Vec<String> {
+    rt.active
+        .lock()
+        .unwrap()
+        .get(user)
+        .map(|v| v.iter().map(|s| s.session_id.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn rev_setup() -> (TempDir, NodeConfig) {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp);
+    cfg.passwd_file = tmp.path().join("passwd");
+    fs::write(&cfg.passwd_file, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+    write_test_ca(&cfg);
+    (tmp, cfg)
+}
+
+const REV_U: &str = "agent-0123456789";
+const REV_V: &str = "agent-abcdef0123";
+const REV_T: u64 = 1_750_000_000;
+
+#[test]
+fn review_poc01_production_journal_resolver_links_serial_and_spares_other() {
+    let (tmp, cfg) = rev_setup();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 1800),
+        "101",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "b", REV_T + 1800),
+        "202",
+        REV_T + 1,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+
+    // Fake /proc/<leader>/stat pointing to parent sshd PIDs 4100 (session A) and 4200 (session B).
+    let proc_root = tmp.path().join("proc");
+    fs::create_dir_all(proc_root.join("5100")).unwrap();
+    fs::write(proc_root.join("5100/stat"), "5100 (sshd) S 4100 1 1 0\n").unwrap();
+    fs::create_dir_all(proc_root.join("5200")).unwrap();
+    fs::write(proc_root.join("5200/stat"), "5200 (sshd) S 4200 1 1 0\n").unwrap();
+
+    let journalctl = tmp.path().join("journalctl");
+    write_executable_script(
+        &journalctl,
+        &format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               case \"$a\" in\n\
+                 _PID=4100) echo \"Accepted publickey for {REV_U} from 10.0.0.1 port 12345 ssh2: ED25519-CERT SHA256:aaa ID v1,u={REV_U} (serial 101) CA ED25519 SHA256:ca\"; exit 0 ;;\n\
+                 _PID=4200) echo \"Accepted publickey for {REV_U} from 10.0.0.1 port 12346 ssh2: ED25519-CERT SHA256:bbb ID v1,u={REV_U} (serial 202) CA ED25519 SHA256:ca\"; exit 0 ;;\n\
+               esac\n\
+             done\n\
+             exit 0\n"
+        ),
+    );
+
+    let active_file = tmp.path().join("active.list");
+    fs::write(
+        &active_file,
+        format!("A 100001 {REV_U}\nB 100001 {REV_U}\n"),
+    )
+    .unwrap();
+    let loginctl = tmp.path().join("loginctl");
+    write_executable_script(
+        &loginctl,
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               list-sessions) cat '{af}' ;;\n\
+               show-session)\n\
+                 case \"$2\" in\n\
+                   A) echo 5100 ;;\n\
+                   B) echo 5200 ;;\n\
+                 esac ;;\n\
+               terminate-session)\n\
+                 grep -v \"^$2 \" '{af}' > '{af}.new' && mv '{af}.new' '{af}' ;;\n\
+             esac\n",
+            af = active_file.display()
+        ),
+    );
+
+    let resolver = Arc::new(
+        JournalSessionSerialResolver::new(&journalctl, "sshd.service").with_proc_root(&proc_root),
+    );
+    let rt = CommandSessionRuntime::with_serial_resolver(&loginctl, resolver);
+
+    // Verify parser helper directly as well.
+    assert_eq!(
+        parse_sshd_accepted_cert_serial(
+            &format!("Accepted publickey for {REV_U} from 10.0.0.1 port 22 ssh2: ED25519-CERT SHA256:x ID v1 (serial 101) CA ED25519 SHA256:y"),
+            REV_U,
+        ),
+        Some(101)
+    );
+
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 2).unwrap();
+
+    let remaining = rt.list_active_sessions().unwrap();
+    let rem_ids: Vec<String> = remaining
+        .get(REV_U)
+        .map(|v| v.iter().map(|s| s.session_id.clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        rem_ids,
+        vec!["B"],
+        "session B (serial 202, not revoked) must survive while session A (serial 101) is ended"
+    );
+}
+
+#[test]
+fn review_poc02_revoke_of_extended_grant_finds_shell_opened_with_first_serial() {
+    let (_t, cfg) = rev_setup();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 600),
+        "101",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "b", REV_T + 4000),
+        "202",
+        REV_T + 601,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let rt = rev_rt_with(vec![rev_sess("A", REV_U), rev_sess("B", REV_U)]);
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None), (2, Some(102), None)],
+        incomplete: false,
+    };
+    let r = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 700).unwrap();
+    assert!(
+        !rev_ids(&rt, REV_U).contains(&"A".to_owned()),
+        "revoked shell A still open, cursor={}",
+        r.last_revocation_id
+    );
+}
+
+#[test]
+fn review_poc03_upgrade_keeps_legacy_serial() {
+    let (_t, cfg) = rev_setup();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 1800),
+        "101",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let mut rec = read_user_record(&cfg, REV_U).unwrap().unwrap();
+    rec.login_sessions.clear();
+    write_user_record(&cfg, &rec).unwrap();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "b", REV_T + 1800),
+        "202",
+        REV_T + 1,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let rt = rev_rt_with(vec![rev_sess("A", REV_U), rev_sess("B", REV_U)]);
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    let r = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 2).unwrap();
+    assert!(
+        !rev_ids(&rt, REV_U).contains(&"A".to_owned()),
+        "revoked shell A still open, cursor={}",
+        r.last_revocation_id
+    );
+}
+
+#[test]
+fn review_poc04_login_during_krl_build_is_not_missed() {
+    let (_t, cfg) = rev_setup();
+    let rt = idle_session_runtime();
+    let krl = FnKrl(|| {
+        run_principals(
+            &cfg,
+            REV_U,
+            &rev_kid(REV_U, "a", REV_T + 1800),
+            "101",
+            REV_T,
+            &TestHomeProvisioner,
+        )
+        .unwrap();
+        rt.active
+            .lock()
+            .unwrap()
+            .insert(REV_U.into(), vec![rev_sess("A", REV_U)]);
+        Ok(())
+    });
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    sync_revocations_once_at(&cfg, &b, &krl, &rt, REV_T + 1).unwrap();
+    let r = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 61).unwrap();
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "revoked shell open after 2 ticks, cursor={}",
+        r.last_revocation_id
+    );
+}
+
+#[test]
+fn review_poc05_unreadable_user_state_does_not_advance_cursor() {
+    let (_t, cfg) = rev_setup();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 1800),
+        "101",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    fs::write(cfg.user_record_path(REV_U), b"{ truncated").unwrap();
+    let rt = rev_rt_with(vec![rev_sess("A", REV_U)]);
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), None)],
+        incomplete: false,
+    };
+    let res = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 1);
+    assert!(res.is_err(), "unreadable user record must surface error");
+    let st = read_revocation_state(&cfg.state_dir).unwrap();
+    assert_eq!(st.last_revocation_id, 0, "cursor must not advance");
+    assert!(st.last_sync_incomplete, "sync must be marked incomplete");
+}
+
+#[test]
+fn review_poc06_krl_failure_still_retries_pending_terminations() {
+    let (_t, cfg) = rev_setup();
+    let mut st = RevocationState::default();
+    st.pending_terminations.insert(PendingTermination {
+        user: REV_U.into(),
+        serial: None,
+        revocation_id: 1,
+    });
+    write_revocation_state(&cfg.state_dir, &st).unwrap();
+    let rt = rev_rt_with(vec![rev_sess("A", REV_U)]);
+    let b = FeedBroker {
+        entries: vec![(1, None, Some(REV_U.into()))],
+        incomplete: false,
+    };
+    for i in 0..3 {
+        let res = sync_revocations_once_at(
+            &cfg,
+            &b,
+            &FnKrl(|| Err(NodeError::Krl("sshd -t failed".into()))),
+            &rt,
+            REV_T + i * 60,
+        );
+        assert!(res.is_err());
+    }
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "pending termination must be retried even when KRL build fails"
+    );
+    let after = read_revocation_state(&cfg.state_dir).unwrap();
+    assert!(
+        after.last_sync_incomplete,
+        "KRL failure must immediately mark revocation sync unhealthy"
+    );
+}
+
+#[test]
+fn review_poc07_reaper_isolates_one_failed_user() {
+    struct OneBadUser(MockSessionRuntime);
+    impl SessionRuntime for OneBadUser {
+        fn list_active_sessions(&self) -> Result<BTreeMap<String, Vec<ActiveSession>>, NodeError> {
+            self.0.list_active_sessions()
+        }
+        fn terminate_session(&self, u: &str, s: &str) -> Result<(), NodeError> {
+            self.0.terminate_session(u, s)
+        }
+        fn terminate_user_sessions(&self, u: &str) -> Result<u64, NodeError> {
+            if u == REV_U {
+                return Err(NodeError::Command("still active after fallback".into()));
+            }
+            self.0.terminate_user_sessions(u)
+        }
+        fn kill_leftover_pids(&self, c: &NodeConfig, uid: u32) -> Result<u64, NodeError> {
+            self.0.kill_leftover_pids(c, uid)
+        }
+        fn count_accepted_logins(&self, c: &NodeConfig) -> Result<u64, NodeError> {
+            self.0.count_accepted_logins(c)
+        }
+    }
+
+    let (_t, cfg) = rev_setup();
+    for u in [REV_U, REV_V] {
+        run_principals(
+            &cfg,
+            u,
+            &rev_kid(u, "a", REV_T + 60),
+            "1",
+            REV_T,
+            &TestHomeProvisioner,
+        )
+        .unwrap();
+    }
+    let rt = OneBadUser(rev_rt_with(vec![
+        rev_sess("A", REV_U),
+        rev_sess("B", REV_V),
+    ]));
+    let r = run_reap(&cfg, REV_T + 100, &rt);
+    assert!(r.is_err(), "reap must still report the per-user error");
+    assert!(
+        rev_ids(&rt.0, REV_V).is_empty(),
+        "expired session of other user must be ended despite one failed user"
+    );
+    assert!(
+        cfg.textfile_dir.join("agent_ssh.prom").exists(),
+        "Prometheus metrics must still be written"
+    );
+}
+
+#[test]
+fn review_poc08_applied_revocation_is_not_replayed_while_cursor_is_held() {
+    struct Stuck(MockSessionRuntime);
+    impl SessionRuntime for Stuck {
+        fn list_active_sessions(&self) -> Result<BTreeMap<String, Vec<ActiveSession>>, NodeError> {
+            self.0.list_active_sessions()
+        }
+        fn terminate_session(&self, u: &str, s: &str) -> Result<(), NodeError> {
+            if u == REV_U {
+                return Err(NodeError::Command("stuck".into()));
+            }
+            self.0.terminate_session(u, s)
+        }
+        fn terminate_user_sessions(&self, u: &str) -> Result<u64, NodeError> {
+            if u == REV_U {
+                return Err(NodeError::Command("stuck".into()));
+            }
+            self.0.terminate_user_sessions(u)
+        }
+        fn kill_leftover_pids(&self, _c: &NodeConfig, _u: u32) -> Result<u64, NodeError> {
+            Ok(0)
+        }
+        fn count_accepted_logins(&self, _c: &NodeConfig) -> Result<u64, NodeError> {
+            Ok(0)
+        }
+    }
+
+    let (_t, cfg) = rev_setup();
+    run_principals(
+        &cfg,
+        REV_V,
+        &rev_kid(REV_V, "a", REV_T + 1800),
+        "101",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    run_principals(
+        &cfg,
+        REV_V,
+        &rev_kid(REV_V, "b", REV_T + 1800),
+        "202",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let rt = Stuck(rev_rt_with(vec![
+        rev_sess("STUCK", REV_U),
+        rev_sess("A", REV_V),
+    ]));
+    let b = FeedBroker {
+        entries: vec![(1, None, Some(REV_U.into())), (2, Some(101), None)],
+        incomplete: false,
+    };
+    let _ = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + 1);
+    assert!(rev_ids(&rt.0, REV_V).is_empty());
+
+    let mut kills = 0;
+    for i in 1..4 {
+        rt.0.active
+            .lock()
+            .unwrap()
+            .insert(REV_V.into(), vec![rev_sess(&format!("NEW{i}"), REV_V)]);
+        let _ = sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + i * 60);
+        if rev_ids(&rt.0, REV_V).is_empty() {
+            kills += 1;
+        }
+    }
+    assert_eq!(kills, 0, "valid new sessions of V must not be killed again");
+}
+
+#[test]
+fn review_poc09_pruned_uid_is_not_reused_while_home_remains() {
+    let (_t, mut cfg) = rev_setup();
+    cfg.uid_range = 1;
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 60),
+        "1",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let old = read_user_record(&cfg, REV_U).unwrap().unwrap().uid;
+    fs::write(cfg.home_dir_for(REV_U).join("secret"), b"x").unwrap();
+    assert_eq!(
+        run_reap(&cfg, REV_T + 60 + 3600, &idle_session_runtime())
+            .unwrap()
+            .pruned_records,
+        1
+    );
+    let ok = run_principals(
+        &cfg,
+        REV_V,
+        &rev_kid(REV_V, "a", REV_T + 5000),
+        "2",
+        REV_T + 4000,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    assert!(
+        ok.is_none() || !cfg.home_dir_for(REV_U).join("secret").exists(),
+        "new agent got uid {old}, which still owns {}",
+        cfg.home_dir_for(REV_U).display()
+    );
+}
+
+#[test]
+fn review_poc10_userdb_and_principals_agree_for_concurrent_first_logins() {
+    let (tmp, mut cfg) = rev_setup();
+    cfg.uid_range = 2;
+    let names: Vec<String> = (0..20)
+        .map(|i| format!("agent-{i:010x}"))
+        .filter(|n| uid_for(n, &cfg) == cfg.uid_base)
+        .collect();
+    let (a, b) = (&names[0], &names[1]);
+    let sock = tmp.path().join("u.sock");
+    let srv = UserDbServer::bind(cfg.clone(), &sock).unwrap();
+    let sd = srv.shutdown_handle();
+    let h = thread::spawn(move || srv.serve().unwrap());
+    let q = |n: &str| {
+        varlink_call(
+            &sock,
+            &json!({"method":"io.systemd.UserDatabase.GetUserRecord","parameters":{"userName":n,"service":cfg.service_name}}),
+        )["parameters"]["record"]["uid"]
+            .as_u64()
+            .unwrap() as u32
+    };
+    let (ua, ub) = (q(a), q(b));
+    sd.store(true, Ordering::Relaxed);
+    h.join().unwrap();
+    run_principals(
+        &cfg,
+        a,
+        &rev_kid(a, "a", REV_T + 60),
+        "1",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    run_principals(
+        &cfg,
+        b,
+        &rev_kid(b, "a", REV_T + 60),
+        "2",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let rb = read_user_record(&cfg, b).unwrap().unwrap().uid;
+    assert!(
+        ua != ub && ub == rb,
+        "sshd runs a as {ua} and b as {ub}; state records b as {rb}"
+    );
+}
+
+#[test]
+fn review_poc11_expired_session_is_ended_when_uid_later_appears_in_passwd() {
+    let (_t, cfg) = rev_setup();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 60),
+        "1",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let uid = uid_for(REV_U, &cfg);
+    fs::write(&cfg.passwd_file, format!("h:x:{uid}:1::/h:/bin/sh\n")).unwrap();
+    let rt = rev_rt_with(vec![rev_sess("A", REV_U)]);
+    run_reap(&cfg, REV_T + 100, &rt).unwrap();
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "expired session must be ended even if UID later appears in /etc/passwd"
+    );
+    assert!(
+        rt.killed_uids.lock().unwrap().is_empty(),
+        "kill_leftover_pids must still skip UID colliding with /etc/passwd"
+    );
+}
+
+#[test]
+fn review_poc12_non_utf8_passwd_does_not_disable_collision_check_and_missing_fails_closed() {
+    let (_t, mut cfg) = rev_setup();
+    let uid = uid_for(REV_U, &cfg);
+    let mut raw = b"j:x:1000:1000:Jos\xe9:/home/j:/bin/sh\n".to_vec();
+    raw.extend(format!("h:x:{uid}:1::/h:/bin/sh\n").bytes());
+    fs::write(&cfg.passwd_file, raw).unwrap();
+    run_principals(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 60),
+        "1",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    let r = read_user_record(&cfg, REV_U).unwrap().unwrap();
+    assert_ne!(r.uid, uid, "must not allocate the uid of a host user");
+
+    // Missing / unreadable passwd file must fail closed.
+    cfg.passwd_file = cfg.state_dir.join("missing-passwd");
+    assert!(read_passwd_uids(&cfg.passwd_file).is_err());
+    let rejected = run_principals(
+        &cfg,
+        REV_V,
+        &rev_kid(REV_V, "a", REV_T + 60),
+        "2",
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    assert_eq!(rejected, None, "unreadable passwd_file must fail closed");
+}
+
+#[test]
+fn review_poc13_leader_env_of_unprivileged_process_is_not_trusted() {
+    let (tmp, _cfg) = rev_setup();
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .env("KEYWARDEN_CERT_SERIAL", "999")
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let s = tmp.path().join("loginctl");
+    write_executable_script(
+        &s,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in list-sessions) echo 's1 1 {REV_U}';; show-session) echo {};; esac\n",
+            child.id()
+        ),
+    );
+    let l = CommandSessionRuntime::new(&s)
+        .list_active_sessions()
+        .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        l[REV_U][0].serial, None,
+        "serial must never be read from environ of an unprivileged process"
+    );
+}
+
+#[test]
+fn review_poc14_asynchronous_session_stop_is_not_reported_as_failure() {
+    let (tmp, cfg) = rev_setup();
+    let d = tmp.path().display().to_string();
+    fs::write(tmp.path().join("up"), "").unwrap();
+    let s = tmp.path().join("loginctl");
+    write_executable_script(
+        &s,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in list-sessions) [ -f {d}/up ] && echo 's1 1 {REV_U}'; exit 0;; show-session) exit 1;; terminate-session) (sleep 0.3; rm -f {d}/up) >/dev/null 2>&1 & exit 0;; esac\n"
+        ),
+    );
+    let b = FeedBroker {
+        entries: vec![(1, None, Some(REV_U.into()))],
+        incomplete: false,
+    };
+    let r = sync_revocations_once_at(
+        &cfg,
+        &b,
+        &FnKrl(|| Ok(())),
+        &CommandSessionRuntime::new(&s),
+        REV_T,
+    );
+    assert!(
+        r.is_ok(),
+        "{r:?}; async logind stop must succeed within bounded poll window"
+    );
 }

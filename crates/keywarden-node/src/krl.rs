@@ -12,6 +12,7 @@ use rand_core::{OsRng, RngCore};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
+use crate::state::KEYWARDEN_TMP_PREFIX;
 
 fn random_tmp_suffix() -> String {
     let mut suffix = [0u8; 16];
@@ -66,7 +67,7 @@ impl KrlRunner for SystemKrlRunner {
             .parent()
             .ok_or_else(|| NodeError::Krl("KRL output path has no parent".into()))?;
         let spec_path = parent.join(format!(
-            ".krl-spec.tmp.{}.{}",
+            "{KEYWARDEN_TMP_PREFIX}krl-spec.tmp.{}.{}",
             std::process::id(),
             random_tmp_suffix()
         ));
@@ -144,7 +145,7 @@ pub fn rebuild_and_install_krl(
     fs::create_dir_all(parent).map_err(|e| NodeError::Krl(e.to_string()))?;
 
     let tmp_path = parent.join(format!(
-        ".krl.tmp.{}.{}",
+        "{KEYWARDEN_TMP_PREFIX}krl.tmp.{}.{}",
         std::process::id(),
         random_tmp_suffix()
     ));

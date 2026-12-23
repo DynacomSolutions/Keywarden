@@ -9,10 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{allocate_uid_for, is_valid_user, parse_key_id, read_passwd_uids, uid_for};
+use crate::identity::{is_valid_user, parse_key_id, read_passwd_uids, uid_for};
 use crate::state::{
-    bump_counter, list_user_records, with_lock, write_user_record, CounterKind, LoginSessionRecord,
-    UserRecord,
+    allocate_and_reserve_uid_locked, bump_counter, list_user_records, with_lock, write_user_record,
+    CounterKind, LoginSessionRecord, UserRecord,
 };
 
 /// Grace window in seconds added to `maxMinutes * 60` when checking expiry upper bound.
@@ -159,11 +159,15 @@ pub fn run_principals(
     let provision_err: Option<String> = with_lock(&lock_path, || {
         let existing_records = list_user_records(cfg)?;
         let existing = existing_records.iter().find(|r| r.user == user).cloned();
-        let host_uids = read_passwd_uids(&cfg.passwd_file);
-        let uid = match allocate_uid_for(user, cfg, &existing_records, &host_uids) {
-            Ok(uid) => uid,
+        let host_uids = match read_passwd_uids(&cfg.passwd_file) {
+            Ok(uids) => uids,
             Err(err) => return Ok(Some(err.to_string())),
         };
+        let uid =
+            match allocate_and_reserve_uid_locked(cfg, user, now, &existing_records, &host_uids) {
+                Ok(uid) => uid,
+                Err(err) => return Ok(Some(err.to_string())),
+            };
         if let Err(err) = provisioner.ensure_home(&home, uid, cfg.gid) {
             return Ok(Some(err.to_string()));
         }
@@ -173,13 +177,23 @@ pub fn run_principals(
         });
         let (first_seen, expires, mut login_sessions) = match existing {
             Some(old) => {
-                // Keep all non-expired login sessions so earlier active sessions remain linked
-                // to their certificate serials for serial-scoped revocations (F-08).
-                let retained: Vec<LoginSessionRecord> = old
-                    .login_sessions
-                    .into_iter()
-                    .filter(|ls| ls.expires > now)
-                    .collect();
+                // Keep ALL login sessions while the user record is alive (do NOT drop at first
+                // cert expiry because an extended grant can keep the shell open) and seed legacy
+                // records from `old.serial` on upgrade (B1, F-08).
+                let mut retained = old.login_sessions;
+                if retained.is_empty() {
+                    if let Ok(old_serial) = old.serial.parse::<u64>() {
+                        retained.push(LoginSessionRecord {
+                            serial: old_serial,
+                            session: old.session.clone(),
+                            approval: old.approval.clone(),
+                            key_id: old.key_id.clone(),
+                            login_at: old.last_login,
+                            expires: old.expires,
+                            os_session_id: None,
+                        });
+                    }
+                }
                 (
                     old.first_seen,
                     old.expires.max(parsed.expiry_epoch),

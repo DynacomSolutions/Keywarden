@@ -48,26 +48,48 @@ pub fn uid_for(name: &str, cfg: &NodeConfig) -> u32 {
 
 /// Reads all numeric UIDs present in a POSIX `/etc/passwd`-formatted file.
 ///
-/// Returns an empty set when the file cannot be read so minimal environments without
-/// `/etc/passwd` remain usable.
-#[must_use]
-pub fn read_passwd_uids(path: &Path) -> BTreeSet<u32> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return BTreeSet::new();
-    };
+/// Parses raw bytes (so non-UTF-8 GECOS fields never drop entries) and fails closed on I/O errors
+/// so UID collision checks are never silently disabled (M5).
+pub fn read_passwd_uids(path: &Path) -> Result<BTreeSet<u32>, NodeError> {
+    let raw = fs::read(path).map_err(|e| {
+        NodeError::StateIo(format!(
+            "failed to read passwd file {}: {e}",
+            path.display()
+        ))
+    })?;
     let mut uids = BTreeSet::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for line in raw.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii_bytes(line);
+        if trimmed.is_empty() || trimmed.starts_with(b"#") {
             continue;
         }
-        if let Some(uid_field) = trimmed.split(':').nth(2) {
-            if let Ok(uid) = uid_field.parse::<u32>() {
-                uids.insert(uid);
+        if let Some(uid_field) = trimmed.split(|&b| b == b':').nth(2) {
+            if let Ok(uid_str) = std::str::from_utf8(trim_ascii_bytes(uid_field)) {
+                if let Ok(uid) = uid_str.parse::<u32>() {
+                    uids.insert(uid);
+                }
             }
         }
     }
-    uids
+    Ok(uids)
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 /// Allocates a collision-free UID for `name` within `[cfg.uid_base, cfg.uid_base + cfg.uid_range)`.
