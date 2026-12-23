@@ -852,12 +852,18 @@ dependencies = [
 name = "keywarden-mcp"
 version = "0.1.0"
 dependencies = [
+ "keywarden-broker",
+ "keywarden-signer",
  "keywarden-token",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "thiserror",
  "time",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

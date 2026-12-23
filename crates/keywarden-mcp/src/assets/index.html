@@ -20,6 +20,17 @@
   <main class="container">
     <div id="banner" class="banner hidden" role="status" aria-live="polite"></div>
 
+    <section class="panel" aria-labelledby="auth-heading">
+      <h2 id="auth-heading">Owner Authentication</h2>
+      <form id="auth-form" class="actions-row" autocomplete="off">
+        <label for="auth-token-input">Owner bearer token:</label>
+        <input id="auth-token-input" type="password" class="token-input" placeholder="Paste owner bearer token" required>
+        <button id="auth-save-btn" type="submit" class="btn btn-primary">Sign in</button>
+        <button id="auth-clear-btn" type="button" class="btn btn-secondary">Sign out</button>
+      </form>
+      <div id="auth-status" class="meta-line">Not signed in.</div>
+    </section>
+
     <section class="panel" aria-labelledby="status-heading">
       <h2 id="status-heading">Broker Status</h2>
       <div id="health-row" class="health-row"></div>
