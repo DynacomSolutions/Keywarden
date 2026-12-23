@@ -27,7 +27,7 @@ The system holds the CA key. It is also the emergency path to a node. So it must
 
 Build Keywarden as a separate project. It has these parts:
 
-- One static Rust binary, `keywarden`, with three roles: `broker`, `signer` and `node`.
+- One static Rust binary, `keywarden`, with seven roles: `broker`, `signer`, `node`, `db-gate`, `secrets-gate`, `gws-gate`, and `aws-gate`.
 - `keywarden-mcp`: an MCP (stdio) server and ACP tool. It lets chat clients show approval and status cards.
 - `keywarden-token`: a crate that defines the approval token and holds the test vectors.
 
