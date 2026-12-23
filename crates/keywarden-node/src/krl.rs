@@ -7,12 +7,18 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use rand_core::{OsRng, RngCore};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
+use crate::state::KEYWARDEN_TMP_PREFIX;
 
-static KRL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+fn random_tmp_suffix() -> String {
+    let mut suffix = [0u8; 16];
+    OsRng.fill_bytes(&mut suffix);
+    hex::encode(suffix)
+}
 
 /// Abstraction for building an OpenSSH KRL file and validating `sshd` configuration.
 pub trait KrlRunner {
@@ -60,8 +66,11 @@ impl KrlRunner for SystemKrlRunner {
         let parent = out_path
             .parent()
             .ok_or_else(|| NodeError::Krl("KRL output path has no parent".into()))?;
-        let seq = KRL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let spec_path = parent.join(format!(".krl-spec.tmp.{}.{seq}", std::process::id()));
+        let spec_path = parent.join(format!(
+            "{KEYWARDEN_TMP_PREFIX}krl-spec.tmp.{}.{}",
+            std::process::id(),
+            random_tmp_suffix()
+        ));
 
         let write_spec = (|| {
             let mut f = OpenOptions::new()
@@ -135,8 +144,11 @@ pub fn rebuild_and_install_krl(
         .ok_or_else(|| NodeError::Krl("revokedKeysFile has no parent directory".into()))?;
     fs::create_dir_all(parent).map_err(|e| NodeError::Krl(e.to_string()))?;
 
-    let seq = KRL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".krl.tmp.{}.{seq}", std::process::id()));
+    let tmp_path = parent.join(format!(
+        "{KEYWARDEN_TMP_PREFIX}krl.tmp.{}.{}",
+        std::process::id(),
+        random_tmp_suffix()
+    ));
 
     let result = (|| {
         runner.build_krl(&tmp_path, &cfg.ca_public_key_file, serials)?;

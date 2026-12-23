@@ -35,7 +35,7 @@ use keywarden_gws_gate::{
     DEFAULT_RATE_LIMIT_PER_MIN as GWS_DEFAULT_RATE_LIMIT_PER_MIN,
 };
 use keywarden_node::{
-    run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
+    run_daemon_live, run_principals_live_with_expected_uid, run_reap_live, NodeConfig, UserDbServer,
 };
 use keywarden_secrets_gate::{
     GateTokenSource, HttpSecretsBackend, HttpSecretsConfig, InMemorySecretsBackend, SecretsBackend,
@@ -167,10 +167,10 @@ fn broker_usage() -> &'static str {
 fn node_usage() -> &'static str {
     "Usage: keywarden node [--config <path>] <userdb|principals|reap|daemon> [args]\n\
      Subcommands:\n\
-       userdb [--socket <path>]                Serve systemd io.systemd.UserDatabase Varlink\n\
-       principals <user> <key_id> <serial>     Run sshd AuthorizedPrincipalsCommand\n\
-       reap                                    End expired sessions and write Prometheus metrics\n\
-       daemon [--no-strict-perms]              Sync KRL revocations and submit signed attestations"
+       userdb [--socket <path>]                          Serve systemd io.systemd.UserDatabase Varlink\n\
+       principals [--uid <uid>] <user> <key_id> <serial> Run sshd AuthorizedPrincipalsCommand\n\
+       reap                                              End expired sessions and write Prometheus metrics\n\
+       daemon [--no-strict-perms]                        Sync KRL revocations and submit signed attestations"
 }
 
 fn run_node<I, S>(args: I) -> Result<String, String>
@@ -219,13 +219,43 @@ where
 
     match subcmd.as_str() {
         "principals" => {
-            if rest.len() != 3 {
+            let mut expected_uid: Option<u32> = None;
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--uid" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --uid".to_owned())?;
+                        let parsed = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --uid value '{val}'"))?;
+                        expected_uid = Some(parsed);
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown principals flag '{other}'\nUsage: keywarden node [--config <path>] principals [--uid <uid>] <user> <key_id> <serial>"
+                        ));
+                    }
+                    other => positional.push(other.to_owned()),
+                }
+                i += 1;
+            }
+            if positional.len() != 3 {
                 return Err(
-                    "Usage: keywarden node [--config <path>] principals <user> <key_id> <serial>"
+                    "Usage: keywarden node [--config <path>] principals [--uid <uid>] <user> <key_id> <serial>"
                         .to_owned(),
                 );
             }
-            match run_principals_live(&cfg, &rest[0], &rest[1], &rest[2]) {
+            match run_principals_live_with_expected_uid(
+                &cfg,
+                &positional[0],
+                &positional[1],
+                &positional[2],
+                expected_uid,
+            ) {
                 Ok(Some(principal)) => Ok(principal),
                 Ok(None) => Ok(String::new()),
                 Err(err) => Err(err.to_string()),
@@ -1065,6 +1095,7 @@ where
             BrokerService::new(broker_cfg, store, signer, spool).map_err(|e| e.to_string())?,
         );
         let ready = Arc::new(AtomicBool::new(false));
+        let fatal_shutdown = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         let agent_cfg = AgentServerConfig::new(socket_dir, pod_uid);
@@ -1074,16 +1105,27 @@ where
             Arc::new(LinuxPeerIdentityResolver::new()),
             Arc::clone(&ready),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
         let node_server = NodeServer::bind(node_socket, allowed_node_uid, Arc::clone(&service))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .with_fatal_shutdown(
+                shutdown_tx.clone(),
+                Arc::clone(&ready),
+                Arc::clone(&fatal_shutdown),
+            );
         let shadow_server = match shadow_socket {
             Some(path) => {
                 let uid = allowed_shadow_uid
                     .ok_or_else(|| "--shadow-socket requires --allowed-shadow-uid".to_owned())?;
                 Some(
                     ShadowServer::bind(path, uid, Arc::clone(&service))
-                        .map_err(|e| e.to_string())?,
+                        .map_err(|e| e.to_string())?
+                        .with_fatal_shutdown(
+                            shutdown_tx.clone(),
+                            Arc::clone(&ready),
+                            Arc::clone(&fatal_shutdown),
+                        ),
                 )
             }
             None => None,
@@ -1092,7 +1134,12 @@ where
             Some((stable, per_pod, uid)) => {
                 let server =
                     NodeServer::bind_t3_ssh_cancellation(per_pod, uid, Arc::clone(&service))
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?
+                        .with_fatal_shutdown(
+                            shutdown_tx.clone(),
+                            Arc::clone(&ready),
+                            Arc::clone(&fatal_shutdown),
+                        );
                 Some((stable, server))
             }
             None => None,
@@ -1108,7 +1155,8 @@ where
             MetricsHttpServer::bind(metrics_addr, Arc::clone(&service), Arc::clone(&ready))
                 .await
                 .map_err(|e| e.to_string())?
-                .with_liveness_sockets(liveness_sockets);
+                .with_liveness_sockets(liveness_sockets)
+                .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
 
         let (agent_server, cancellation_server) = agent_server
             .publish_or_drain(cancellation_server)
@@ -1200,23 +1248,22 @@ where
         };
         let cancellation_fut = async {
             if let Some(srv) = cancellation_server {
-                let result = srv.serve(shutdown_rx.clone()).await;
-                if result.is_err() {
-                    ready.store(false, Ordering::Release);
-                    let _ = shutdown_tx.send(true);
-                }
-                result
+                srv.serve(shutdown_rx.clone()).await
             } else {
                 Ok(())
             }
         };
-        let (agent_res, node_res, http_res, shadow_res, cancellation_res) = tokio::join!(
+        let serve_res = supervise_broker_listeners(
+            &ready,
+            &fatal_shutdown,
+            &shutdown_tx,
             agent_server.serve(shutdown_rx.clone()),
             node_server.serve(shutdown_rx.clone()),
             http_server.serve(shutdown_rx.clone()),
             shadow_fut,
             cancellation_fut,
-        );
+        )
+        .await;
         let _ = shutdown_tx.send(true);
         let _ = flush_handle.await;
         if tokio::time::timeout(LABEL_SWEEP_SHUTDOWN_GRACE, &mut sweep_handle)
@@ -1227,13 +1274,56 @@ where
             sweep_handle.abort();
         }
 
-        agent_res.map_err(|e| e.to_string())?;
-        node_res.map_err(|e| e.to_string())?;
-        http_res.map_err(|e| e.to_string())?;
-        shadow_res.map_err(|e| e.to_string())?;
-        cancellation_res.map_err(|e| e.to_string())?;
+        serve_res.map_err(|e| e.to_string())?;
         Ok(String::new())
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_broker_listeners<FA, FN, FH, FS, FC, E>(
+    ready: &Arc<AtomicBool>,
+    fatal_shutdown: &Arc<AtomicBool>,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    agent_fut: FA,
+    node_fut: FN,
+    http_fut: FH,
+    shadow_fut: FS,
+    cancellation_fut: FC,
+) -> Result<(), E>
+where
+    FA: std::future::Future<Output = Result<(), E>>,
+    FN: std::future::Future<Output = Result<(), E>>,
+    FH: std::future::Future<Output = Result<(), E>>,
+    FS: std::future::Future<Output = Result<(), E>>,
+    FC: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let watch_listener = |name: &'static str, res: Result<(), E>| -> Result<(), E> {
+        if let Err(ref err) = res {
+            eprintln!(
+                "keywarden-broker: fatal listener error in {name}: {err}; triggering full shutdown"
+            );
+            fatal_shutdown.store(true, Ordering::Release);
+            ready.store(false, Ordering::Release);
+            let _ = shutdown_tx.send(true);
+        }
+        res
+    };
+
+    let (agent_res, node_res, http_res, shadow_res, cancellation_res) = tokio::join!(
+        async { watch_listener("agent", agent_fut.await) },
+        async { watch_listener("node", node_fut.await) },
+        async { watch_listener("http", http_fut.await) },
+        async { watch_listener("shadow", shadow_fut.await) },
+        async { watch_listener("cancellation", cancellation_fut.await) },
+    );
+
+    agent_res?;
+    node_res?;
+    http_res?;
+    shadow_res?;
+    cancellation_res?;
+    Ok(())
 }
 
 async fn wait_for_shutdown_signal() {
@@ -1453,9 +1543,10 @@ where
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
     rt.block_on(async move {
-        let server = DbGateServer::bind(cli.socket_path, cli.allowed_uid, service)
-            .map_err(|e| e.to_string())?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = DbGateServer::bind(cli.socket_path, cli.allowed_uid, service)
+            .map_err(|e| e.to_string())?
+            .with_fatal_shutdown(shutdown_tx.clone());
         tokio::spawn(async move {
             wait_for_shutdown_signal().await;
             let _ = shutdown_tx.send(true);
@@ -3224,5 +3315,74 @@ mod tests {
     fn rejects_unknown_role() {
         let err = run(["keywarden", "invalid"].into_iter()).expect_err("unknown role fails");
         assert!(err.contains("unknown role"));
+    }
+
+    #[test]
+    fn broker_supervisor_triggers_full_shutdown_on_any_fatal_listener_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build runtime");
+
+        for failing in ["agent", "node", "http", "shadow", "cancellation"] {
+            rt.block_on(async {
+                let ready = Arc::new(AtomicBool::new(true));
+                let fatal_shutdown = Arc::new(AtomicBool::new(false));
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+                let mk_listener = |name: &'static str| {
+                    let mut rx = shutdown_rx.clone();
+                    async move {
+                        if name == failing {
+                            return Err(format!("{name} fatal accept error: EBADF"));
+                        }
+                        loop {
+                            if *rx.borrow_and_update() {
+                                return Ok(());
+                            }
+                            if rx.changed().await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
+
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    supervise_broker_listeners(
+                        &ready,
+                        &fatal_shutdown,
+                        &shutdown_tx,
+                        mk_listener("agent"),
+                        mk_listener("node"),
+                        mk_listener("http"),
+                        mk_listener("shadow"),
+                        mk_listener("cancellation"),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("supervisor hung instead of shutting down when {failing} failed")
+                });
+
+                assert!(
+                    fatal_shutdown.load(Ordering::Acquire),
+                    "fatal_shutdown must be set when {failing} fails"
+                );
+                assert!(
+                    !ready.load(Ordering::Acquire),
+                    "ready must flip false when {failing} fails"
+                );
+                assert!(
+                    *shutdown_rx.borrow(),
+                    "shutdown must be broadcast when {failing} fails"
+                );
+                let err = res.expect_err("fatal listener error must propagate");
+                assert!(
+                    err.contains(failing),
+                    "error must identify failing listener {failing}, got: {err}"
+                );
+            });
+        }
     }
 }
