@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use async_trait::async_trait;
 use keywarden_token::SpendOutcome;
 use rustls::RootCertStore;
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
@@ -226,6 +227,12 @@ pub struct PostgresStore {
     pg_config: PgConfig,
     tls_connector: Option<MakeRustlsConnect>,
     client: Mutex<Option<Arc<Client>>>,
+    /// Coordinates single-statement queries (shared read lock) with explicit multi-statement
+    /// transactions (exclusive write lock) on the shared connection.
+    tx_lock: RwLock<()>,
+    /// Set while an explicit transaction is open on `client`; if a task is cancelled before
+    /// `COMMIT`/`ROLLBACK` completes, `get_client` discards the dirty connection.
+    tx_dirty: AtomicBool,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -265,6 +272,8 @@ impl PostgresStore {
             pg_config,
             tls_connector,
             client: Mutex::new(None),
+            tx_lock: RwLock::new(()),
+            tx_dirty: AtomicBool::new(false),
         })
     }
 
@@ -313,6 +322,9 @@ impl PostgresStore {
 
     async fn get_client(&self) -> Result<Arc<Client>, BrokerError> {
         let mut guard = self.client.lock().await;
+        if self.tx_dirty.swap(false, Ordering::AcqRel) {
+            *guard = None;
+        }
         if let Some(ref existing) = *guard {
             if !existing.is_closed() {
                 return Ok(Arc::clone(existing));
@@ -437,12 +449,81 @@ impl PostgresStore {
     {
         let attempts = self.cfg.max_retries.max(1);
         for attempt in 1..=attempts {
-            let client = self.get_client().await?;
-            let outcome = match tokio::time::timeout(QUERY_TIMEOUT, f(client, attempt)).await {
-                Ok(res) => res,
-                Err(_) => Err(BrokerError::StoreUnavailable(
-                    "postgres query timed out".to_owned(),
-                )),
+            let outcome = {
+                let _tx_read = self.tx_lock.read().await;
+                let client = self.get_client().await?;
+                match tokio::time::timeout(QUERY_TIMEOUT, f(client, attempt)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(BrokerError::StoreUnavailable(
+                        "postgres query timed out".to_owned(),
+                    )),
+                }
+            };
+            match outcome {
+                Ok(v) => return Ok(v),
+                Err(err) if err.is_retryable() && attempt < attempts => {
+                    self.reset_client().await;
+                    let shift = u32::try_from(attempt - 1).unwrap_or(4).min(4);
+                    tokio::time::sleep(self.cfg.retry_base_delay.saturating_mul(1u32 << shift))
+                        .await;
+                }
+                Err(err) => {
+                    if err.is_retryable() {
+                        self.reset_client().await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(BrokerError::StoreUnavailable(
+            "postgres retry budget exhausted".to_owned(),
+        ))
+    }
+
+    /// Runs an explicit transaction under `tx_lock.write()`, acquiring `keywarden_revocation_order`
+    /// in an earlier statement of the transaction so the subsequent DML sees a fresh MVCC snapshot
+    /// after any racing writer commits (R4).
+    async fn run_with_retry_revocation_tx<T, F, Fut>(&self, mut f: F) -> Result<T, BrokerError>
+    where
+        F: FnMut(Arc<Client>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BrokerError>>,
+    {
+        let attempts = self.cfg.max_retries.max(1);
+        for attempt in 1..=attempts {
+            let outcome = {
+                let _tx_write = self.tx_lock.write().await;
+                let client = self.get_client().await?;
+                self.tx_dirty.store(true, Ordering::Release);
+                let tx_fut = async {
+                    client
+                        .batch_execute(
+                            "BEGIN; SELECT pg_advisory_xact_lock(hashtext('keywarden_revocation_order'))",
+                        )
+                        .await
+                        .map_err(|e| self.classify_pg_error(e))?;
+                    match f(Arc::clone(&client)).await {
+                        Ok(val) => {
+                            client
+                                .batch_execute("COMMIT")
+                                .await
+                                .map_err(|e| self.classify_pg_error(e))?;
+                            self.tx_dirty.store(false, Ordering::Release);
+                            Ok(val)
+                        }
+                        Err(err) => {
+                            if client.batch_execute("ROLLBACK").await.is_ok() {
+                                self.tx_dirty.store(false, Ordering::Release);
+                            }
+                            Err(err)
+                        }
+                    }
+                };
+                match tokio::time::timeout(QUERY_TIMEOUT, tx_fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(BrokerError::StoreUnavailable(
+                        "postgres transaction timed out".to_owned(),
+                    )),
+                }
             };
             match outcome {
                 Ok(v) => return Ok(v),
@@ -1343,21 +1424,20 @@ impl Store for PostgresStore {
         let mut supersede_ssh = false;
         match change.write {
             GrantWrite::Insert => {
-                // B2 + N1 (F-06): A new active SSH grant for (pod, session) atomically supersedes
-                // any prior active SSH grant for the same (pod, session) and writes revocation
-                // tombstones for all of its serials and child_serials under the revocation order
-                // lock in the same statement.
+                // B2 + N1 + R4 (F-06): A new active SSH grant for (pod, session) runs inside an
+                // explicit transaction that acquires `keywarden_revocation_order` first so this
+                // statement takes a fresh MVCC snapshot after any concurrent writer commits,
+                // atomically supersedes prior active SSH grants for (pod, session), and writes
+                // revocation tombstones for all of their serials and child_serials.
                 if grant.kind == GrantKind::Ssh && grant.state == GrantState::Active {
                     supersede_ssh = true;
-                    sql.push_str(concat!(
-                        revocation_order_lock_cte!(),
-                        ", superseded AS (\
+                    sql.push_str(
+                        "superseded AS (\
                          UPDATE \"grant\" SET state = 'revoked', updated_at = GREATEST(updated_at, $16) \
-                         WHERE EXISTS (SELECT 1 FROM lk) \
-                           AND kind = 'ssh' AND pod = $3 AND session = $4 \
+                         WHERE kind = 'ssh' AND pod = $3 AND session = $4 \
                            AND state = 'active' AND id <> $1 \
-                         RETURNING id, pod, nodes, serials, metadata), "
-                    ));
+                         RETURNING id, pod, nodes, serials, metadata), ",
+                    );
                 }
                 sql.push_str(
                     "g AS (INSERT INTO \"grant\" \
@@ -1439,7 +1519,10 @@ impl Store for PostgresStore {
                         rows.tid, rows.ser, rows.gid, rows.pod, rows.nodes, \
                         'superseded by new SSH approval', $16 \
                  FROM ( \
-                     SELECT 'grant:' || s.id || ':' || ser::text AS tid, \
+                     SELECT 'grant:' || s.id || ':' || \
+                            (CASE WHEN ser < 0 \
+                                  THEN ser::numeric + 18446744073709551616 \
+                                  ELSE ser::numeric END)::text AS tid, \
                             ser::bigint AS ser, \
                             s.id AS gid, \
                             s.pod AS pod, \
@@ -1447,7 +1530,9 @@ impl Store for PostgresStore {
                      FROM superseded s, unnest(s.serials) AS ser \
                      UNION ALL \
                      SELECT 'grant:' || s.id || ':' || (cs->>'serial') AS tid, \
-                            (cs->>'serial')::bigint AS ser, \
+                            (CASE WHEN (cs->>'serial')::numeric > 9223372036854775807 \
+                                  THEN (cs->>'serial')::numeric - 18446744073709551616 \
+                                  ELSE (cs->>'serial')::numeric END)::bigint AS ser, \
                             s.id AS gid, \
                             COALESCE(NULLIF(cs->>'pod', ''), s.pod) AS pod, \
                             s.nodes AS nodes \
@@ -1459,6 +1544,7 @@ impl Store for PostgresStore {
                               END \
                           ) AS cs \
                      WHERE (cs->>'serial') ~ '^[0-9]+$' \
+                       AND (cs->>'serial')::numeric <= 18446744073709551615 \
                      UNION ALL \
                      SELECT 'grant:' || s.id || ':superseded' AS tid, \
                             NULL::bigint AS ser, \
@@ -1467,10 +1553,11 @@ impl Store for PostgresStore {
                             s.nodes AS nodes \
                      FROM superseded s \
                      WHERE cardinality(s.serials) = 0 \
-                       AND (jsonb_typeof(s.metadata->'child_serials') <> 'array' \
-                            OR jsonb_array_length(s.metadata->'child_serials') = 0) \
+                       AND (jsonb_typeof(s.metadata->'child_serials') IS DISTINCT FROM 'array' \
+                            OR CASE WHEN jsonb_typeof(s.metadata->'child_serials') = 'array' \
+                                    THEN jsonb_array_length(s.metadata->'child_serials') = 0 \
+                                    ELSE true END) \
                  ) AS rows \
-                 CROSS JOIN lk \
                  WHERE EXISTS (SELECT 1 FROM g) \
                  ON CONFLICT (tombstone_id) DO NOTHING \
                  RETURNING 1)",
@@ -1529,20 +1616,37 @@ impl Store for PostgresStore {
         }
         sql.push_str(" SELECT (SELECT count(*) FROM g)::BIGINT AS n");
         let (sql, params) = (&sql, &params);
-        self.run_with_retry(|client| async move {
-            let row = client
-                .query_one(sql.as_str(), params)
-                .await
-                .map_err(|e| self.classify_pg_error(e))?;
-            let n: i64 = row.get("n");
-            if n == 0 {
-                return Err(self
-                    .missing_or_conflict(Arc::clone(&client), &grant.id)
-                    .await);
-            }
-            Ok(())
-        })
-        .await
+        if supersede_ssh {
+            self.run_with_retry_revocation_tx(|client| async move {
+                let row = client
+                    .query_one(sql.as_str(), params)
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                let n: i64 = row.get("n");
+                if n == 0 {
+                    return Err(self
+                        .missing_or_conflict(Arc::clone(&client), &grant.id)
+                        .await);
+                }
+                Ok(())
+            })
+            .await
+        } else {
+            self.run_with_retry(|client| async move {
+                let row = client
+                    .query_one(sql.as_str(), params)
+                    .await
+                    .map_err(|e| self.classify_pg_error(e))?;
+                let n: i64 = row.get("n");
+                if n == 0 {
+                    return Err(self
+                        .missing_or_conflict(Arc::clone(&client), &grant.id)
+                        .await);
+                }
+                Ok(())
+            })
+            .await
+        }
     }
 
     async fn revoke_grant(
@@ -2234,5 +2338,213 @@ mod tests {
             GrantState::Active,
             "not atomic"
         );
+    }
+
+    /// R1 + R2: PostgreSQL supersede wraps `child_serials >= 2^63` without `bigint` overflow and
+    /// writes the `:superseded` fallback tombstone when `serials` is empty and `child_serials` is
+    /// absent.
+    #[tokio::test]
+    async fn r1_r2_pg_supersede_high_bit_child_serial_and_empty_fallback() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let pg = PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn))
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let mk = |p: &str, id: &str, serials: Vec<u64>, meta: serde_json::Value| GrantChange {
+            write: GrantWrite::Insert,
+            event: None,
+            audit: None,
+            grant: GrantRecord {
+                id: format!("{p}-{id}"),
+                kind: GrantKind::Ssh,
+                pod: p.to_owned(),
+                session: "s1".to_owned(),
+                principal: None,
+                key_fingerprint: None,
+                nodes: vec!["node-a".to_owned()],
+                first_grant_at: now,
+                expires_at: now + time::Duration::minutes(30),
+                state: GrantState::Active,
+                approver: "owner".to_owned(),
+                issuer: "approval-service".to_owned(),
+                serials,
+                metadata: meta,
+                created_at: now,
+                updated_at: now,
+            },
+        };
+
+        // R1: child serial >= 2^63 must wrap to i64 without SQLSTATE 22003.
+        let high_child: u64 = (1_u64 << 63) + 7;
+        let p_high = format!("r1-high-{}", now.unix_timestamp_nanos());
+        let meta = serde_json::json!({
+            "child_serials": [
+                { "pod": "child", "serial": high_child, "thread_id": "t", "session": "c" }
+            ]
+        });
+        pg.write_grant_change(&mk(&p_high, "a", vec![5, high_child], meta))
+            .await
+            .unwrap();
+        pg.write_grant_change(&mk(&p_high, "b", vec![6], serde_json::json!({})))
+            .await
+            .expect("replacement with high-bit child serial must succeed");
+        assert_eq!(
+            pg.get_grant(&format!("{p_high}-a"))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            GrantState::Revoked
+        );
+        assert_eq!(
+            pg.get_grant(&format!("{p_high}-b"))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            GrantState::Active
+        );
+        let tombstones: Vec<u64> = pg
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.grant_id == format!("{p_high}-a"))
+            .filter_map(|r| r.serial)
+            .collect();
+        assert!(tombstones.contains(&5), "parent serial 5 missing");
+        assert!(
+            tombstones.contains(&high_child),
+            "high-bit child serial {high_child} missing: {tombstones:?}"
+        );
+
+        // R2: empty serials + absent child_serials must still write the `:superseded` sentinel.
+        let p_empty = format!("r2-empty-{}", now.unix_timestamp_nanos());
+        pg.write_grant_change(&mk(&p_empty, "a", vec![], serde_json::json!({})))
+            .await
+            .unwrap();
+        pg.write_grant_change(&mk(&p_empty, "b", vec![6], serde_json::json!({})))
+            .await
+            .unwrap();
+        let empty_tombstones: Vec<_> = pg
+            .list_revocations_after(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.grant_id == format!("{p_empty}-a"))
+            .collect();
+        assert_eq!(
+            empty_tombstones.len(),
+            1,
+            "expected 1 fallback tombstone, got {empty_tombstones:?}"
+        );
+        assert!(
+            empty_tombstones[0]
+                .tombstone_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with(":superseded")),
+            "unexpected tombstone id: {:?}",
+            empty_tombstones[0].tombstone_id
+        );
+    }
+
+    /// R4: concurrent SSH grant replacements across separate PostgreSQL connections plus
+    /// concurrent revokes must never leave two active grants or deadlock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r4_pg_concurrent_multi_connection_supersede() {
+        let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+            );
+            return;
+        };
+        let mut stores = Vec::with_capacity(4);
+        for _ in 0..4 {
+            stores.push(Arc::new(
+                PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn.clone()))
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let mk = |p: &str, id: &str, serial: u64| {
+            let now = OffsetDateTime::now_utc();
+            GrantChange {
+                write: GrantWrite::Insert,
+                event: None,
+                audit: None,
+                grant: GrantRecord {
+                    id: format!("{p}-{id}"),
+                    kind: GrantKind::Ssh,
+                    pod: p.to_owned(),
+                    session: "s1".to_owned(),
+                    principal: None,
+                    key_fingerprint: None,
+                    nodes: vec!["node-a".to_owned()],
+                    first_grant_at: now,
+                    expires_at: now + time::Duration::minutes(30),
+                    state: GrantState::Active,
+                    approver: "owner".to_owned(),
+                    issuer: "approval-service".to_owned(),
+                    serials: vec![serial],
+                    metadata: serde_json::json!({}),
+                    created_at: now,
+                    updated_at: now,
+                },
+            }
+        };
+        for i in 0..20 {
+            let p = format!(
+                "r4-m{i}-{}",
+                OffsetDateTime::now_utc().unix_timestamp_nanos()
+            );
+            stores[0].write_grant_change(&mk(&p, "a", 9)).await.unwrap();
+            let mut hs = Vec::new();
+            for k in 0..3_u64 {
+                let s = Arc::clone(&stores[k as usize]);
+                let c = mk(&p, &format!("n{k}"), 100 + k);
+                hs.push(tokio::spawn(async move { s.write_grant_change(&c).await }));
+            }
+            {
+                let s = Arc::clone(&stores[3]);
+                let p_rev = p.clone();
+                hs.push(tokio::spawn(async move {
+                    s.revoke_grant(
+                        &format!("{p_rev}-a"),
+                        &p_rev,
+                        OffsetDateTime::now_utc(),
+                        "r",
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                }));
+            }
+            for h in hs {
+                h.await.unwrap().unwrap();
+            }
+            assert!(
+                stores[0]
+                    .list_revocations_after(0)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.grant_id == format!("{p}-a") && r.serial == Some(9)),
+                "serial 9 tombstone lost on round {i}"
+            );
+            let active = stores[0]
+                .list_active_grants_for_pod(&p, OffsetDateTime::now_utc())
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(active, 1, "round {i} left {active} active grants");
+        }
     }
 }

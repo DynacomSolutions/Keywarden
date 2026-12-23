@@ -2175,15 +2175,19 @@ impl BrokerService {
                     let mut record = existing.ok_or_else(|| {
                         BrokerError::GrantError("grant vanished during update".to_owned())
                     })?;
+                    let updated_node_exp = updated_node_cert_expires_map(
+                        &record.metadata,
+                        &record.nodes,
+                        u64::try_from(record.expires_at.unix_timestamp()).ok(),
+                        &req.nodes,
+                        sign_resp.valid_before,
+                    );
                     record.nodes = sign_resp.approved_nodes.clone();
                     record.expires_at = grant_expires_at;
                     record.serials.push(sign_resp.serial);
                     if let Some(obj) = record.metadata.as_object_mut() {
                         obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
-                        obj.insert(
-                            "node_cert_expires_at".to_owned(),
-                            node_cert_expires_map(&req.nodes, sign_resp.valid_before),
-                        );
+                        obj.insert("node_cert_expires_at".to_owned(), updated_node_exp);
                     }
                     record_approval_token(&mut record.metadata, raw_token);
                     record.updated_at = now;
@@ -2325,13 +2329,17 @@ impl BrokerService {
                     .as_deref(),
                 expected_jti.as_deref(),
             );
+            let updated_node_exp = updated_node_cert_expires_map(
+                &record.metadata,
+                &record.nodes,
+                u64::try_from(record.expires_at.unix_timestamp()).ok(),
+                &req.nodes,
+                sign_resp.valid_before,
+            );
             record.serials.push(sign_resp.serial);
             if let Some(obj) = record.metadata.as_object_mut() {
                 obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
-                obj.insert(
-                    "node_cert_expires_at".to_owned(),
-                    node_cert_expires_map(&req.nodes, sign_resp.valid_before),
-                );
+                obj.insert("node_cert_expires_at".to_owned(), updated_node_exp);
             }
             record.updated_at = now;
             let event = NewGrantEvent {
@@ -6648,13 +6656,20 @@ impl BrokerService {
                 }
             };
 
+            // R3: Backfill missing grant nodes with the pre-renewal `cert_expires_at` before
+            // raising `cert_expires_at`, so pre-upgrade grants without `node_cert_expires_at`
+            // never accidentally extend unready nodes during a partial renewal.
+            let updated_node_exp = updated_node_cert_expires_map(
+                &g.metadata,
+                &g.nodes,
+                Some(cert_expires_at),
+                &ready_nodes,
+                sign_resp.valid_before,
+            );
             g.serials.push(sign_resp.serial);
             if let Some(obj) = g.metadata.as_object_mut() {
                 obj.insert("cert_expires_at".to_owned(), json!(sign_resp.valid_before));
-                obj.insert(
-                    "node_cert_expires_at".to_owned(),
-                    node_cert_expires_map(&ready_nodes, sign_resp.valid_before),
-                );
+                obj.insert("node_cert_expires_at".to_owned(), updated_node_exp);
             }
             g.updated_at = now;
 
@@ -7385,6 +7400,37 @@ fn extract_child_pods(meta: &serde_json::Value) -> Vec<ChildPodEntry> {
 fn node_cert_expires_map(nodes: &[String], valid_before: u64) -> serde_json::Value {
     let mut map = serde_json::Map::with_capacity(nodes.len());
     for node in nodes {
+        map.insert(node.clone(), serde_json::Value::from(valid_before));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Update per-node certificate expiry metadata for a grant, backfilling any existing grant nodes
+/// missing from `node_cert_expires_at` with the prior `cert_expires_at` (or fallback) before
+/// advancing only `renewed_nodes` to `valid_before`.
+fn updated_node_cert_expires_map(
+    metadata: &serde_json::Value,
+    grant_nodes: &[String],
+    fallback_cert_exp: Option<u64>,
+    renewed_nodes: &[String],
+    valid_before: u64,
+) -> serde_json::Value {
+    let mut map = metadata
+        .get("node_cert_expires_at")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| serde_json::Map::with_capacity(grant_nodes.len()));
+    let prior_exp = metadata
+        .get("cert_expires_at")
+        .and_then(serde_json::Value::as_u64)
+        .or(fallback_cert_exp);
+    if let Some(exp) = prior_exp {
+        for node in grant_nodes {
+            map.entry(node.clone())
+                .or_insert_with(|| serde_json::Value::from(exp));
+        }
+    }
+    for node in renewed_nodes {
         map.insert(node.clone(), serde_json::Value::from(valid_before));
     }
     serde_json::Value::Object(map)

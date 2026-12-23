@@ -5166,3 +5166,95 @@ async fn n2_partial_renewal_does_not_extend_unready_node() {
         "node-b (failed attestation) got a renewal"
     );
 }
+
+/// R3: partial renewal of a pre-upgrade grant (no `node_cert_expires_at` map yet) must backfill
+/// unready nodes with the old `cert_expires_at` so they do not inherit the raised `cert_expires_at`.
+#[tokio::test]
+async fn r3_legacy_partial_renewal_does_not_extend_unready_node() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-9999999999a6";
+    let nodes = vec!["node-a".to_owned(), "node-b".to_owned()];
+    rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        30,
+        "jti-r3a-0123456789abcdef",
+    )
+    .await;
+    let tok = make_token(
+        &fx.signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        fx.deployment_id,
+        TokenKind::SshExtend,
+        pod,
+        "s1",
+        nodes.clone(),
+        60,
+        "jti-r3b-0123456789abcdef",
+        OffsetDateTime::now_utc(),
+    );
+    let mut r = resign_req(pod, "s1", &fx.user_key);
+    r.nodes = nodes;
+    r.minutes = Some(60);
+    r.token = Some(tok);
+    fx.service.request_ssh(peer_for(pod), r).await.unwrap();
+    let mut att = fx
+        .store
+        .get_node_attestation("node-b")
+        .await
+        .unwrap()
+        .unwrap();
+    att.sshd_config_ok = false;
+    fx.store.upsert_node_attestation(&att).await.unwrap();
+
+    let w = TempDir::new().unwrap();
+    let st = Arc::new(InMemoryStore::new());
+    let mut old = fx
+        .store
+        .list_active_grants(OffsetDateTime::now_utc())
+        .await
+        .unwrap()
+        .remove(0);
+    old.metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("node_cert_expires_at");
+    st.insert_grant(&old).await.unwrap();
+    for n in ["node-a", "node-b"] {
+        let x = fx.store.get_node_attestation(n).await.unwrap().unwrap();
+        st.upsert_node_attestation(&x).await.unwrap();
+    }
+    let svc = BrokerService::new(
+        BrokerConfig::new(
+            fx.deployment_id,
+            fx.signer.issuer_keys.clone(),
+            fx.signer.node_keys.clone(),
+        ),
+        Arc::clone(&st) as Arc<dyn Store>,
+        SignerClient::new(&fx.signer.socket_path, current_uid()),
+        RevokeSpool::open(w.path().join("sp")).unwrap(),
+    )
+    .unwrap();
+    let before_a = svc.list_grant_expiries("node-a").await.unwrap()[0].expires_at;
+    let before_b = svc.list_grant_expiries("node-b").await.unwrap()[0].expires_at;
+    tokio::time::sleep(StdDuration::from_millis(2100)).await;
+    assert_eq!(
+        svc.resign_expiring_ssh_grants(StdDuration::from_secs(70 * 60))
+            .await
+            .unwrap(),
+        1
+    );
+    let after_a = svc.list_grant_expiries("node-a").await.unwrap()[0].expires_at;
+    let after_b = svc.list_grant_expiries("node-b").await.unwrap()[0].expires_at;
+    assert!(
+        after_a > before_a,
+        "healthy node-a did not receive renewed expiry ({before_a} -> {after_a})"
+    );
+    assert_eq!(
+        after_b, before_b,
+        "legacy grant node-b (failed attestation) got a renewal"
+    );
+}
