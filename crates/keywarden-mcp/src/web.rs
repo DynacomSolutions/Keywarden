@@ -1,7 +1,8 @@
 //! Built-in private HTTP server for Keywarden approval, status and revoke cards.
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -10,6 +11,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::broker::{
     validate_grant_scope, ApprovePendingRequest, BrokerClient, BrokerError, DenyPendingRequest,
@@ -33,13 +37,57 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+const WWW_AUTHENTICATE_BEARER: &str = "Bearer realm=\"keywarden\"";
+
+/// Owner authentication configuration for [`WebServer`].
+///
+/// The web UI fails closed at bind time unless a non-empty bearer token and
+/// owner principal are configured.
+#[derive(Clone)]
+pub struct WebAuthConfig {
+    bearer_token: Zeroizing<String>,
+    owner_principal: String,
+}
+
+impl WebAuthConfig {
+    /// Creates a web authentication configuration with a bearer token and owner principal.
+    #[must_use]
+    pub fn new(bearer_token: impl Into<String>, owner_principal: impl Into<String>) -> Self {
+        Self {
+            bearer_token: Zeroizing::new(bearer_token.into()),
+            owner_principal: owner_principal.into(),
+        }
+    }
+
+    /// Returns the configured authenticated owner principal recorded on approvals and denials.
+    #[must_use]
+    pub fn owner_principal(&self) -> &str {
+        &self.owner_principal
+    }
+}
+
+impl fmt::Debug for WebAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebAuthConfig")
+            .field("bearer_token", &"[REDACTED]")
+            .field("owner_principal", &self.owner_principal)
+            .finish()
+    }
+}
+
 /// Configuration for [`WebServer`].
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     /// Listen address, for example `127.0.0.1:8080` or `127.0.0.1:0`.
     pub listen_addr: String,
-    /// Optional external base URL used for deep links inside cards.
+    /// Optional external base URL used for deep links inside cards and added to Host/Origin allowlists.
     pub base_url: Option<String>,
+    /// Required owner authentication configuration. [`WebServer::bind`] fails closed when `None`.
+    pub auth: Option<WebAuthConfig>,
+    /// Explicit allowlist of permitted HTTP `Host` header values (`host` or `host:port`).
+    pub allowed_hosts: Vec<String>,
+    /// Explicit allowlist of permitted HTTP `Origin` values (`http://...` or `https://...`).
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for WebConfig {
@@ -47,7 +95,28 @@ impl Default for WebConfig {
         Self {
             listen_addr: DEFAULT_WEB_LISTEN.to_owned(),
             base_url: None,
+            auth: None,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
         }
+    }
+}
+
+struct WebSecurityPolicy {
+    token_sha256: Zeroizing<[u8; 32]>,
+    owner_principal: String,
+    allowed_hosts: BTreeSet<String>,
+    allowed_origins: BTreeSet<String>,
+}
+
+impl fmt::Debug for WebSecurityPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSecurityPolicy")
+            .field("token_sha256", &"[REDACTED]")
+            .field("owner_principal", &self.owner_principal)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("allowed_origins", &self.allowed_origins)
+            .finish()
     }
 }
 
@@ -59,6 +128,7 @@ pub struct WebServer {
     broker: Arc<dyn BrokerClient>,
     metrics: Arc<Metrics>,
     base_url: Option<String>,
+    security: Arc<WebSecurityPolicy>,
 }
 
 /// Handle to a [`WebServer`] running on a background thread.
@@ -109,14 +179,13 @@ struct HttpResponse {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
+    www_authenticate: Option<&'static str>,
     body: Vec<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApproveBody {
-    #[serde(default)]
-    approver: Option<String>,
     #[serde(default)]
     minutes: Option<u32>,
     #[serde(default)]
@@ -131,26 +200,102 @@ struct ApproveBody {
 #[serde(deny_unknown_fields)]
 struct DenyBody {
     #[serde(default)]
-    approver: Option<String>,
-    #[serde(default)]
     reason: Option<String>,
 }
 
 impl WebServer {
     /// Binds the TCP listener for the built-in web UI.
+    ///
+    /// Fails closed if owner authentication or Host/Origin allowlists are missing or invalid.
     pub fn bind(
         config: WebConfig,
         broker: Arc<dyn BrokerClient>,
         metrics: Arc<Metrics>,
     ) -> std::io::Result<Self> {
+        let auth = config.auth.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "web UI authentication must be configured (fail closed)",
+            )
+        })?;
+        validate_bearer_token(&auth.bearer_token)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        validate_owner_principal(&auth.owner_principal)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+
+        let base_origin_and_host = match config.base_url.as_deref() {
+            Some(raw) => Some(
+                extract_origin_from_url(raw)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
+            ),
+            None => None,
+        };
+
+        let mut allowed_hosts = BTreeSet::new();
+        for host in &config.allowed_hosts {
+            let normalized = normalize_host(host)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            allowed_hosts.insert(normalized);
+        }
+
+        let mut allowed_origins = BTreeSet::new();
+        for origin in &config.allowed_origins {
+            let (normalized_origin, normalized_host) = normalize_strict_origin(origin)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            allowed_origins.insert(normalized_origin);
+            if config.allowed_hosts.is_empty() {
+                allowed_hosts.insert(normalized_host);
+            }
+        }
+
+        if let Some((ref base_origin, ref base_host)) = base_origin_and_host {
+            allowed_hosts.insert(base_host.clone());
+            allowed_origins.insert(base_origin.clone());
+        }
+
         let listener = TcpListener::bind(&config.listen_addr)?;
         let local_addr = listener.local_addr()?;
+
+        if local_addr.ip().is_loopback()
+            && config.allowed_hosts.is_empty()
+            && config.allowed_origins.is_empty()
+        {
+            let local_host = local_addr.to_string().to_ascii_lowercase();
+            let localhost_host = format!("localhost:{}", local_addr.port());
+            allowed_hosts.insert(local_host.clone());
+            allowed_hosts.insert(localhost_host.clone());
+            allowed_origins.insert(format!("http://{local_host}"));
+            allowed_origins.insert(format!("http://{localhost_host}"));
+        }
+
+        if allowed_hosts.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "web UI requires explicit allowed_hosts, allowed_origins, or base_url for non-loopback listeners",
+            ));
+        }
+        if allowed_origins.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "web UI requires explicit allowed_origins or base_url when allowed_hosts is configured",
+            ));
+        }
+
+        let token_sha256: [u8; 32] = Sha256::digest(auth.bearer_token.as_bytes()).into();
+        let security = Arc::new(WebSecurityPolicy {
+            token_sha256: Zeroizing::new(token_sha256),
+            owner_principal: auth.owner_principal,
+            allowed_hosts,
+            allowed_origins,
+        });
+
         Ok(Self {
             listener,
             local_addr,
             broker,
             metrics,
             base_url: config.base_url,
+            security,
         })
     }
 
@@ -208,11 +353,12 @@ impl WebServer {
             let broker = Arc::clone(&self.broker);
             let metrics = Arc::clone(&self.metrics);
             let base_url = self.base_url.clone();
+            let security = Arc::clone(&self.security);
             let spawn_res = thread::Builder::new()
                 .name("keywarden-web-conn".to_owned())
                 .spawn(move || {
                     let _guard = guard;
-                    handle_connection(stream, &broker, &metrics, base_url.as_deref());
+                    handle_connection(stream, &broker, &metrics, base_url.as_deref(), &security);
                 });
             if spawn_res.is_err() {
                 self.metrics.record_web_request("overloaded", 503);
@@ -260,6 +406,7 @@ fn handle_connection(
     broker: &Arc<dyn BrokerClient>,
     metrics: &Arc<Metrics>,
     base_url: Option<&str>,
+    security: &WebSecurityPolicy,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -275,7 +422,7 @@ fn handle_connection(
         }
     };
 
-    let (route_label, resp) = route_request(&req, broker, metrics, base_url);
+    let (route_label, resp) = route_request(&req, broker, metrics, base_url, security);
     metrics.record_web_request(route_label, resp.status);
     let _ = write_http_response(&mut stream, &resp);
 }
@@ -285,37 +432,11 @@ fn route_request(
     broker: &Arc<dyn BrokerClient>,
     metrics: &Arc<Metrics>,
     base_url: Option<&str>,
+    security: &WebSecurityPolicy,
 ) -> (&'static str, HttpResponse) {
     let path = req.path.split('?').next().unwrap_or(req.path.as_str());
 
     match (req.method.as_str(), path) {
-        ("GET", "/") => (
-            "/",
-            HttpResponse {
-                status: 200,
-                reason: "OK",
-                content_type: "text/html; charset=utf-8",
-                body: INDEX_HTML.as_bytes().to_vec(),
-            },
-        ),
-        ("GET", "/style.css") => (
-            "/style.css",
-            HttpResponse {
-                status: 200,
-                reason: "OK",
-                content_type: "text/css; charset=utf-8",
-                body: STYLE_CSS.as_bytes().to_vec(),
-            },
-        ),
-        ("GET", "/app.js") => (
-            "/app.js",
-            HttpResponse {
-                status: 200,
-                reason: "OK",
-                content_type: "application/javascript; charset=utf-8",
-                body: APP_JS.as_bytes().to_vec(),
-            },
-        ),
         ("GET", "/healthz") => (
             "/healthz",
             json_response(200, "OK", &json!({ "status": "ok" })),
@@ -326,54 +447,113 @@ fn route_request(
                 status: 200,
                 reason: "OK",
                 content_type: "text/plain; version=0.0.4; charset=utf-8",
+                www_authenticate: None,
                 body: metrics.render_prometheus().into_bytes(),
             },
         ),
-        ("GET", "/api/cards") => {
-            let status_res = broker.status(None);
-            let pending_res = broker.list_pending();
-            match (status_res, pending_res) {
-                (Ok(status), Ok(pending)) => {
-                    let status_card = StatusCard::from_broker_status(&status);
-                    let approvals: Vec<ApprovalCard> = pending
-                        .iter()
-                        .map(|p| ApprovalCard::from_pending(p, base_url))
-                        .collect();
-                    let requests: Vec<RequestCard> = pending
-                        .iter()
-                        .map(|p| RequestCard::from_pending(p, base_url))
-                        .collect();
+        _ => {
+            let validated_host = match check_allowed_host(req, security) {
+                Ok(host) => host,
+                Err(msg) => {
+                    return (
+                        "forbidden_host",
+                        json_response(403, "Forbidden", &json!({ "error": msg })),
+                    );
+                }
+            };
+
+            match (req.method.as_str(), path) {
+                ("GET", "/") => (
+                    "/",
+                    HttpResponse {
+                        status: 200,
+                        reason: "OK",
+                        content_type: "text/html; charset=utf-8",
+                        www_authenticate: None,
+                        body: INDEX_HTML.as_bytes().to_vec(),
+                    },
+                ),
+                ("GET", "/style.css") => (
+                    "/style.css",
+                    HttpResponse {
+                        status: 200,
+                        reason: "OK",
+                        content_type: "text/css; charset=utf-8",
+                        www_authenticate: None,
+                        body: STYLE_CSS.as_bytes().to_vec(),
+                    },
+                ),
+                ("GET", "/app.js") => (
+                    "/app.js",
+                    HttpResponse {
+                        status: 200,
+                        reason: "OK",
+                        content_type: "application/javascript; charset=utf-8",
+                        www_authenticate: None,
+                        body: APP_JS.as_bytes().to_vec(),
+                    },
+                ),
+                ("GET", "/api/cards") => {
+                    if let Err(msg) = check_bearer_auth(req, security) {
+                        return ("/api/cards", unauthorized_response(msg));
+                    }
+                    let status_res = broker.status(None);
+                    let pending_res = broker.list_pending();
+                    match (status_res, pending_res) {
+                        (Ok(status), Ok(pending)) => {
+                            let status_card = StatusCard::from_broker_status(&status);
+                            let approvals: Vec<ApprovalCard> = pending
+                                .iter()
+                                .map(|p| ApprovalCard::from_pending(p, base_url))
+                                .collect();
+                            let requests: Vec<RequestCard> = pending
+                                .iter()
+                                .map(|p| RequestCard::from_pending(p, base_url))
+                                .collect();
+                            (
+                                "/api/cards",
+                                json_response(
+                                    200,
+                                    "OK",
+                                    &json!({
+                                        "card_version": CARD_VERSION,
+                                        "status": status_card,
+                                        "approvals": approvals,
+                                        "requests": requests
+                                    }),
+                                ),
+                            )
+                        }
+                        (Err(e), _) | (_, Err(e)) => ("/api/cards", broker_error_response(&e)),
+                    }
+                }
+                ("POST", p) => {
+                    handle_post_action(req, p, &validated_host, broker, metrics, base_url, security)
+                }
+                _ => {
+                    if path.starts_with("/api/") {
+                        if let Err(msg) = check_bearer_auth(req, security) {
+                            return ("not_found", unauthorized_response(msg));
+                        }
+                    }
                     (
-                        "/api/cards",
-                        json_response(
-                            200,
-                            "OK",
-                            &json!({
-                                "card_version": CARD_VERSION,
-                                "status": status_card,
-                                "approvals": approvals,
-                                "requests": requests
-                            }),
-                        ),
+                        "not_found",
+                        json_response(404, "Not Found", &json!({ "error": "route not found" })),
                     )
                 }
-                (Err(e), _) | (_, Err(e)) => ("/api/cards", broker_error_response(&e)),
             }
         }
-        ("POST", p) => handle_post_action(req, p, broker, metrics, base_url),
-        _ => (
-            "not_found",
-            json_response(404, "Not Found", &json!({ "error": "route not found" })),
-        ),
     }
 }
 
 fn handle_post_action(
     req: &HttpRequest,
     path: &str,
+    validated_host: &str,
     broker: &Arc<dyn BrokerClient>,
     metrics: &Arc<Metrics>,
     base_url: Option<&str>,
+    security: &WebSecurityPolicy,
 ) -> (&'static str, HttpResponse) {
     let approve_match = strip_prefix_and_suffix(path, "/api/requests/", "/approve")
         .map(|id| ("/api/requests/:id/approve", id))
@@ -382,7 +562,11 @@ fn handle_post_action(
                 .map(|id| ("/api/approvals/:id/approve", id))
         });
     if let Some((route_label, raw_id)) = approve_match {
-        if let Err(msg) = check_same_origin(req, base_url) {
+        if let Err(msg) = check_bearer_auth(req, security) {
+            metrics.record_web_card_action("approve", "unauthorized");
+            return (route_label, unauthorized_response(msg));
+        }
+        if let Err(msg) = check_allowed_origin(req, validated_host, security) {
             metrics.record_web_card_action("approve", "forbidden");
             return (
                 route_label,
@@ -456,7 +640,7 @@ fn handle_post_action(
         }
         let approve_req = ApprovePendingRequest {
             request_id: id,
-            approver: body.approver.unwrap_or_else(|| "owner".to_owned()),
+            approver: security.owner_principal.clone(),
             minutes: body.minutes,
             grant_scope: body.grant_scope,
             thread_id: effective_thread_id,
@@ -486,7 +670,11 @@ fn handle_post_action(
     }
 
     if let Some(raw_id) = strip_prefix_and_suffix(path, "/api/requests/", "/deny") {
-        if let Err(msg) = check_same_origin(req, base_url) {
+        if let Err(msg) = check_bearer_auth(req, security) {
+            metrics.record_web_card_action("deny", "unauthorized");
+            return ("/api/requests/:id/deny", unauthorized_response(msg));
+        }
+        if let Err(msg) = check_allowed_origin(req, validated_host, security) {
             metrics.record_web_card_action("deny", "forbidden");
             return (
                 "/api/requests/:id/deny",
@@ -522,7 +710,7 @@ fn handle_post_action(
         };
         let deny_req = DenyPendingRequest {
             request_id: id,
-            approver: body.approver.unwrap_or_else(|| "owner".to_owned()),
+            approver: security.owner_principal.clone(),
             reason: body.reason,
         };
         return match broker.deny_pending(&deny_req) {
@@ -542,7 +730,11 @@ fn handle_post_action(
     }
 
     if let Some(raw_id) = strip_prefix_and_suffix(path, "/api/grants/", "/revoke") {
-        if let Err(msg) = check_same_origin(req, base_url) {
+        if let Err(msg) = check_bearer_auth(req, security) {
+            metrics.record_web_card_action("revoke", "unauthorized");
+            return ("/api/grants/:id/revoke", unauthorized_response(msg));
+        }
+        if let Err(msg) = check_allowed_origin(req, validated_host, security) {
             metrics.record_web_card_action("revoke", "forbidden");
             return (
                 "/api/grants/:id/revoke",
@@ -588,6 +780,12 @@ fn handle_post_action(
         };
     }
 
+    if path.starts_with("/api/") {
+        if let Err(msg) = check_bearer_auth(req, security) {
+            return ("not_found", unauthorized_response(msg));
+        }
+    }
+
     (
         "not_found",
         json_response(404, "Not Found", &json!({ "error": "route not found" })),
@@ -606,8 +804,136 @@ fn check_json_content_type(req: &HttpRequest) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validates that a mutating `POST` request comes from the same origin (fail-closed).
-fn check_same_origin(req: &HttpRequest, base_url: Option<&str>) -> Result<(), &'static str> {
+fn validate_bearer_token(token: &str) -> Result<(), &'static str> {
+    if token.is_empty()
+        || token.trim() != token
+        || token
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return Err("web UI bearer token must be non-empty without whitespace or control characters");
+    }
+    Ok(())
+}
+
+fn validate_owner_principal(principal: &str) -> Result<(), &'static str> {
+    if principal.is_empty()
+        || principal.trim() != principal
+        || principal.chars().any(char::is_control)
+    {
+        return Err("web UI owner principal must be non-empty, trimmed and without control characters");
+    }
+    Ok(())
+}
+
+fn normalize_host(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.contains("://")
+        || trimmed.contains(['/', '?', '#', '@', '*'])
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err("invalid allowed host entry");
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn normalize_strict_origin(raw: &str) -> Result<(String, String), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err("invalid allowed origin entry");
+    }
+    let (scheme, rest) = split_http_scheme(trimmed).ok_or("origin must use http:// or https://")?;
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@', '*'])
+        || rest
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err("origin must be scheme://host[:port] with no path, query, or userinfo");
+    }
+    let authority = rest.to_ascii_lowercase();
+    Ok((format!("{scheme}://{authority}"), authority))
+}
+
+fn extract_origin_from_url(raw_url: &str) -> Result<(String, String), &'static str> {
+    let trimmed = raw_url.trim();
+    let (scheme, rest) = split_http_scheme(trimmed).ok_or("URL must use http:// or https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty()
+        || authority.contains(['@', '*'])
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err("URL has invalid authority");
+    }
+    let authority_lower = authority.to_ascii_lowercase();
+    Ok((format!("{scheme}://{authority_lower}"), authority_lower))
+}
+
+fn split_http_scheme(raw: &str) -> Option<(&'static str, &str)> {
+    let (scheme_raw, rest) = raw.split_once("://")?;
+    if scheme_raw.eq_ignore_ascii_case("https") {
+        Some(("https", rest))
+    } else if scheme_raw.eq_ignore_ascii_case("http") {
+        Some(("http", rest))
+    } else {
+        None
+    }
+}
+
+/// Validates that the request `Host` header is explicitly allowlisted (blocks DNS rebinding).
+fn check_allowed_host(
+    req: &HttpRequest,
+    security: &WebSecurityPolicy,
+) -> Result<String, &'static str> {
+    let Some(raw_host) = req.headers.get("host") else {
+        return Err("missing Host header");
+    };
+    let host = normalize_host(raw_host.trim()).map_err(|_| "invalid Host header")?;
+    if !security.allowed_hosts.contains(&host) {
+        return Err("Host header is not in configured allowlist");
+    }
+    Ok(host)
+}
+
+/// Verifies the owner bearer token using constant-time SHA-256 digest comparison.
+fn check_bearer_auth(
+    req: &HttpRequest,
+    security: &WebSecurityPolicy,
+) -> Result<(), &'static str> {
+    let Some(raw_auth) = req.headers.get("authorization") else {
+        return Err("missing Authorization Bearer token");
+    };
+    let mut parts = raw_auth.split_whitespace();
+    let Some(scheme) = parts.next() else {
+        return Err("missing Authorization Bearer token");
+    };
+    let Some(token) = parts.next() else {
+        return Err("invalid Authorization header format");
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || parts.next().is_some() || token.is_empty() {
+        return Err("Authorization header must be 'Bearer <token>'");
+    }
+    let candidate_sha256: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    if bool::from(candidate_sha256.ct_eq(&*security.token_sha256)) {
+        Ok(())
+    } else {
+        Err("invalid bearer token")
+    }
+}
+
+/// Validates that a mutating `POST` request comes from an explicitly allowlisted origin matching
+/// the already-allowlisted `Host` header (fail-closed against DNS rebinding and CSRF).
+fn check_allowed_origin(
+    req: &HttpRequest,
+    validated_host: &str,
+    security: &WebSecurityPolicy,
+) -> Result<(), &'static str> {
     if let Some(sec_fetch_site) = req.headers.get("sec-fetch-site") {
         let lower = sec_fetch_site.trim().to_ascii_lowercase();
         if lower != "same-origin" {
@@ -615,65 +941,28 @@ fn check_same_origin(req: &HttpRequest, base_url: Option<&str>) -> Result<(), &'
         }
     }
 
-    let expected_host = req
-        .headers
-        .get("host")
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty());
-    let base_host = base_url.and_then(extract_authority);
-
     if let Some(origin) = req.headers.get("origin") {
-        let Some(origin_host) = extract_authority(origin) else {
+        let Ok((normalized_origin, origin_host)) = normalize_strict_origin(origin.trim()) else {
             return Err("invalid Origin header");
         };
-        if !authority_matches(&origin_host, expected_host.as_deref(), base_host.as_deref()) {
-            return Err("cross-origin POST rejected by Origin check");
+        if !security.allowed_origins.contains(&normalized_origin) || origin_host != validated_host {
+            return Err("cross-origin POST rejected by Origin allowlist check");
         }
         return Ok(());
     }
 
     if let Some(referer) = req.headers.get("referer") {
-        let Some(referer_host) = extract_authority(referer) else {
+        let Ok((normalized_origin, referer_host)) = extract_origin_from_url(referer) else {
             return Err("invalid Referer header");
         };
-        if !authority_matches(
-            &referer_host,
-            expected_host.as_deref(),
-            base_host.as_deref(),
-        ) {
-            return Err("cross-origin POST rejected by Referer check");
+        if !security.allowed_origins.contains(&normalized_origin) || referer_host != validated_host
+        {
+            return Err("cross-origin POST rejected by Referer allowlist check");
         }
         return Ok(());
     }
 
     Err("missing Origin or Referer header")
-}
-
-fn authority_matches(candidate: &str, host: Option<&str>, base_host: Option<&str>) -> bool {
-    if let Some(h) = host {
-        if candidate == h {
-            return true;
-        }
-    }
-    if let Some(b) = base_host {
-        if candidate == b {
-            return true;
-        }
-    }
-    false
-}
-
-fn extract_authority(raw_url: &str) -> Option<String> {
-    let trimmed = raw_url.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?.trim();
-    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    Some(authority.to_ascii_lowercase())
 }
 
 fn decode_and_validate_id(raw: &str) -> Result<String, &'static str> {
@@ -760,6 +1049,18 @@ fn json_response(status: u16, reason: &'static str, value: &serde_json::Value) -
         status,
         reason,
         content_type: "application/json; charset=utf-8",
+        www_authenticate: None,
+        body,
+    }
+}
+
+fn unauthorized_response(msg: &'static str) -> HttpResponse {
+    let body = serde_json::to_vec(&json!({ "error": msg })).expect("JSON response serializes");
+    HttpResponse {
+        status: 401,
+        reason: "Unauthorized",
+        content_type: "application/json; charset=utf-8",
+        www_authenticate: Some(WWW_AUTHENTICATE_BEARER),
         body,
     }
 }
@@ -861,7 +1162,20 @@ fn read_http_request(
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            let key = name.trim().to_ascii_lowercase();
+            if key == "transfer-encoding" {
+                return Err((
+                    400,
+                    "Bad Request",
+                    "Transfer-Encoding is not supported",
+                ));
+            }
+            if is_single_value_security_header(&key) && headers.contains_key(&key) {
+                return Err((400, "Bad Request", "duplicate security-critical HTTP header"));
+            }
+            headers.insert(key, value.trim().to_owned());
+        } else {
+            return Err((400, "Bad Request", "malformed HTTP header line"));
         }
     }
 
@@ -894,11 +1208,28 @@ fn read_http_request(
     }))
 }
 
+fn is_single_value_security_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "authorization"
+            | "origin"
+            | "referer"
+            | "content-length"
+            | "content-type"
+            | "sec-fetch-site"
+    )
+}
+
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
+    let www_auth_line = resp
+        .www_authenticate
+        .map_or_else(String::new, |v| format!("WWW-Authenticate: {v}\r\n"));
     let head = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
+         {}\
          Content-Security-Policy: {}\r\n\
          X-Frame-Options: DENY\r\n\
          X-Content-Type-Options: nosniff\r\n\
@@ -909,6 +1240,7 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
         resp.reason,
         resp.content_type,
         resp.body.len(),
+        www_auth_line,
         CSP_HEADER
     );
     stream.write_all(head.as_bytes())?;

@@ -2,12 +2,55 @@
 
 (function () {
   const banner = document.getElementById("banner");
+  const authForm = document.getElementById("auth-form");
+  const authTokenInput = document.getElementById("auth-token-input");
+  const authClearBtn = document.getElementById("auth-clear-btn");
+  const authStatus = document.getElementById("auth-status");
   const healthRow = document.getElementById("health-row");
   const nodesRow = document.getElementById("nodes-row");
   const approvalsList = document.getElementById("approvals-list");
   const grantsList = document.getElementById("grants-list");
   const refreshBtn = document.getElementById("refresh-btn");
   const revokeAllBtn = document.getElementById("revoke-all-btn");
+
+  const TOKEN_STORAGE_KEY = "keywarden_owner_bearer_token";
+
+  function getBearerToken() {
+    try {
+      return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function setBearerToken(token) {
+    try {
+      if (token) {
+        window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+      } else {
+        window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      }
+    } catch (_) {
+      // sessionStorage may be disabled in restricted browsing contexts.
+    }
+    updateAuthStatus();
+  }
+
+  function updateAuthStatus() {
+    if (!authStatus) return;
+    authStatus.textContent = getBearerToken()
+      ? "Owner token loaded in this browser tab session."
+      : "Sign in with the configured owner bearer token to load cards and take actions.";
+  }
+
+  function authHeaders(extra) {
+    const headers = Object.assign({}, extra || {});
+    const token = getBearerToken();
+    if (token) {
+      headers.Authorization = "Bearer " + token;
+    }
+    return headers;
+  }
 
   function showBanner(text) {
     banner.textContent = text;
@@ -61,7 +104,7 @@
   async function postJson(path, payload) {
     const res = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(payload || {})
     });
     const data = await res.json().catch(function () { return {}; });
@@ -196,7 +239,6 @@
                   .filter(function (item) { return item.length > 0; })
               : [];
             const payload = {
-              approver: "owner",
               minutes: Number.isFinite(mins) ? mins : card.duration_cap_minutes,
               grant_scope: selectedScope,
               target_threads: targetThreads
@@ -219,9 +261,7 @@
         denyBtn.textContent = "Deny";
         denyBtn.addEventListener("click", async function () {
           try {
-            await postJson("/api/requests/" + encodeURIComponent(card.request_id) + "/deny", {
-              approver: "owner"
-            });
+            await postJson("/api/requests/" + encodeURIComponent(card.request_id) + "/deny", {});
             showBanner("Denied " + card.request_id + ".");
             await loadCards();
           } catch (err) {
@@ -294,8 +334,17 @@
   }
 
   async function loadCards() {
+    if (!getBearerToken()) {
+      updateAuthStatus();
+      return;
+    }
     try {
-      const res = await fetch("/api/cards", { headers: { Accept: "application/json" } });
+      const res = await fetch("/api/cards", {
+        headers: authHeaders({ Accept: "application/json" })
+      });
+      if (res.status === 401) {
+        throw new Error("Unauthorized (check owner bearer token)");
+      }
       if (!res.ok) {
         throw new Error("HTTP " + res.status);
       }
@@ -308,6 +357,34 @@
     } catch (err) {
       showBanner("Failed to load cards: " + err.message);
     }
+  }
+
+  if (authForm) {
+    authForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const candidate = authTokenInput ? authTokenInput.value.trim() : "";
+      if (!candidate) {
+        showBanner("Enter a non-empty owner bearer token.");
+        return;
+      }
+      setBearerToken(candidate);
+      if (authTokenInput) {
+        authTokenInput.value = "";
+      }
+      showBanner("Owner token saved for this tab session.");
+      await loadCards();
+    });
+  }
+
+  if (authClearBtn) {
+    authClearBtn.addEventListener("click", function () {
+      setBearerToken("");
+      clearNode(healthRow);
+      clearNode(approvalsList);
+      clearNode(grantsList);
+      nodesRow.textContent = "";
+      showBanner("Signed out.");
+    });
   }
 
   refreshBtn.addEventListener("click", function () {
@@ -324,5 +401,6 @@
     }
   });
 
+  updateAuthStatus();
   loadCards();
 })();
