@@ -3617,3 +3617,238 @@ fn rereview_f5_userdb_readonly_known_user_and_zero_state_for_unknown_names() {
         "unknown-name userdb lookups must not persist reservations to uid_map.json"
     );
 }
+
+// ===== Re-review #2 regression tests (R1, R2, R3) =====
+
+struct Rr2Spool(Vec<(u64, Option<u64>, Option<String>)>);
+
+impl keywarden_node::BrokerClient for Rr2Spool {
+    fn list_revocations(
+        &self,
+        _after: u64,
+        _node: Option<&str>,
+    ) -> Result<keywarden_node::RevocationFeed, NodeError> {
+        Ok(keywarden_node::RevocationFeed {
+            entries: self
+                .0
+                .iter()
+                .map(|e| RevocationEntry {
+                    id: e.0,
+                    serial: e.1,
+                    user: e.2.clone(),
+                    tombstone_id: None,
+                })
+                .collect(),
+            incomplete: false,
+        })
+    }
+
+    fn submit_attestation(&self, _token: &str) -> Result<(), NodeError> {
+        Ok(())
+    }
+}
+
+struct Rr2DownBroker;
+
+impl keywarden_node::BrokerClient for Rr2DownBroker {
+    fn list_revocations(
+        &self,
+        _after: u64,
+        _node: Option<&str>,
+    ) -> Result<keywarden_node::RevocationFeed, NodeError> {
+        Err(NodeError::Broker("down".into()))
+    }
+
+    fn submit_attestation(&self, _token: &str) -> Result<(), NodeError> {
+        Ok(())
+    }
+}
+
+fn rr2_sess(id: &str, serial: u64) -> ActiveSession {
+    let mut s = rev_sess(id, REV_U);
+    s.serial = Some(serial);
+    s
+}
+
+#[test]
+fn rereview2_r1_probe1_inflight_with_open_sibling_same_serial() {
+    let (_t, cfg) = rev_setup();
+    rr_login(&cfg, REV_U, "a", "101", REV_T - 600);
+    let rt = rev_rt_with(vec![rr2_sess("A", 101)]);
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), Some(REV_U.into()))],
+        incomplete: false,
+    };
+    let krl = FnKrl(|| {
+        rr_login(&cfg, REV_U, "a", "101", REV_T);
+        Ok(())
+    });
+    sync_revocations_once_at(&cfg, &b, &krl, &rt, REV_T).unwrap();
+    assert!(rev_ids(&rt, REV_U).is_empty(), "sibling A must be ended");
+
+    // Second SSH session B on the same revoked serial 101 registers after A was ended.
+    rt.active
+        .lock()
+        .unwrap()
+        .insert(REV_U.into(), vec![rr2_sess("B", 101)]);
+    for i in 1..6 {
+        sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + i * 60).unwrap();
+    }
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "sibling session B on revoked serial 101 must be terminated"
+    );
+}
+
+#[test]
+fn rereview2_r1_probe2_record_written_after_scan_same_second() {
+    let (_t, cfg) = rev_setup();
+    let rt = idle_session_runtime();
+    let b = FeedBroker {
+        entries: vec![(1, Some(101), Some(REV_U.into()))],
+        incomplete: false,
+    };
+    sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T).unwrap();
+    rr_login(&cfg, REV_U, "a", "101", REV_T);
+    rt.active
+        .lock()
+        .unwrap()
+        .insert(REV_U.into(), vec![rr2_sess("B", 101)]);
+    for i in 1..6 {
+        sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + i * 60).unwrap();
+    }
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "session B written after scan in same second must be terminated"
+    );
+}
+
+#[test]
+fn rereview2_r1_probe3_corrupt_unrelated_record_and_spooled_serial() {
+    let (_t, cfg) = rev_setup();
+    rr_login(&cfg, REV_V, "a", "2", REV_T - 100);
+    let good = fs::read(cfg.user_record_path(REV_V)).unwrap();
+    fs::write(cfg.user_record_path(REV_V), b"{").unwrap();
+    rr_login(&cfg, REV_U, "a", "101", REV_T - 1);
+
+    let rt = idle_session_runtime();
+    let b = Rr2Spool(vec![(0, Some(101), Some(REV_U.into()))]);
+    assert!(sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T).is_err());
+
+    rt.active
+        .lock()
+        .unwrap()
+        .insert(REV_U.into(), vec![rr2_sess("B", 101)]);
+    fs::write(cfg.user_record_path(REV_V), good).unwrap();
+    for i in 1..6 {
+        sync_revocations_once_at(&cfg, &b, &FnKrl(|| Ok(())), &rt, REV_T + i * 60).unwrap();
+    }
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "session B on spooled revoked serial 101 must be terminated once record recovers"
+    );
+}
+
+#[test]
+fn rereview2_r3_probe4_dirty_krl_and_revoked_session_retried_while_broker_is_down() {
+    let (_t, cfg) = rev_setup();
+    let krl = RrCountKrl {
+        fail: false.into(),
+        installed: Default::default(),
+    };
+    let rt = idle_session_runtime();
+    sync_revocations_once_at(&cfg, &Rr2Spool(vec![]), &krl, &rt, REV_T).unwrap();
+
+    krl.fail.set(true);
+    assert!(sync_revocations_once_at(
+        &cfg,
+        &Rr2Spool(vec![(0, Some(101), None)]),
+        &krl,
+        &rt,
+        REV_T + 60
+    )
+    .is_err());
+    assert!(read_revocation_state(&cfg.state_dir).unwrap().krl_dirty);
+
+    // KRL runner recovers while the broker is down; an active session on serial 101 also appears.
+    krl.fail.set(false);
+    rt.active
+        .lock()
+        .unwrap()
+        .insert(REV_U.into(), vec![rr2_sess("B", 101)]);
+    for i in 2..5 {
+        let _ = sync_revocations_once_at(&cfg, &Rr2DownBroker, &krl, &rt, REV_T + i * 60);
+    }
+    assert!(
+        krl.installed.borrow().contains(&101),
+        "known revoked serial 101 must be installed into live KRL even while broker is down"
+    );
+    assert!(
+        !read_revocation_state(&cfg.state_dir).unwrap().krl_dirty,
+        "krl_dirty must clear once broker-down KRL rebuild succeeds"
+    );
+    assert!(
+        rev_ids(&rt, REV_U).is_empty(),
+        "active session on already-revoked serial 101 must be terminated even while broker is down"
+    );
+}
+
+#[test]
+fn rereview2_r2_principals_rejects_mismatched_expected_uid_and_converges_on_retry() {
+    let (tmp, cfg) = rev_setup();
+    let want = uid_for(REV_U, &cfg);
+    let attacker = (0u64..)
+        .map(|i| format!("agent-{i:010x}"))
+        .find(|n| n != REV_U && uid_for(n, &cfg) == want)
+        .unwrap();
+
+    // Unauthenticated lookup for colliding name shifts userdb's ephemeral UID for REV_U.
+    let sshd_uid = rs_serve(&tmp, &cfg, |s| {
+        let _ = rs_lookup(s, &cfg, &attacker);
+        rs_lookup(s, &cfg, REV_U)["parameters"]["record"]["uid"]
+            .as_u64()
+            .unwrap() as u32
+    });
+    assert_ne!(sshd_uid, want);
+
+    // `principals` invoked with `--uid %U` (sshd_uid) detects the mismatch against allocated `want`
+    // and refuses the login without creating a user record or mismatched home directory.
+    let rejected = keywarden_node::run_principals_with_expected_uid(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 1800),
+        "1",
+        Some(sshd_uid),
+        REV_T,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    assert_eq!(
+        rejected, None,
+        "principals must reject login when sshd expected UID disagrees with allocated UID"
+    );
+    assert!(
+        read_user_record(&cfg, REV_U).unwrap().is_none(),
+        "rejected UID-mismatch login must not persist a UserRecord"
+    );
+
+    // On retry, userdb now reads the authoritative uid_map reservation (`want`) and principals accepts.
+    let retry_sshd_uid = rs_serve(&tmp, &cfg, |s| {
+        rs_lookup(s, &cfg, REV_U)["parameters"]["record"]["uid"]
+            .as_u64()
+            .unwrap() as u32
+    });
+    assert_eq!(retry_sshd_uid, want);
+    let accepted = keywarden_node::run_principals_with_expected_uid(
+        &cfg,
+        REV_U,
+        &rev_kid(REV_U, "a", REV_T + 1800),
+        "1",
+        Some(retry_sshd_uid),
+        REV_T + 1,
+        &TestHomeProvisioner,
+    )
+    .unwrap();
+    assert_eq!(accepted.as_deref(), Some(REV_U));
+    assert_eq!(read_user_record(&cfg, REV_U).unwrap().unwrap().uid, want);
+}

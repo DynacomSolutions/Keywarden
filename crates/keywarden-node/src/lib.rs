@@ -27,7 +27,8 @@ pub use identity::{
 };
 pub use krl::{rebuild_and_install_krl, KrlRunner, SystemKrlRunner};
 pub use principals::{
-    ensure_home_dir, run_principals, run_principals_live, HomeProvisioner, RealHomeProvisioner,
+    ensure_home_dir, run_principals, run_principals_live, run_principals_live_with_expected_uid,
+    run_principals_with_expected_uid, HomeProvisioner, RealHomeProvisioner,
     MAX_EXPIRY_SLACK_SECONDS,
 };
 pub use reap::{

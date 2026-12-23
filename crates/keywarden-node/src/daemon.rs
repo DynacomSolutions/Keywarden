@@ -34,7 +34,7 @@ use crate::reap::{
 use crate::state::{
     bump_counter, cleanup_stale_state_tmp_files, list_user_records, read_attestation_state,
     read_revocation_state, with_lock, write_attestation_state, write_revocation_state,
-    AttestationState, CounterKind, PendingTermination, UserRecord,
+    AttestationState, CounterKind, PendingTermination, RevocationState, UserRecord,
 };
 
 /// Default daemon tick interval (60 seconds).
@@ -541,6 +541,45 @@ struct DrainResult {
     errors: Vec<String>,
 }
 
+/// Scans currently active OS sessions and inserts a serial-scoped [`PendingTermination`] for any
+/// active session whose resolved certificate serial is in `state.revoked_serials`, regardless of
+/// `cleared_user_serials` (R1, F-08).
+fn enqueue_active_revoked_serial_sessions(
+    state: &mut RevocationState,
+    user_records_by_name: &BTreeMap<String, UserRecord>,
+    session_runtime: &dyn SessionRuntime,
+) -> Result<(), String> {
+    if state.revoked_serials.is_empty() {
+        return Ok(());
+    }
+    let active_by_user = session_runtime
+        .list_active_sessions()
+        .map_err(|err| format!("list_active_sessions failed: {err}"))?;
+    for (user, sessions) in active_by_user {
+        if !is_valid_user(&user) {
+            continue;
+        }
+        let rec = user_records_by_name.get(&user);
+        for session in &sessions {
+            if let Some(serial) = effective_session_serial(session, rec) {
+                if state.revoked_serials.contains(&serial) {
+                    let already_pending = state.pending_terminations.iter().any(|p| {
+                        p.user == user && (p.serial.is_none() || p.serial == Some(serial))
+                    });
+                    if !already_pending {
+                        state.pending_terminations.insert(PendingTermination {
+                            user: user.clone(),
+                            serial: Some(serial),
+                            revocation_id: 0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Attempts to terminate every pending revocation target and verifies via `list_active_sessions`
 /// (with a short bounded poll window for async systemd-logind scope stops, M2) that no targeted
 /// sessions remain.
@@ -716,10 +755,17 @@ pub fn sync_revocations_once_at(
             Ok(feed) => feed,
             Err(err) => {
                 state.last_sync_incomplete = true;
-                // Still retry any already-known pending terminations even if the broker is down,
-                // and persist cleared revocation IDs / serials so they are not replayed when the
-                // broker returns (F-05, F1).
-                if !state.pending_terminations.is_empty() {
+                // Retry any persisted dirty KRL rebuild even while the broker is unreachable (R3).
+                if state.krl_dirty
+                    && rebuild_and_install_krl(cfg, &state.revoked_serials, krl_runner).is_ok()
+                {
+                    state.krl_dirty = false;
+                }
+                // Still scan active sessions on already-revoked serials (R1) and retry any
+                // already-known pending terminations even if the broker is down, persisting
+                // cleared revocation IDs / serials so they are not replayed when the broker
+                // returns (F-05, F1).
+                if !state.pending_terminations.is_empty() || !state.revoked_serials.is_empty() {
                     let mut user_records_by_name: BTreeMap<String, UserRecord> = BTreeMap::new();
                     let mut user_serial_login_at: BTreeMap<(String, u64), u64> = BTreeMap::new();
                     for rec in list_user_records(cfg).unwrap_or_default() {
@@ -737,47 +783,57 @@ pub fn sync_revocations_once_at(
                         }
                         user_records_by_name.insert(rec.user.clone(), rec);
                     }
-                    let drained = drain_pending_terminations(
-                        &state.pending_terminations,
+                    let _ = enqueue_active_revoked_serial_sessions(
+                        &mut state,
                         &user_records_by_name,
                         session_runtime,
                     );
-                    state.pending_terminations = drained.remaining_pending;
-                    let remaining_db_ids: BTreeSet<u64> = state
-                        .pending_terminations
-                        .iter()
-                        .filter(|p| p.revocation_id > 0)
-                        .map(|p| p.revocation_id)
-                        .collect();
-                    for (item, actually_terminated) in &drained.cleared_items {
-                        if item.revocation_id > state.last_revocation_id
-                            && !remaining_db_ids.contains(&item.revocation_id)
-                        {
-                            state.applied_revocation_ids.insert(item.revocation_id);
-                        }
-                        if let Some(serial) = item.serial {
-                            let login_at = user_serial_login_at
-                                .get(&(item.user.clone(), serial))
-                                .copied();
-                            if *actually_terminated
-                                || login_at.is_none_or(|ts| {
-                                    now.saturating_sub(ts) > cfg.login_grace_seconds
-                                })
+                    if !state.pending_terminations.is_empty() {
+                        let drained = drain_pending_terminations(
+                            &state.pending_terminations,
+                            &user_records_by_name,
+                            session_runtime,
+                        );
+                        state.pending_terminations = drained.remaining_pending;
+                        let remaining_db_ids: BTreeSet<u64> = state
+                            .pending_terminations
+                            .iter()
+                            .filter(|p| p.revocation_id > 0)
+                            .map(|p| p.revocation_id)
+                            .collect();
+                        for (item, actually_terminated) in &drained.cleared_items {
+                            if item.revocation_id > state.last_revocation_id
+                                && !remaining_db_ids.contains(&item.revocation_id)
                             {
-                                let cleared_at = login_at.unwrap_or(now);
-                                state
-                                    .cleared_user_serials
-                                    .entry(item.user.clone())
-                                    .or_default()
-                                    .entry(serial)
-                                    .and_modify(|ts| *ts = (*ts).max(cleared_at))
-                                    .or_insert(cleared_at);
+                                state.applied_revocation_ids.insert(item.revocation_id);
+                            }
+                            if let Some(serial) = item.serial {
+                                let login_at = user_serial_login_at
+                                    .get(&(item.user.clone(), serial))
+                                    .copied();
+                                if *actually_terminated
+                                    || login_at.is_none_or(|ts| {
+                                        now.saturating_sub(ts) > cfg.login_grace_seconds
+                                    })
+                                {
+                                    let cleared_at = login_at.unwrap_or(now);
+                                    state
+                                        .cleared_user_serials
+                                        .entry(item.user.clone())
+                                        .or_default()
+                                        .entry(serial)
+                                        .and_modify(|ts| *ts = (*ts).max(cleared_at))
+                                        .or_insert(cleared_at);
+                                }
                             }
                         }
-                    }
-                    if drained.total_ended > 0 {
-                        let _ =
-                            bump_counter(&cfg.state_dir, CounterKind::Ended, drained.total_ended);
+                        if drained.total_ended > 0 {
+                            let _ = bump_counter(
+                                &cfg.state_dir,
+                                CounterKind::Ended,
+                                drained.total_ended,
+                            );
+                        }
                     }
                 }
                 let _ = write_revocation_state(&cfg.state_dir, &state);
@@ -1004,12 +1060,23 @@ pub fn sync_revocations_once_at(
             }
         }
 
+        // Directly scan active OS sessions and enqueue any live session whose resolved serial is
+        // in `state.revoked_serials`, regardless of `cleared_user_serials`, so sibling or
+        // staggered sessions sharing a revoked certificate can never survive (R1).
+        let active_scan_error = enqueue_active_revoked_serial_sessions(
+            &mut state,
+            &user_records_by_name,
+            session_runtime,
+        )
+        .err();
+
         // Persist revoked serials and pending terminations BEFORE attempting session termination
         // so a crash or termination failure never loses pending revocations (F-05, B4, N1).
         let sync_degraded = feed.incomplete
             || krl_error.is_some()
             || state.krl_dirty
-            || user_records_error.is_some();
+            || user_records_error.is_some()
+            || active_scan_error.is_some();
         state.last_sync_incomplete = sync_degraded;
         write_revocation_state(&cfg.state_dir, &state)?;
 
@@ -1021,7 +1088,12 @@ pub fn sync_revocations_once_at(
         let cleared_items = drained.cleared_items;
         let terminated_users = drained.terminated_users;
         let total_ended = drained.total_ended;
-        let termination_errors = drained.errors;
+        let mut termination_errors = drained.errors;
+        if let Some(err) = active_scan_error {
+            if !termination_errors.contains(&err) {
+                termination_errors.push(err);
+            }
+        }
         state.pending_terminations = drained.remaining_pending;
 
         // Record cleared `(user, serial)` login timestamps only after an active session was

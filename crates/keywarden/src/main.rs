@@ -35,7 +35,7 @@ use keywarden_gws_gate::{
     DEFAULT_RATE_LIMIT_PER_MIN as GWS_DEFAULT_RATE_LIMIT_PER_MIN,
 };
 use keywarden_node::{
-    run_daemon_live, run_principals_live, run_reap_live, NodeConfig, UserDbServer,
+    run_daemon_live, run_principals_live_with_expected_uid, run_reap_live, NodeConfig, UserDbServer,
 };
 use keywarden_secrets_gate::{
     GateTokenSource, HttpSecretsBackend, HttpSecretsConfig, InMemorySecretsBackend, SecretsBackend,
@@ -167,10 +167,10 @@ fn broker_usage() -> &'static str {
 fn node_usage() -> &'static str {
     "Usage: keywarden node [--config <path>] <userdb|principals|reap|daemon> [args]\n\
      Subcommands:\n\
-       userdb [--socket <path>]                Serve systemd io.systemd.UserDatabase Varlink\n\
-       principals <user> <key_id> <serial>     Run sshd AuthorizedPrincipalsCommand\n\
-       reap                                    End expired sessions and write Prometheus metrics\n\
-       daemon [--no-strict-perms]              Sync KRL revocations and submit signed attestations"
+       userdb [--socket <path>]                          Serve systemd io.systemd.UserDatabase Varlink\n\
+       principals [--uid <uid>] <user> <key_id> <serial> Run sshd AuthorizedPrincipalsCommand\n\
+       reap                                              End expired sessions and write Prometheus metrics\n\
+       daemon [--no-strict-perms]                        Sync KRL revocations and submit signed attestations"
 }
 
 fn run_node<I, S>(args: I) -> Result<String, String>
@@ -219,13 +219,43 @@ where
 
     match subcmd.as_str() {
         "principals" => {
-            if rest.len() != 3 {
+            let mut expected_uid: Option<u32> = None;
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--uid" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --uid".to_owned())?;
+                        let parsed = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --uid value '{val}'"))?;
+                        expected_uid = Some(parsed);
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown principals flag '{other}'\nUsage: keywarden node [--config <path>] principals [--uid <uid>] <user> <key_id> <serial>"
+                        ));
+                    }
+                    other => positional.push(other.to_owned()),
+                }
+                i += 1;
+            }
+            if positional.len() != 3 {
                 return Err(
-                    "Usage: keywarden node [--config <path>] principals <user> <key_id> <serial>"
+                    "Usage: keywarden node [--config <path>] principals [--uid <uid>] <user> <key_id> <serial>"
                         .to_owned(),
                 );
             }
-            match run_principals_live(&cfg, &rest[0], &rest[1], &rest[2]) {
+            match run_principals_live_with_expected_uid(
+                &cfg,
+                &positional[0],
+                &positional[1],
+                &positional[2],
+                expected_uid,
+            ) {
                 Ok(Some(principal)) => Ok(principal),
                 Ok(None) => Ok(String::new()),
                 Err(err) => Err(err.to_string()),

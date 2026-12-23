@@ -95,11 +95,32 @@ pub fn run_principals_live(
     key_id: &str,
     serial: &str,
 ) -> Result<Option<String>, NodeError> {
+    run_principals_live_with_expected_uid(cfg, user, key_id, serial, None)
+}
+
+/// Executes `keywarden node principals [--uid <uid>] <user> <key_id> <serial>` using the system
+/// clock and [`RealHomeProvisioner`], rejecting the login if `expected_uid` (`%U`) disagrees with
+/// the allocated UID (R2).
+pub fn run_principals_live_with_expected_uid(
+    cfg: &NodeConfig,
+    user: &str,
+    key_id: &str,
+    serial: &str,
+    expected_uid: Option<u32>,
+) -> Result<Option<String>, NodeError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    run_principals(cfg, user, key_id, serial, now, &RealHomeProvisioner)
+    run_principals_with_expected_uid(
+        cfg,
+        user,
+        key_id,
+        serial,
+        expected_uid,
+        now,
+        &RealHomeProvisioner,
+    )
 }
 
 /// Evaluates an `AuthorizedPrincipalsCommand` invocation.
@@ -111,6 +132,20 @@ pub fn run_principals(
     user: &str,
     key_id: &str,
     serial: &str,
+    now: u64,
+    provisioner: &dyn HomeProvisioner,
+) -> Result<Option<String>, NodeError> {
+    run_principals_with_expected_uid(cfg, user, key_id, serial, None, now, provisioner)
+}
+
+/// Evaluates an `AuthorizedPrincipalsCommand` invocation with an optional `expected_uid` supplied
+/// by `sshd` (`%U`). Rejects the login if `expected_uid` does not match the allocated UID (R2).
+pub fn run_principals_with_expected_uid(
+    cfg: &NodeConfig,
+    user: &str,
+    key_id: &str,
+    serial: &str,
+    expected_uid: Option<u32>,
     now: u64,
     provisioner: &dyn HomeProvisioner,
 ) -> Result<Option<String>, NodeError> {
@@ -173,6 +208,13 @@ pub fn run_principals(
                 Ok(uid) => uid,
                 Err(err) => return Ok(Some(err.to_string())),
             };
+        if let Some(expected) = expected_uid {
+            if uid != expected {
+                return Ok(Some(format!(
+                    "expected sshd UID {expected} does not match allocated UID {uid}"
+                )));
+            }
+        }
         if let Err(err) = provisioner.ensure_home(&home, uid, cfg.gid) {
             return Ok(Some(err.to_string()));
         }
