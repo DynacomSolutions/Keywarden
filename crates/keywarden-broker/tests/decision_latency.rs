@@ -265,6 +265,29 @@ macro_rules! counted_store_impl {
         self.hit("apply_revocation").await;
         self.inner.apply_revocation(pod, session, revocation).await
     }
+
+    async fn apply_revocation_for_grants(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        grant_ids: Option<&[String]>,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        if !self.native {
+            return keywarden_broker::apply_revocation_for_grants_stepwise(
+                self,
+                pod,
+                session,
+                grant_ids,
+                revocation,
+            )
+            .await;
+        }
+        self.hit("apply_revocation").await;
+        self.inner
+            .apply_revocation_for_grants(pod, session, grant_ids, revocation)
+            .await
+    }
         }
     };
 }
@@ -280,6 +303,7 @@ counted_store_impl! {
         list_active_grants_for_pod(pod: &str, now: OffsetDateTime) -> Result<Vec<GrantRecord>, BrokerError>;
         count_active_grants_by_kind(now: OffsetDateTime) -> Result<Vec<(GrantKind, u64)>, BrokerError>;
         mark_grants_revoked(pod: &str, session: Option<&str>, at: OffsetDateTime) -> Result<Vec<GrantRecord>, BrokerError>;
+        mark_grants_revoked_by_ids(grant_ids: &[String], at: OffsetDateTime) -> Result<Vec<GrantRecord>, BrokerError>;
         list_grant_events(grant_id: &str) -> Result<Vec<GrantEvent>, BrokerError>;
         record_revocation(revocation: &NewRevocation) -> Result<RevocationRecord, BrokerError>;
         list_revocations_after(last_id: i64) -> Result<Vec<RevocationRecord>, BrokerError>;

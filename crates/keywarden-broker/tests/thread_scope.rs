@@ -14,9 +14,9 @@ use keywarden_broker::{
     AwsGateTransport, AwsSsoReadRequest, BrokerConfig, BrokerError, BrokerService,
     CloudwardenSecretRequest, DbGateTransport, DbReadQueryRequest, DbReadRequest, GrantKind,
     GrantRecord, GrantState, GwsGateTransport, GwsTokenRequest, InMemoryStore,
-    MetricsScrapeRequest, PeerIdentity, PodLabeler, RecordingPodLabeler, RevokeAccessRequest,
-    RevokeRequest, RevokeSpool, SecretsGateTransport, SignerClient, SshAccessRequest,
-    StaticThreadLineageResolver, Store, ThreadLineage,
+    MetricsScrapeRequest, OwnerRevokeRequest, PeerIdentity, PodLabeler, RecordingPodLabeler,
+    RevokeAccessRequest, RevokeRequest, RevokeSpool, SecretsGateTransport, SignerClient,
+    SshAccessRequest, StaticThreadLineageResolver, Store, ThreadLineage,
 };
 use keywarden_db_gate::{
     DbQueryResult, DropResponse, HealthzResponse as DbHealthz, MintResponse, SweepResponse,
@@ -2550,4 +2550,656 @@ async fn test12_resumed_pod_on_same_thread_retains_ssh_and_metrics_grants_and_st
             .any(|r| r.serial == Some(resumed_ssh.sign.serial)),
         "resumed pod cert serial must be tombstoned"
     );
+}
+
+#[tokio::test]
+async fn test13_resumed_pod_on_same_thread_can_revoke_grant_and_blocks_resign() {
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-orig",
+                ThreadLineage {
+                    thread_id: "thr-resume-rev".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-resume-rev".to_owned()),
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-resumed",
+                ThreadLineage {
+                    thread_id: "thr-resume-rev".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-resume-rev".to_owned()),
+                    ancestor_thread_ids: vec![],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a"], Some(lineage), |_| {}).await;
+
+    let tok = h.sign_ssh_token(
+        "pod-orig",
+        "sess-orig",
+        &["node-a"],
+        30,
+        "jti-resume-rev-00000001",
+        Some(GrantScope::Thread),
+        Some("thr-resume-rev"),
+        None,
+    );
+    let orig_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-orig"),
+            h.ssh_req(
+                "pod-orig",
+                "sess-orig",
+                "thr-resume-rev",
+                &["node-a"],
+                Some(30),
+                Some(tok),
+            ),
+        )
+        .await
+        .expect("original pod ssh grant");
+
+    let resumed_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-resumed"),
+            h.ssh_req(
+                "pod-resumed",
+                "sess-resumed",
+                "thr-resume-rev",
+                &["node-a"],
+                Some(15),
+                None,
+            ),
+        )
+        .await
+        .expect("resumed pod ssh cert");
+    assert_eq!(resumed_ssh.grant_id, orig_ssh.grant_id);
+
+    // Resumed pod on the same verified thread revokes the grant itself (F-01).
+    let rev = h
+        .service
+        .revoke(
+            peer_for("pod-resumed"),
+            RevokeRequest {
+                session: None,
+                grant_id: Some(orig_ssh.grant_id.clone()),
+                serial: None,
+                nodes: vec!["node-a".to_owned()],
+                reason: Some("resumed pod revoking thread grant".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("resumed pod must be able to revoke its own thread's grant");
+    assert!(rev.flushed);
+
+    let revs = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    assert!(
+        revs.iter().any(|r| r.serial == Some(orig_ssh.sign.serial)),
+        "original pod serial must be tombstoned"
+    );
+    assert!(
+        revs.iter()
+            .any(|r| r.serial == Some(resumed_ssh.sign.serial)),
+        "resumed pod serial must be tombstoned"
+    );
+
+    let stored = h
+        .store
+        .get_grant(&orig_ssh.grant_id)
+        .await
+        .expect("get grant")
+        .expect("grant exists");
+    assert_eq!(stored.state, GrantState::Revoked);
+
+    // Neither original nor resumed pod can re-sign after revocation.
+    for (pod, sess) in [("pod-orig", "sess-orig"), ("pod-resumed", "sess-resumed")] {
+        let err = h
+            .service
+            .request_ssh(
+                peer_for(pod),
+                h.ssh_req(pod, sess, "thr-resume-rev", &["node-a"], Some(10), None),
+            )
+            .await
+            .expect_err("re-sign after resumed-pod revoke must fail");
+        assert_eq!(err.code(), "grant_error");
+    }
+}
+
+#[tokio::test]
+async fn test14_child_pod_and_cross_thread_grantee_can_only_revoke_own_cert() {
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-parent",
+                ThreadLineage {
+                    thread_id: "thr-parent".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-parent".to_owned()),
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-child-1",
+                ThreadLineage {
+                    thread_id: "thr-child-1".to_owned(),
+                    parent_thread_id: Some("thr-parent".to_owned()),
+                    root_thread_id: Some("thr-parent".to_owned()),
+                    ancestor_thread_ids: vec!["thr-parent".to_owned()],
+                },
+            )
+            .with_pod(
+                "pod-child-2",
+                ThreadLineage {
+                    thread_id: "thr-child-2".to_owned(),
+                    parent_thread_id: Some("thr-parent".to_owned()),
+                    root_thread_id: Some("thr-parent".to_owned()),
+                    ancestor_thread_ids: vec!["thr-parent".to_owned()],
+                },
+            )
+            .with_pod(
+                "pod-target",
+                ThreadLineage {
+                    thread_id: "thr-target".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-target".to_owned()),
+                    ancestor_thread_ids: vec![],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a", "node-b"], Some(lineage), |_| {}).await;
+
+    // 1. ThreadAndChildren grant owned by pod-parent.
+    let parent_tok = h.sign_ssh_token(
+        "pod-parent",
+        "sess-parent",
+        &["node-a"],
+        30,
+        "jti-child-rev-parent-001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    let parent_req = h.ssh_req(
+        "pod-parent",
+        "sess-parent",
+        "thr-parent",
+        &["node-a"],
+        Some(30),
+        Some(parent_tok),
+    );
+    let parent_pubkey = parent_req.public_key.clone();
+    let parent_ssh = h
+        .service
+        .request_ssh(peer_for("pod-parent"), parent_req)
+        .await
+        .expect("parent grant");
+
+    let child1_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-child-1"),
+            h.ssh_req(
+                "pod-child-1",
+                "sess-child-1",
+                "thr-child-1",
+                &["node-a"],
+                Some(15),
+                None,
+            ),
+        )
+        .await
+        .expect("child 1 cert");
+    let child2_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-child-2"),
+            h.ssh_req(
+                "pod-child-2",
+                "sess-child-2",
+                "thr-child-2",
+                &["node-a"],
+                Some(15),
+                None,
+            ),
+        )
+        .await
+        .expect("child 2 cert");
+
+    // Child 1 trying to target parent's serial must be rejected.
+    let err = h
+        .service
+        .revoke(
+            peer_for("pod-child-1"),
+            RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: Some(parent_ssh.sign.serial),
+                nodes: vec!["node-a".to_owned()],
+                reason: Some("attempt to revoke parent".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("child must not revoke parent's serial");
+    assert_eq!(err.code(), "invalid_request");
+
+    // Child 1 revokes its own cert: only child1_ssh.sign.serial is tombstoned;
+    // parent grant stays Active and parent + child 2 can still re-sign!
+    let child_rev = h
+        .service
+        .revoke(
+            peer_for("pod-child-1"),
+            RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: None,
+                nodes: vec!["node-a".to_owned()],
+                reason: Some("child done".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("child can revoke its own delegated certificate");
+    assert!(child_rev.flushed);
+
+    let revs = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    assert!(
+        revs.iter()
+            .any(|r| r.serial == Some(child1_ssh.sign.serial)),
+        "child 1 serial must be tombstoned"
+    );
+    assert!(
+        revs.iter()
+            .all(|r| r.serial != Some(parent_ssh.sign.serial)),
+        "parent serial must NOT be tombstoned by child revoke"
+    );
+    assert!(
+        revs.iter()
+            .all(|r| r.serial != Some(child2_ssh.sign.serial)),
+        "sibling child 2 serial must NOT be tombstoned by child 1 revoke"
+    );
+
+    let parent_grant = h
+        .store
+        .get_grant(&parent_ssh.grant_id)
+        .await
+        .expect("get parent grant")
+        .expect("parent grant exists");
+    assert_eq!(
+        parent_grant.state,
+        GrantState::Active,
+        "child revoke must leave parent grant Active"
+    );
+
+    // Parent and sibling child 2 can still re-sign.
+    let mut parent_resign = h.ssh_req(
+        "pod-parent",
+        "sess-parent",
+        "thr-parent",
+        &["node-a"],
+        Some(10),
+        None,
+    );
+    parent_resign.public_key = parent_pubkey;
+    h.service
+        .request_ssh(peer_for("pod-parent"), parent_resign)
+        .await
+        .expect("parent re-sign still works");
+    h.service
+        .request_ssh(
+            peer_for("pod-child-2"),
+            h.ssh_req(
+                "pod-child-2",
+                "sess-child-2",
+                "thr-child-2",
+                &["node-a"],
+                Some(10),
+                None,
+            ),
+        )
+        .await
+        .expect("sibling child 2 re-sign still works");
+
+    // 2. ThreadToThread cross-thread grantee can also only revoke its own cert.
+    let t2t_tok = h.sign_ssh_token(
+        "pod-parent",
+        "sess-parent-b",
+        &["node-b"],
+        30,
+        "jti-t2t-rev-0000000001",
+        Some(GrantScope::ThreadToThread),
+        Some("thr-parent"),
+        Some(vec!["thr-target"]),
+    );
+    let t2t_parent = h
+        .service
+        .request_ssh(
+            peer_for("pod-parent"),
+            h.ssh_req(
+                "pod-parent",
+                "sess-parent-b",
+                "thr-parent",
+                &["node-b"],
+                Some(30),
+                Some(t2t_tok),
+            ),
+        )
+        .await
+        .expect("t2t parent grant");
+    let target_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-target"),
+            h.ssh_req(
+                "pod-target",
+                "sess-target",
+                "thr-target",
+                &["node-b"],
+                Some(15),
+                None,
+            ),
+        )
+        .await
+        .expect("t2t target cert");
+
+    let target_rev = h
+        .service
+        .revoke(
+            peer_for("pod-target"),
+            RevokeRequest {
+                session: None,
+                grant_id: Some(t2t_parent.grant_id.clone()),
+                serial: None,
+                nodes: vec!["node-b".to_owned()],
+                reason: Some("target done".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("cross-thread grantee can revoke its own cert");
+    assert!(target_rev.flushed);
+
+    let revs_after = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    assert!(revs_after
+        .iter()
+        .any(|r| r.serial == Some(target_ssh.sign.serial)));
+    assert!(revs_after
+        .iter()
+        .all(|r| r.serial != Some(t2t_parent.sign.serial)));
+    let t2t_grant = h
+        .store
+        .get_grant(&t2t_parent.grant_id)
+        .await
+        .expect("get t2t grant")
+        .expect("t2t grant exists");
+    assert_eq!(t2t_grant.state, GrantState::Active);
+}
+
+#[tokio::test]
+async fn test15_owner_authenticated_revoke_revokes_grant_or_full_thread_tree() {
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-root",
+                ThreadLineage {
+                    thread_id: "thr-root".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-root".to_owned()),
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-child",
+                ThreadLineage {
+                    thread_id: "thr-child".to_owned(),
+                    parent_thread_id: Some("thr-root".to_owned()),
+                    root_thread_id: Some("thr-root".to_owned()),
+                    ancestor_thread_ids: vec!["thr-root".to_owned()],
+                },
+            )
+            .with_pod(
+                "pod-grandchild",
+                ThreadLineage {
+                    thread_id: "thr-grandchild".to_owned(),
+                    parent_thread_id: Some("thr-child".to_owned()),
+                    root_thread_id: Some("thr-root".to_owned()),
+                    ancestor_thread_ids: vec!["thr-child".to_owned(), "thr-root".to_owned()],
+                },
+            )
+            .with_pod(
+                "pod-unrelated",
+                ThreadLineage {
+                    thread_id: "thr-unrelated".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thr-unrelated".to_owned()),
+                    ancestor_thread_ids: vec![],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a", "node-b"], Some(lineage), |_| {}).await;
+
+    let root_tok = h.sign_ssh_token(
+        "pod-root",
+        "sess-root",
+        &["node-a"],
+        30,
+        "jti-owner-tree-root-01",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-root"),
+        None,
+    );
+    let root_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-root"),
+            h.ssh_req(
+                "pod-root",
+                "sess-root",
+                "thr-root",
+                &["node-a"],
+                Some(30),
+                Some(root_tok),
+            ),
+        )
+        .await
+        .expect("root grant");
+
+    // Child owns its own separate grant AND also received a cert under root's grant.
+    let child_delegated = h
+        .service
+        .request_ssh(
+            peer_for("pod-child"),
+            h.ssh_req(
+                "pod-child",
+                "sess-child-del",
+                "thr-child",
+                &["node-a"],
+                Some(15),
+                None,
+            ),
+        )
+        .await
+        .expect("child delegated cert");
+
+    let child_own_tok = h.sign_ssh_token(
+        "pod-child",
+        "sess-child-own",
+        &["node-b"],
+        30,
+        "jti-owner-tree-child-01",
+        Some(GrantScope::Thread),
+        Some("thr-child"),
+        None,
+    );
+    let child_own_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-child"),
+            h.ssh_req(
+                "pod-child",
+                "sess-child-own",
+                "thr-child",
+                &["node-b"],
+                Some(30),
+                Some(child_own_tok),
+            ),
+        )
+        .await
+        .expect("child own grant");
+
+    let grandchild_tok = h.sign_ssh_token(
+        "pod-grandchild",
+        "sess-grandchild",
+        &["node-b"],
+        30,
+        "jti-owner-tree-grand-01",
+        Some(GrantScope::Thread),
+        Some("thr-grandchild"),
+        None,
+    );
+    let grandchild_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-grandchild"),
+            h.ssh_req(
+                "pod-grandchild",
+                "sess-grandchild",
+                "thr-grandchild",
+                &["node-b"],
+                Some(30),
+                Some(grandchild_tok),
+            ),
+        )
+        .await
+        .expect("grandchild own grant");
+
+    let unrelated_tok = h.sign_ssh_token(
+        "pod-unrelated",
+        "sess-unrelated",
+        &["node-a"],
+        30,
+        "jti-owner-tree-unrel-01",
+        Some(GrantScope::Thread),
+        Some("thr-unrelated"),
+        None,
+    );
+    let unrelated_ssh = h
+        .service
+        .request_ssh(
+            peer_for("pod-unrelated"),
+            h.ssh_req(
+                "pod-unrelated",
+                "sess-unrelated",
+                "thr-unrelated",
+                &["node-a"],
+                Some(30),
+                Some(unrelated_tok),
+            ),
+        )
+        .await
+        .expect("unrelated grant");
+
+    // Owner revokes the entire `thr-root` tree (root + child + grandchild).
+    let tree_resp = h
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "owner:thomas".to_owned(),
+            grant_id: None,
+            pod: None,
+            thread_id: Some("thr-root".to_owned()),
+            include_descendants: true,
+            reason: Some("incident response".to_owned()),
+        })
+        .await
+        .expect("owner tree revoke");
+    assert!(tree_resp.flushed);
+    let revoked_set: BTreeSet<&str> = tree_resp
+        .revoked_grant_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert!(revoked_set.contains(root_ssh.grant_id.as_str()));
+    assert!(revoked_set.contains(child_own_ssh.grant_id.as_str()));
+    assert!(revoked_set.contains(grandchild_ssh.grant_id.as_str()));
+    assert!(!revoked_set.contains(unrelated_ssh.grant_id.as_str()));
+
+    let revs = h
+        .store
+        .list_revocations_after(0)
+        .await
+        .expect("list revocations");
+    for expected_serial in [
+        root_ssh.sign.serial,
+        child_delegated.sign.serial,
+        child_own_ssh.sign.serial,
+        grandchild_ssh.sign.serial,
+    ] {
+        assert!(
+            revs.iter().any(|r| r.serial == Some(expected_serial)),
+            "serial {expected_serial} must be tombstoned"
+        );
+    }
+    assert!(
+        revs.iter()
+            .all(|r| r.serial != Some(unrelated_ssh.sign.serial)),
+        "unrelated thread grant must remain untouched"
+    );
+
+    // Owner can also revoke a single specific grant by grant_id.
+    let single_resp = h
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "owner:thomas".to_owned(),
+            grant_id: Some(unrelated_ssh.grant_id.clone()),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: Some("single grant revoke".to_owned()),
+        })
+        .await
+        .expect("owner single grant revoke");
+    assert_eq!(
+        single_resp.revoked_grant_ids,
+        vec![unrelated_ssh.grant_id.clone()]
+    );
+    assert!(single_resp.flushed);
+
+    // Owner revoking an already-revoked / missing grant returns an explicit error.
+    let missing_err = h
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "owner:thomas".to_owned(),
+            grant_id: Some(unrelated_ssh.grant_id),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: None,
+        })
+        .await
+        .expect_err("re-revoking inactive grant must fail");
+    assert_eq!(missing_err.code(), "grant_error");
+
+    // Audit trail recorded owner_revoke entries.
+    let audits = h.store.list_audits().await.expect("list audits");
+    assert!(audits
+        .iter()
+        .any(|a| a.action == "owner_revoke" && a.approver.as_deref() == Some("owner:thomas")));
 }
