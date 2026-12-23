@@ -40,7 +40,7 @@ pub struct ShadowServer {
     allowed_uid: u32,
     service: Arc<BrokerService>,
     compare_timeout: Duration,
-    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>)>,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
     fatal_drain_grace: Duration,
 }
 
@@ -91,15 +91,17 @@ impl ShadowServer {
         })
     }
 
-    /// Configures a shared shutdown sender and readiness flag cleared immediately
-    /// upon a fatal listener `accept()` error (before draining open connections).
+    /// Configures a shared shutdown sender, readiness flag, and fatal-shutdown
+    /// flag updated immediately upon a fatal listener `accept()` error (before
+    /// draining open connections) so sibling listeners also apply a bounded drain.
     #[must_use]
     pub fn with_fatal_shutdown(
         mut self,
         shutdown_tx: watch::Sender<bool>,
         ready: Arc<AtomicBool>,
+        fatal_flag: Arc<AtomicBool>,
     ) -> Self {
-        self.fatal_shutdown = Some((shutdown_tx, ready));
+        self.fatal_shutdown = Some((shutdown_tx, ready, fatal_flag));
         self
     }
 
@@ -173,7 +175,8 @@ impl ShadowServer {
                                 }
                             }
                             AcceptErrorClass::Fatal => {
-                                if let Some((tx, ready)) = &self.fatal_shutdown {
+                                if let Some((tx, ready, flag)) = &self.fatal_shutdown {
+                                    flag.store(true, Ordering::Release);
                                     ready.store(false, Ordering::Release);
                                     let _ = tx.send(true);
                                 }
@@ -187,7 +190,12 @@ impl ShadowServer {
         };
 
         drop(self.listener);
-        if result.is_err() {
+        let is_fatal_shutdown = result.is_err()
+            || self
+                .fatal_shutdown
+                .as_ref()
+                .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire));
+        if is_fatal_shutdown {
             let _ = tokio::time::timeout(self.fatal_drain_grace, async {
                 while tasks.join_next().await.is_some() {}
             })

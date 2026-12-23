@@ -34,7 +34,7 @@ pub struct MetricsHttpServer {
     service: Arc<BrokerService>,
     ready: Arc<AtomicBool>,
     liveness_sockets: Arc<Vec<PathBuf>>,
-    fatal_shutdown: Option<watch::Sender<bool>>,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>)>,
     fatal_drain_grace: Duration,
 }
 
@@ -109,11 +109,16 @@ impl MetricsHttpServer {
         })
     }
 
-    /// Configures a shared shutdown sender notified immediately upon a fatal
-    /// listener `accept()` error (before draining open connections).
+    /// Configures a shared shutdown sender and fatal-shutdown flag updated
+    /// immediately upon a fatal listener `accept()` error (before draining open
+    /// connections) so sibling listeners also apply a bounded drain grace.
     #[must_use]
-    pub fn with_fatal_shutdown(mut self, shutdown_tx: watch::Sender<bool>) -> Self {
-        self.fatal_shutdown = Some(shutdown_tx);
+    pub fn with_fatal_shutdown(
+        mut self,
+        shutdown_tx: watch::Sender<bool>,
+        fatal_flag: Arc<AtomicBool>,
+    ) -> Self {
+        self.fatal_shutdown = Some((shutdown_tx, fatal_flag));
         self
     }
 
@@ -191,9 +196,12 @@ impl MetricsHttpServer {
                                 }
                             }
                             AcceptErrorClass::Fatal => {
-                                self.ready.store(false, Ordering::Release);
-                                if let Some(tx) = &self.fatal_shutdown {
+                                if let Some((tx, flag)) = &self.fatal_shutdown {
+                                    flag.store(true, Ordering::Release);
+                                    self.ready.store(false, Ordering::Release);
                                     let _ = tx.send(true);
+                                } else {
+                                    self.ready.store(false, Ordering::Release);
                                 }
                                 eprintln!("keywarden-broker: error: HTTP fatal accept error: {e}");
                                 break Err(BrokerError::Io(format!("HTTP accept error: {e}")));
@@ -205,7 +213,12 @@ impl MetricsHttpServer {
         };
 
         drop(self.listener);
-        if result.is_err() {
+        let is_fatal_shutdown = result.is_err()
+            || self
+                .fatal_shutdown
+                .as_ref()
+                .is_some_and(|(_, flag)| flag.load(Ordering::Acquire));
+        if is_fatal_shutdown {
             let _ = tokio::time::timeout(self.fatal_drain_grace, async {
                 while tasks.join_next().await.is_some() {}
             })

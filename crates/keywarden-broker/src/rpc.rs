@@ -303,7 +303,7 @@ pub struct AgentServer {
     service: Arc<BrokerService>,
     resolver: Arc<dyn PeerIdentityResolver>,
     ready: Arc<AtomicBool>,
-    fatal_shutdown: Option<watch::Sender<bool>>,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>)>,
     fatal_drain_grace: Duration,
 }
 
@@ -356,11 +356,16 @@ impl AgentServer {
         })
     }
 
-    /// Configures a shared shutdown sender notified immediately upon a fatal
-    /// listener `accept()` error (before draining open connections).
+    /// Configures a shared shutdown sender and fatal-shutdown flag notified
+    /// immediately upon a fatal listener `accept()` error (before draining open
+    /// connections) so sibling listeners also apply a bounded drain grace.
     #[must_use]
-    pub fn with_fatal_shutdown(mut self, shutdown_tx: watch::Sender<bool>) -> Self {
-        self.fatal_shutdown = Some(shutdown_tx);
+    pub fn with_fatal_shutdown(
+        mut self,
+        shutdown_tx: watch::Sender<bool>,
+        fatal_flag: Arc<AtomicBool>,
+    ) -> Self {
+        self.fatal_shutdown = Some((shutdown_tx, fatal_flag));
         self
     }
 
@@ -458,18 +463,26 @@ impl AgentServer {
         let pod_limiter = PodConnLimiter::new(MAX_CONNS_PER_POD);
         let ready_for_shutdown = Arc::clone(&self.ready);
         let ready_for_fatal = Arc::clone(&self.ready);
-        let fatal_tx = self.fatal_shutdown;
+        let fatal_flag = self
+            .fatal_shutdown
+            .as_ref()
+            .map(|(_, flag)| Arc::clone(flag));
+        let fatal_shutdown = self.fatal_shutdown;
         let result = serve_connections(
             self.listener,
             shutdown,
             true,
             "agent",
+            fatal_flag,
             self.fatal_drain_grace,
             || ready_for_shutdown.store(false, Ordering::Release),
             move || {
-                ready_for_fatal.store(false, Ordering::Release);
-                if let Some(tx) = fatal_tx {
+                if let Some((tx, flag)) = fatal_shutdown {
+                    flag.store(true, Ordering::Release);
+                    ready_for_fatal.store(false, Ordering::Release);
                     let _ = tx.send(true);
+                } else {
+                    ready_for_fatal.store(false, Ordering::Release);
                 }
             },
             |stream, tasks| {
@@ -635,7 +648,7 @@ pub struct NodeServer {
     allowed_uid: u32,
     service: Arc<BrokerService>,
     cancellation_only: bool,
-    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>)>,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
     fatal_drain_grace: Duration,
 }
 
@@ -765,15 +778,17 @@ impl NodeServer {
         })
     }
 
-    /// Configures a shared shutdown sender and readiness flag cleared immediately
-    /// upon a fatal listener `accept()` error (before draining open connections).
+    /// Configures a shared shutdown sender, readiness flag, and fatal-shutdown
+    /// flag updated immediately upon a fatal listener `accept()` error (before
+    /// draining open connections) so sibling listeners also apply a bounded drain.
     #[must_use]
     pub fn with_fatal_shutdown(
         mut self,
         shutdown_tx: watch::Sender<bool>,
         ready: Arc<AtomicBool>,
+        fatal_flag: Arc<AtomicBool>,
     ) -> Self {
-        self.fatal_shutdown = Some((shutdown_tx, ready));
+        self.fatal_shutdown = Some((shutdown_tx, ready, fatal_flag));
         self
     }
 
@@ -793,6 +808,10 @@ impl NodeServer {
     /// Serves RPCs through shutdown. The cancellation endpoint also drains its accept queue.
     pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+        let fatal_flag = self
+            .fatal_shutdown
+            .as_ref()
+            .map(|(_, _, flag)| Arc::clone(flag));
         let fatal_shutdown = self.fatal_shutdown;
         let result = serve_connections(
             self.listener,
@@ -803,10 +822,12 @@ impl NodeServer {
             } else {
                 "node"
             },
+            fatal_flag,
             self.fatal_drain_grace,
             || {},
             move || {
-                if let Some((tx, ready)) = fatal_shutdown {
+                if let Some((tx, ready, flag)) = fatal_shutdown {
+                    flag.store(true, Ordering::Release);
                     ready.store(false, Ordering::Release);
                     let _ = tx.send(true);
                 }
@@ -932,6 +953,7 @@ async fn serve_connections(
     mut shutdown: watch::Receiver<bool>,
     drain_queue: bool,
     name: &str,
+    fatal_flag: Option<Arc<AtomicBool>>,
     fatal_drain_grace: Duration,
     on_shutdown: impl FnOnce(),
     on_fatal: impl FnOnce(),
@@ -950,7 +972,11 @@ async fn serve_connections(
     )
     .await;
     on_shutdown();
-    if drain_queue && result.is_ok() {
+    let is_fatal_shutdown = result.is_err()
+        || fatal_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+    if drain_queue && !is_fatal_shutdown {
         // A client can resolve the old stable link just before handover. Let that
         // connection reach accept, with a quiet period and a hard shutdown cap.
         let hard_deadline = tokio::time::Instant::now() + SHUTDOWN_ACCEPT_MAX;
@@ -1005,7 +1031,7 @@ async fn serve_connections(
     }
 
     drop(listener);
-    let drain_deadline = if result.is_err() {
+    let drain_deadline = if is_fatal_shutdown {
         Some(fatal_drain_grace)
     } else {
         None
@@ -1747,5 +1773,141 @@ mod tests {
             total < Duration::from_secs(1),
             "bounded drain must exit promptly even with open client connection (took {total:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn sibling_listeners_bound_keepalive_drain_when_another_listener_fails_fatally() {
+        use crate::{
+            BrokerConfig, InMemoryStore, RevokeSpool, SignerClient, StaticPeerIdentityResolver,
+        };
+        use keywarden_signer::NodeKeyRing;
+        use keywarden_token::TrustedKeyRing;
+        use std::io;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let work = tempfile::TempDir::new().unwrap();
+        let private_dir = work.path().join("private");
+        fs::create_dir(&private_dir).unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let agent_dir = work.path().join("agent");
+        fs::create_dir(&agent_dir).unwrap();
+
+        let uid = rustix::process::geteuid().as_raw();
+        let service = Arc::new(
+            BrokerService::new(
+                BrokerConfig::new("fixture", TrustedKeyRing::new(), NodeKeyRing::new()),
+                Arc::new(InMemoryStore::new()),
+                SignerClient::new(private_dir.join("signer.sock"), uid),
+                RevokeSpool::open(private_dir.join("spool")).unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let ready = Arc::new(AtomicBool::new(true));
+        let fatal_shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let grace = Duration::from_millis(120);
+
+        let node_path = private_dir.join("node.sock");
+        let node_server = NodeServer::bind(&node_path, uid, Arc::clone(&service))
+            .unwrap()
+            .with_fatal_shutdown(
+                shutdown_tx.clone(),
+                Arc::clone(&ready),
+                Arc::clone(&fatal_shutdown),
+            )
+            .with_fatal_drain_grace(grace);
+
+        let agent_server = AgentServer::bind(
+            &AgentServerConfig::new(&agent_dir, "test-pod"),
+            Arc::clone(&service),
+            StaticPeerIdentityResolver::new("fixture-pod").into_arc(),
+            Arc::clone(&ready),
+        )
+        .unwrap()
+        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown))
+        .with_fatal_drain_grace(grace);
+        let agent_socket_path = agent_server.pod_socket_path().to_path_buf();
+
+        let node_task = tokio::spawn(node_server.serve(shutdown_rx.clone()));
+        let agent_task = tokio::spawn(agent_server.serve(shutdown_rx.clone()));
+
+        // Open a real keep-alive client on NodeServer and complete one request/response
+        // round-trip so handle_node_conn is deterministically waiting in its 15 s read loop.
+        let keepalive_client = UnixStream::connect(&node_path).await.unwrap();
+        let (client_read, mut client_write) = keepalive_client.into_split();
+        let mut client_reader = BufReader::new(client_read);
+        client_write.write_all(b"{}\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        let mut resp_line = String::new();
+        client_reader.read_line(&mut resp_line).await.unwrap();
+        assert!(
+            !resp_line.is_empty(),
+            "expected response from NodeServer keep-alive connection"
+        );
+
+        // Also hold an open idle connection on AgentServer so both real sibling servers
+        // have live client tasks when a third listener suffers a fatal accept error.
+        let _agent_keepalive = UnixStream::connect(&agent_socket_path).await.unwrap();
+
+        // Inject a fatal EBADF accept error on a sibling listener sharing the exact same
+        // fatal_shutdown flag, ready flag, and shutdown channel.
+        let mut failing_rx = shutdown_rx.clone();
+        let mut failing_tasks = JoinSet::new();
+        let mut failing_backoff = AcceptBackoff::new();
+        let flag_for_fatal = Arc::clone(&fatal_shutdown);
+        let ready_for_fatal = Arc::clone(&ready);
+        let tx_for_fatal = shutdown_tx.clone();
+
+        let start = tokio::time::Instant::now();
+        let fatal_res = run_accept_loop(
+            || async { Err::<(), _>(io::Error::from_raw_os_error(9)) }, // EBADF
+            &mut failing_rx,
+            &mut failing_tasks,
+            &mut failing_backoff,
+            "shadow-injected-fatal",
+            move || {
+                flag_for_fatal.store(true, Ordering::Release);
+                ready_for_fatal.store(false, Ordering::Release);
+                let _ = tx_for_fatal.send(true);
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(fatal_res.is_err(), "injected EBADF must return Err");
+        assert!(fatal_shutdown.load(Ordering::Acquire));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(*shutdown_rx.borrow());
+
+        // Both real sibling servers must exit within the bounded fatal_drain_grace
+        // (far below handle_node_conn's 15 s read timeout) even while clients stay open.
+        let (node_res, agent_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(node_task, agent_task)
+        })
+        .await
+        .expect("sibling servers must exit within bounded fatal drain grace");
+        let elapsed = start.elapsed();
+
+        node_res
+            .expect("node task join")
+            .expect("sibling node server returns Ok on shutdown");
+        agent_res
+            .expect("agent task join")
+            .expect("sibling agent server returns Ok on shutdown");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sibling drain took too long ({elapsed:?})"
+        );
+        assert!(
+            !node_path.exists(),
+            "node socket must still be cleaned up after bounded fatal drain"
+        );
+        assert!(
+            !agent_socket_path.exists(),
+            "agent socket must still be cleaned up after bounded fatal drain"
+        );
+
+        // Keep clients alive until after both servers have exited.
+        drop((client_reader, client_write, _agent_keepalive));
     }
 }

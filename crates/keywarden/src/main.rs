@@ -1065,6 +1065,7 @@ where
             BrokerService::new(broker_cfg, store, signer, spool).map_err(|e| e.to_string())?,
         );
         let ready = Arc::new(AtomicBool::new(false));
+        let fatal_shutdown = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         let agent_cfg = AgentServerConfig::new(socket_dir, pod_uid);
@@ -1075,10 +1076,14 @@ where
             Arc::clone(&ready),
         )
         .map_err(|e| e.to_string())?
-        .with_fatal_shutdown(shutdown_tx.clone());
+        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
         let node_server = NodeServer::bind(node_socket, allowed_node_uid, Arc::clone(&service))
             .map_err(|e| e.to_string())?
-            .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&ready));
+            .with_fatal_shutdown(
+                shutdown_tx.clone(),
+                Arc::clone(&ready),
+                Arc::clone(&fatal_shutdown),
+            );
         let shadow_server = match shadow_socket {
             Some(path) => {
                 let uid = allowed_shadow_uid
@@ -1086,7 +1091,11 @@ where
                 Some(
                     ShadowServer::bind(path, uid, Arc::clone(&service))
                         .map_err(|e| e.to_string())?
-                        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&ready)),
+                        .with_fatal_shutdown(
+                            shutdown_tx.clone(),
+                            Arc::clone(&ready),
+                            Arc::clone(&fatal_shutdown),
+                        ),
                 )
             }
             None => None,
@@ -1096,7 +1105,11 @@ where
                 let server =
                     NodeServer::bind_t3_ssh_cancellation(per_pod, uid, Arc::clone(&service))
                         .map_err(|e| e.to_string())?
-                        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&ready));
+                        .with_fatal_shutdown(
+                            shutdown_tx.clone(),
+                            Arc::clone(&ready),
+                            Arc::clone(&fatal_shutdown),
+                        );
                 Some((stable, server))
             }
             None => None,
@@ -1113,7 +1126,7 @@ where
                 .await
                 .map_err(|e| e.to_string())?
                 .with_liveness_sockets(liveness_sockets)
-                .with_fatal_shutdown(shutdown_tx.clone());
+                .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
 
         let (agent_server, cancellation_server) = agent_server
             .publish_or_drain(cancellation_server)
@@ -1206,6 +1219,7 @@ where
         };
         let serve_res = supervise_broker_listeners(
             &ready,
+            &fatal_shutdown,
             &shutdown_tx,
             agent_server.serve(shutdown_rx.clone()),
             node_server.serve(shutdown_rx.clone()),
@@ -1229,8 +1243,10 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervise_broker_listeners<FA, FN, FH, FS, FC, E>(
     ready: &Arc<AtomicBool>,
+    fatal_shutdown: &Arc<AtomicBool>,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
     agent_fut: FA,
     node_fut: FN,
@@ -1251,6 +1267,7 @@ where
             eprintln!(
                 "keywarden-broker: fatal listener error in {name}: {err}; triggering full shutdown"
             );
+            fatal_shutdown.store(true, Ordering::Release);
             ready.store(false, Ordering::Release);
             let _ = shutdown_tx.send(true);
         }
@@ -3274,6 +3291,7 @@ mod tests {
         for failing in ["agent", "node", "http", "shadow", "cancellation"] {
             rt.block_on(async {
                 let ready = Arc::new(AtomicBool::new(true));
+                let fatal_shutdown = Arc::new(AtomicBool::new(false));
                 let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
                 let mk_listener = |name: &'static str| {
@@ -3297,6 +3315,7 @@ mod tests {
                     std::time::Duration::from_secs(2),
                     supervise_broker_listeners(
                         &ready,
+                        &fatal_shutdown,
                         &shutdown_tx,
                         mk_listener("agent"),
                         mk_listener("node"),
@@ -3310,6 +3329,10 @@ mod tests {
                     panic!("supervisor hung instead of shutting down when {failing} failed")
                 });
 
+                assert!(
+                    fatal_shutdown.load(Ordering::Acquire),
+                    "fatal_shutdown must be set when {failing} fails"
+                );
                 assert!(
                     !ready.load(Ordering::Acquire),
                     "ready must flip false when {failing} fails"
