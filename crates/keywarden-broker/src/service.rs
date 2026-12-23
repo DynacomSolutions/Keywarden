@@ -129,15 +129,19 @@ const REVOKE_LOOKUP_TIMEOUT: StdDuration = StdDuration::from_millis(250);
 /// Total shared wall-clock budget for best-effort store audit writes in `owner_revoke`,
 /// preventing large grant batches from exceeding the CLI socket timeout during a hanging store.
 const OWNER_REVOKE_AUDIT_BUDGET: StdDuration = StdDuration::from_millis(500);
+/// Total shared wall-clock budget for best-effort signer revoke notifications (B4).
+const SIGNER_REVOKE_BUDGET: StdDuration = StdDuration::from_millis(500);
 
 /// Grant issued by this broker, remembered per pod so `revoke` never trusts
 /// caller-supplied serials or grant identifiers.
 #[derive(Debug, Clone)]
 struct LocalGrant {
     grant_id: String,
+    kind: GrantKind,
     owner_pod: String,
     session: String,
     owner_thread_id: Option<String>,
+    origin_jti: Option<String>,
     serials: Vec<u64>,
     child_pods: Vec<String>,
     expires_at: OffsetDateTime,
@@ -924,6 +928,7 @@ impl BrokerService {
     }
 
     /// Records a serial issued to `pod` so a later `revoke` can verify ownership.
+    #[allow(clippy::too_many_arguments)]
     fn remember_grant(
         &self,
         pod: &str,
@@ -932,6 +937,7 @@ impl BrokerService {
         serial: u64,
         expires_at: OffsetDateTime,
         owner_thread_id: Option<&str>,
+        origin_jti: Option<&str>,
     ) {
         let now = self.now();
         let Ok(mut map) = self.local_grants.lock() else {
@@ -946,17 +952,47 @@ impl BrokerService {
             if existing.owner_thread_id.is_none() {
                 existing.owner_thread_id = owner_thread_id.map(str::to_owned);
             }
+            if existing.origin_jti.is_none() {
+                existing.origin_jti = origin_jti.map(str::to_owned);
+            }
             existing.expires_at = existing.expires_at.max(expires_at);
         } else {
             grants.push(LocalGrant {
                 grant_id: grant_id.to_owned(),
+                kind: GrantKind::Ssh,
                 owner_pod: pod.to_owned(),
                 session: session.to_owned(),
                 owner_thread_id: owner_thread_id.map(str::to_owned),
+                origin_jti: origin_jti.map(str::to_owned),
                 serials: vec![serial],
                 child_pods: Vec::new(),
                 expires_at,
             });
+        }
+    }
+
+    /// Best-effort notifies `keywarden-signer` for revoked SSH grants under ONE shared
+    /// short wall-clock budget so a hung signer never stalls revocation or store flush (B1, B4).
+    async fn notify_signer_revocations(&self, targets: &[(String, String, Option<String>)]) {
+        if targets.is_empty() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + SIGNER_REVOKE_BUDGET;
+        let mut notified = BTreeSet::new();
+        for (pod, session, expected_jti) in targets {
+            if !notified.insert((pod.clone(), session.clone(), expected_jti.clone())) {
+                continue;
+            }
+            if tokio::time::timeout_at(
+                deadline,
+                self.signer
+                    .revoke(pod, Some(session), expected_jti.as_deref()),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
         }
     }
 
@@ -1193,15 +1229,26 @@ impl BrokerService {
                     let owner_thread_id = parse_scope_metadata(&g.metadata)
                         .map(|m| m.owner_thread_id)
                         .or_else(|| t3_ssh_owner_thread(&g).map(str::to_owned));
+                    let origin_jti = g
+                        .metadata
+                        .get("jti")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
                     let entry = owned.entry(g.id.clone()).or_insert_with(|| LocalGrant {
                         grant_id: g.id.clone(),
+                        kind: g.kind,
                         owner_pod: g.pod.clone(),
                         session: g.session.clone(),
                         owner_thread_id,
+                        origin_jti: origin_jti.clone(),
                         serials: Vec::new(),
                         child_pods: Vec::new(),
                         expires_at: g.expires_at,
                     });
+                    entry.kind = g.kind;
+                    if entry.origin_jti.is_none() {
+                        entry.origin_jti = origin_jti;
+                    }
                     for serial in g.serials {
                         if !entry.serials.contains(&serial) {
                             entry.serials.push(serial);
@@ -1291,15 +1338,26 @@ impl BrokerService {
                         .as_ref()
                         .is_some_and(|l| l.thread_id == owner_tid);
                     if same_owner_thread {
+                        let origin_jti = g
+                            .metadata
+                            .get("jti")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
                         let entry = owned.entry(g.id.clone()).or_insert_with(|| LocalGrant {
                             grant_id: g.id.clone(),
+                            kind: g.kind,
                             owner_pod: g.pod.clone(),
                             session: g.session.clone(),
                             owner_thread_id: Some(owner_tid.to_owned()),
+                            origin_jti: origin_jti.clone(),
                             serials: Vec::new(),
                             child_pods: Vec::new(),
                             expires_at: g.expires_at,
                         });
+                        entry.kind = g.kind;
+                        if entry.origin_jti.is_none() {
+                            entry.origin_jti = origin_jti;
+                        }
                         for serial in &g.serials {
                             if !entry.serials.contains(serial) {
                                 entry.serials.push(*serial);
@@ -2004,6 +2062,7 @@ impl BrokerService {
                 delegated_approval_tokens: None,
                 parent_first_grant_at: None,
                 parent_expires_at: None,
+                expected_jti: None,
             };
             let sign_resp = match self.signer.sign(sign_req).await {
                 Ok(resp) => {
@@ -2032,6 +2091,13 @@ impl BrokerService {
                     OffsetDateTime::from_unix_timestamp(i64::try_from(ts).unwrap_or(i64::MAX)).ok()
                 })
                 .unwrap_or(valid_before);
+            let remembered_jti = if claims.kind == TokenKind::Ssh {
+                Some(claims.jti.as_str())
+            } else {
+                existing
+                    .as_ref()
+                    .and_then(|e| e.metadata.get("jti").and_then(serde_json::Value::as_str))
+            };
             self.remember_grant(
                 &peer.pod_uid,
                 &grant_id,
@@ -2042,6 +2108,7 @@ impl BrokerService {
                     .as_ref()
                     .map(|m| m.owner_thread_id.as_str())
                     .or_else(|| claims.request_id.as_ref().and(claims.thread_id.as_deref())),
+                remembered_jti,
             );
 
             // The grant row, its lifecycle event and its audit entry commit in one transaction.
@@ -2161,6 +2228,23 @@ impl BrokerService {
                     ));
                 }
             }
+            // B2 (F-06): Verify requested nodes against the active store grant row and bind
+            // the signer re-sign to the active grant's origin `jti` so a stale local signer
+            // record from a revoked replacement grant can never mint unauthorized nodes.
+            if !req
+                .nodes
+                .iter()
+                .all(|n| record.nodes.iter().any(|g| g == n))
+            {
+                return Err(BrokerError::GrantError(
+                    "requested nodes are outside the active grant".to_owned(),
+                ));
+            }
+            let expected_jti = record
+                .metadata
+                .get("jti")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             // Re-sign without a new approval token within the active grant window.
             let sign_req = SignRequest {
                 pod: peer.pod_uid.clone(),
@@ -2181,6 +2265,7 @@ impl BrokerService {
                 delegated_approval_tokens: None,
                 parent_first_grant_at: None,
                 parent_expires_at: None,
+                expected_jti: expected_jti.clone(),
             };
             let sign_resp = match self.signer.sign(sign_req).await {
                 Ok(resp) => {
@@ -2207,6 +2292,7 @@ impl BrokerService {
                     .map(|m| m.owner_thread_id)
                     .or_else(|| t3_ssh_owner_thread(&record).map(str::to_owned))
                     .as_deref(),
+                expected_jti.as_deref(),
             );
             record.serials.push(sign_resp.serial);
             if let Some(obj) = record.metadata.as_object_mut() {
@@ -2329,6 +2415,7 @@ impl BrokerService {
                 parent_first_grant_at: keywarden_token::format_utc_rfc3339(parent.first_grant_at)
                     .ok(),
                 parent_expires_at: keywarden_token::format_utc_rfc3339(parent.expires_at).ok(),
+                expected_jti: None,
             };
             let sign_resp = match self.signer.sign(sign_req).await {
                 Ok(resp) => {
@@ -2422,6 +2509,10 @@ impl BrokerService {
                 return Err(err);
             }
 
+            let parent_jti = parent
+                .metadata
+                .get("jti")
+                .and_then(serde_json::Value::as_str);
             self.remember_grant(
                 &parent.pod,
                 &parent.id,
@@ -2429,6 +2520,7 @@ impl BrokerService {
                 sign_resp.serial,
                 sign_expiry,
                 Some(scoped_meta.owner_thread_id.as_str()),
+                parent_jti,
             );
             self.remember_child_pod(&parent.pod, &parent.id, &peer.pod_uid);
             if caller_lineage.thread_id != scoped_meta.owner_thread_id {
@@ -5292,15 +5384,6 @@ impl BrokerService {
             }
             self.forget_delegated_for_grants(&all_revoked_ids);
             confirmed_revoked_grant_ids.extend(all_revoked_ids);
-
-            // F-06: Best-effort notify keywarden-signer to remove revoked grants from its
-            // state so they cannot be re-signed and re-approval starts cleanly.
-            let mut notified_signer = BTreeSet::new();
-            for g in &selected_owned {
-                if notified_signer.insert((g.owner_pod.clone(), g.session.clone())) {
-                    let _ = self.signer.revoke(&g.owner_pod, Some(&g.session)).await;
-                }
-            }
         }
 
         // H5: Process delegated certificates independently of `selected_owned` so a pod holding
@@ -5365,6 +5448,15 @@ impl BrokerService {
                 (false, depth)
             }
         };
+
+        // B1 + B4 (F-06): After store flush, best-effort notify signer ONLY for SSH grants
+        // (with exact origin_jti) under one short shared wall-clock budget.
+        let signer_targets: Vec<(String, String, Option<String>)> = selected_owned
+            .iter()
+            .filter(|g| g.kind == GrantKind::Ssh)
+            .map(|g| (g.owner_pod.clone(), g.session.clone(), g.origin_jti.clone()))
+            .collect();
+        self.notify_signer_revocations(&signer_targets).await;
 
         self.metrics
             .observe_request("ssh", "revoke", t0.elapsed().as_secs_f64());
@@ -5705,19 +5797,6 @@ impl BrokerService {
         }
         self.forget_delegated_for_grants(&all_revoked_ids);
 
-        // F-06: Best-effort notify keywarden-signer to clear revoked grants from signer state.
-        let mut notified_signer = BTreeSet::new();
-        for g in matched.values() {
-            if notified_signer.insert((g.pod.clone(), g.session.clone())) {
-                let _ = self.signer.revoke(&g.pod, Some(&g.session)).await;
-            }
-        }
-        for g in &local_targets {
-            if notified_signer.insert((g.owner_pod.clone(), g.session.clone())) {
-                let _ = self.signer.revoke(&g.owner_pod, Some(&g.session)).await;
-            }
-        }
-
         let flush = tokio::time::timeout(
             REVOKE_STORE_BUDGET.saturating_sub(budget_start.elapsed()),
             self.spool.flush_to_store(self.store.as_ref()),
@@ -5739,6 +5818,28 @@ impl BrokerService {
                 (false, depth)
             }
         };
+
+        // B1 + B4 (F-06): Flush tombstones to the store FIRST, then best-effort notify signer
+        // ONLY for SSH grants (with exact origin_jti) under one short shared wall-clock budget.
+        let signer_targets: Vec<(String, String, Option<String>)> = matched
+            .values()
+            .filter(|g| g.kind == GrantKind::Ssh)
+            .map(|g| {
+                let origin_jti = g
+                    .metadata
+                    .get("jti")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                (g.pod.clone(), g.session.clone(), origin_jti)
+            })
+            .chain(
+                local_targets
+                    .iter()
+                    .filter(|g| g.kind == GrantKind::Ssh)
+                    .map(|g| (g.owner_pod.clone(), g.session.clone(), g.origin_jti.clone())),
+            )
+            .collect();
+        self.notify_signer_revocations(&signer_targets).await;
 
         // M4: Always record lifecycle event and audit records for every owner-revoked grant
         // (even when `flushed` is false during a store outage), clearly distinguishing the
@@ -6422,20 +6523,24 @@ impl BrokerService {
                     continue;
                 }
             };
+            // B5 (F-07): Filter to the ready subset of nodes (static targets plus nodes
+            // with fresh healthy attestations) so one unready node never blocks renewal
+            // for sessions on healthy nodes.
+            let mut ready_nodes = Vec::with_capacity(g.nodes.len());
             let mut att_tokens = Vec::with_capacity(attested_nodes.len());
-            let mut all_ready = true;
-            for node in &attested_nodes {
-                let Some(rec) = loaded.get(node).and_then(Option::as_ref) else {
-                    all_ready = false;
-                    break;
-                };
-                if !attestation_ready(rec, now) {
-                    all_ready = false;
-                    break;
+            for node in &g.nodes {
+                if self.cfg.static_targets.contains(node) {
+                    ready_nodes.push(node.clone());
+                    continue;
                 }
-                att_tokens.push(rec.token.clone());
+                if let Some(rec) = loaded.get(node).and_then(Option::as_ref) {
+                    if attestation_ready(rec, now) {
+                        ready_nodes.push(node.clone());
+                        att_tokens.push(rec.token.clone());
+                    }
+                }
             }
-            if !all_ready {
+            if ready_nodes.is_empty() {
                 continue;
             }
 
@@ -6458,6 +6563,11 @@ impl BrokerService {
                 .principal
                 .clone()
                 .unwrap_or_else(|| derive_principal(&g.pod));
+            let expected_jti = g
+                .metadata
+                .get("jti")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
 
             let sign_req = SignRequest {
                 pod: g.pod.clone(),
@@ -6466,7 +6576,7 @@ impl BrokerService {
                 thread,
                 principal,
                 public_key,
-                nodes: g.nodes.clone(),
+                nodes: ready_nodes.clone(),
                 minutes: None,
                 token: None,
                 request_id: None,
@@ -6478,6 +6588,7 @@ impl BrokerService {
                 delegated_approval_tokens: None,
                 parent_first_grant_at: None,
                 parent_expires_at: None,
+                expected_jti: expected_jti.clone(),
             };
             let sign_resp = match self.signer.sign(sign_req).await {
                 Ok(resp) => {
@@ -6504,7 +6615,7 @@ impl BrokerService {
                     "serial": sign_resp.serial,
                     "valid_before": sign_resp.valid_before,
                     "grant_expires_at": grant_expires_epoch,
-                    "nodes": g.nodes,
+                    "nodes": ready_nodes,
                 }),
                 created_at: now,
             };
@@ -6564,6 +6675,7 @@ impl BrokerService {
                 sign_resp.serial,
                 g.expires_at,
                 owner_thread,
+                expected_jti.as_deref(),
             );
             self.metrics
                 .record_grant(GrantKind::Ssh.as_str(), "auto_resign");

@@ -267,6 +267,7 @@ impl TestHarness {
             delegated_approval_tokens: None,
             parent_first_grant_at: None,
             parent_expires_at: None,
+            expected_jti: None,
         }
     }
 
@@ -1247,6 +1248,7 @@ fn delegated_sign_enforces_thread_lineage_and_pod_key_binding() {
         delegated_approval_tokens: None,
         parent_first_grant_at: None,
         parent_expires_at: None,
+        expected_jti: None,
     };
     let resumed_resp = svc
         .sign(&diff_pod)
@@ -1450,6 +1452,7 @@ fn cross_node_delegated_sign_verifies_signed_tokens_offline_without_local_state(
         delegated_approval_tokens: Some(vec![tok_init.clone(), tok_amend.clone()]),
         parent_first_grant_at: Some(parent_first.clone()),
         parent_expires_at: Some(parent_exp.clone()),
+        expected_jti: None,
     };
 
     // Unrelated thread on Node B must fail.
@@ -1578,6 +1581,7 @@ fn cross_node_delegated_sign_rejects_stale_followup_tokens_and_key_mismatch() {
         delegated_approval_tokens: Some(vec![tok_init.clone(), stale_extend]),
         parent_first_grant_at: Some(parent_first.clone()),
         parent_expires_at: Some(parent_exp_60),
+        expected_jti: None,
     };
     assert!(matches!(
         signer_node_b
@@ -1832,6 +1836,7 @@ fn delegated_resign_after_unrelated_prune_does_not_reopen_expired_grant() {
         delegated_approval_tokens: None,
         parent_first_grant_at: None,
         parent_expires_at: None,
+        expected_jti: None,
     };
     svc.sign(&parent_req).expect("parent initial sign");
 
@@ -1873,6 +1878,7 @@ fn delegated_resign_after_unrelated_prune_does_not_reopen_expired_grant() {
         delegated_approval_tokens: Some(vec![parent_init_tok.clone()]),
         parent_first_grant_at: Some(format_utc_rfc3339(t0 + Duration::minutes(10)).unwrap()),
         parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(15)).unwrap()),
+        expected_jti: None,
     };
     let err_a = svc
         .sign(&probe_shifted)
@@ -1953,6 +1959,7 @@ fn f06_revoke_and_reapprove_and_idempotent_jti() {
         .revoke_grant(&keywarden_signer::RevokeGrantRequest {
             pod: req1.pod.clone(),
             session: Some(req1.session.clone()),
+            expected_jti: None,
         })
         .expect("revoke_grant");
     assert_eq!(revoked.removed, 1);
@@ -1987,4 +1994,119 @@ fn f06_revoke_and_reapprove_and_idempotent_jti() {
         .sign(&req2)
         .expect_err("replaced grant jti must not replay");
     assert!(matches!(old_replay, SignerError::DuplicateJti));
+}
+
+/// P4 (B3): revoking an expired grant must retain the revoked record through the fallback
+/// retention window so cross-node delegated fallback cannot reopen an expired grant.
+#[test]
+fn rv_p4_revoke_must_not_reopen_expired_grant_via_fallback() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let t0 = h.now();
+    let tok = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-abc",
+        &["node-a"],
+        5,
+        "jti_rv_p4_parent_00001",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    svc.sign(&h.base_req(&["node-a"], Some(5), Some(tok.clone())))
+        .expect("parent");
+    h.advance(Duration::minutes(12));
+    let p = keywarden_token::derive_principal("pod-child");
+    let probe = SignRequest {
+        pod: "pod-child".into(),
+        session: "sess-child".into(),
+        user: p.clone(),
+        thread: "thr-child".into(),
+        principal: p,
+        public_key: h.user_pub_other.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(3),
+        token: None,
+        request_id: None,
+        attestations: vec![h.attest("node-a", h.now())],
+        delegated_from_pod: Some("pod-123".into()),
+        delegated_from_session: Some("sess-abc".into()),
+        delegated_thread_id: Some("thr-child".into()),
+        delegated_ancestor_thread_ids: Some(vec!["thr-parent".into()]),
+        delegated_approval_tokens: Some(vec![tok]),
+        parent_first_grant_at: Some(format_utc_rfc3339(t0 + Duration::minutes(10)).unwrap()),
+        parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(15)).unwrap()),
+        expected_jti: None,
+    };
+    assert!(
+        matches!(svc.sign(&probe), Err(SignerError::GrantExpired)),
+        "control"
+    );
+    svc.revoke_grant(&keywarden_signer::RevokeGrantRequest {
+        pod: "pod-123".into(),
+        session: Some("sess-abc".into()),
+        expected_jti: None,
+    })
+    .unwrap();
+    let after = svc.sign(&probe);
+    assert!(
+        after.is_err(),
+        "revoke reopened an EXPIRED grant: serial {:?}",
+        after.map(|r| r.serial)
+    );
+}
+
+/// P4b (B3): revoking a live grant must block delegated signing (including via fallback).
+#[test]
+fn rv_p4b_revoked_live_grant_must_not_sign_delegated() {
+    let h = TestHarness::new();
+    let svc = h.service();
+    let t0 = h.now();
+    let tok = h.scoped_token(
+        TokenKind::Ssh,
+        "pod-123",
+        "sess-abc",
+        &["node-a"],
+        30,
+        "jti_rv_p4_parent_00002",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-parent"),
+        None,
+    );
+    svc.sign(&h.base_req(&["node-a"], Some(30), Some(tok.clone())))
+        .expect("parent");
+    svc.revoke_grant(&keywarden_signer::RevokeGrantRequest {
+        pod: "pod-123".into(),
+        session: Some("sess-abc".into()),
+        expected_jti: None,
+    })
+    .unwrap();
+    let p = keywarden_token::derive_principal("pod-child");
+    let r = svc.sign(&SignRequest {
+        pod: "pod-child".into(),
+        session: "sess-child".into(),
+        user: p.clone(),
+        thread: "thr-child".into(),
+        principal: p,
+        public_key: h.user_pub_other.clone(),
+        nodes: vec!["node-a".into()],
+        minutes: Some(3),
+        token: None,
+        request_id: None,
+        attestations: vec![h.attest("node-a", h.now())],
+        delegated_from_pod: Some("pod-123".into()),
+        delegated_from_session: Some("sess-abc".into()),
+        delegated_thread_id: Some("thr-child".into()),
+        delegated_ancestor_thread_ids: Some(vec!["thr-parent".into()]),
+        delegated_approval_tokens: Some(vec![tok]),
+        parent_first_grant_at: Some(format_utc_rfc3339(t0).unwrap()),
+        parent_expires_at: Some(format_utc_rfc3339(t0 + Duration::minutes(30)).unwrap()),
+        expected_jti: None,
+    });
+    assert!(
+        r.is_err(),
+        "revoked grant still signs delegated certs: serial {:?}",
+        r.map(|r| r.serial)
+    );
 }

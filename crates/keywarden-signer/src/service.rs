@@ -113,6 +113,9 @@ pub struct SignRequest {
     /// Parent grant expiry timestamp (RFC 3339 UTC) for cross-node delegated signing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_expires_at: Option<String>,
+    /// Expected initial approval `jti` of the active grant being re-signed (B2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_jti: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +143,9 @@ pub struct RevokeGrantRequest {
     pub pod: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// When set, only revoke the grant record whose initial approval `jti` matches (B1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_jti: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,26 +209,78 @@ impl SignerService {
         self.metrics.render_prometheus()
     }
 
-    /// Removes revoked grant record(s) from signer state so they cannot be re-signed
-    /// and subsequent owner re-approvals for the same pod/session start cleanly.
+    /// Marks matching grant record(s) as revoked in signer state while retaining them
+    /// through the normal fallback retention window so neither direct re-sign nor
+    /// cross-node delegated fallback can resurrect a revoked grant, while still allowing
+    /// a fresh owner approval (new `jti`) to cleanly replace it (F-06, B1, B3).
     pub fn revoke_grant(&self, req: &RevokeGrantRequest) -> Result<RevokeGrantResponse, E> {
         ensure(!req.pod.is_empty(), E::InvalidRequest("empty pod".into()))?;
+        let now = (self.clock)().to_offset(UtcOffset::UTC);
         let removed = self.state.transact(|state| {
-            let removed = if let Some(ref session) = req.session {
+            let mut revoked_sessions: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut removed = 0usize;
+            if let Some(ref session) = req.session {
                 let key = grant_map_key(&req.pod, session);
-                state
-                    .signed_by_jti
-                    .retain(|_, c| !(c.pod == req.pod && c.session == *session));
-                usize::from(state.grants.remove(&key).is_some())
+                if let Some(g) = state.grants.get_mut(&key) {
+                    if !g.revoked && self.grant_matches_jti(g, req.expected_jti.as_deref(), now) {
+                        g.revoked = true;
+                        revoked_sessions.insert((g.pod.clone(), g.session.clone()));
+                        removed = 1;
+                    }
+                }
+                if removed > 0 || req.expected_jti.is_none() {
+                    state
+                        .signed_by_jti
+                        .retain(|_, c| !(c.pod == req.pod && c.session == *session));
+                }
             } else {
-                let before = state.grants.len();
-                state.grants.retain(|_, g| g.pod != req.pod);
-                state.signed_by_jti.retain(|_, c| c.pod != req.pod);
-                before - state.grants.len()
-            };
+                for g in state.grants.values_mut() {
+                    if g.pod == req.pod
+                        && !g.revoked
+                        && self.grant_matches_jti(g, req.expected_jti.as_deref(), now)
+                    {
+                        g.revoked = true;
+                        revoked_sessions.insert((g.pod.clone(), g.session.clone()));
+                        removed += 1;
+                    }
+                }
+                if req.expected_jti.is_none() {
+                    state.signed_by_jti.retain(|_, c| c.pod != req.pod);
+                } else if !revoked_sessions.is_empty() {
+                    state.signed_by_jti.retain(|_, c| {
+                        !revoked_sessions.contains(&(c.pod.clone(), c.session.clone()))
+                    });
+                }
+            }
+            if let Some(ref jti) = req.expected_jti {
+                state.signed_by_jti.remove(jti);
+            }
             Ok(removed)
         })?;
         Ok(RevokeGrantResponse { removed })
+    }
+
+    fn grant_matches_jti(
+        &self,
+        g: &GrantRecord,
+        expected_jti: Option<&str>,
+        now: OffsetDateTime,
+    ) -> bool {
+        let Some(expected) = expected_jti else {
+            return true;
+        };
+        if !g.origin_jti.is_empty() {
+            return g.origin_jti == expected;
+        }
+        g.tokens.first().is_some_and(|tok| {
+            self.verify_approval(
+                tok,
+                Some(&g.key_fingerprint),
+                now,
+                ApprovalSource::LocalHistory,
+            )
+            .is_ok_and(|v| v.claims.jti == expected)
+        })
     }
 
     pub fn sign(&self, req: &SignRequest) -> Result<SignResponse, E> {
@@ -406,7 +464,8 @@ impl SignerService {
             if state.spent_jti.contains_key(&claims.jti) {
                 let now_epoch = u64::try_from(now.unix_timestamp()).unwrap_or(u64::MAX);
                 let grant_active = state.grants.get(&key).is_some_and(|g| {
-                    parse_utc_rfc3339(&g.window_end, "window_end").is_ok_and(|end| now < end)
+                    !g.revoked
+                        && parse_utc_rfc3339(&g.window_end, "window_end").is_ok_and(|end| now < end)
                 });
                 if grant_active {
                     if let Some(cached) = state.signed_by_jti.get(&claims.jti) {
@@ -438,6 +497,7 @@ impl SignerService {
                 }
                 TokenKind::SshExtend | TokenKind::SshAmend => {
                     let g = state.grants.get(&key).ok_or(E::GrantNotFound)?;
+                    ensure(!g.revoked, E::GrantNotFound)?;
                     let cur = parse_utc_rfc3339(&g.window_end, "window_end")?;
                     ensure(now < cur, E::GrantExpired)?;
                     ensure(g.key_fingerprint == key_fp, E::KeyFingerprintMismatch)?;
@@ -561,6 +621,8 @@ impl SignerService {
                         session: req.session.clone(),
                         key_fingerprint: key_fp.to_owned(),
                         approval_version: Some(claims.version),
+                        origin_jti: claims.jti.clone(),
+                        revoked: false,
                         approved_nodes: approved,
                         first_grant_at: now_str,
                         window_end: end_str,
@@ -600,8 +662,14 @@ impl SignerService {
         let key = grant_map_key(&req.pod, &req.session);
         self.state.transact(|state| {
             let g = state.grants.get_mut(&key).ok_or(E::GrantNotFound)?;
+            ensure(!g.revoked, E::GrantNotFound)?;
             let same = g.pod == req.pod && g.session == req.session && !g.tokens.is_empty();
             ensure(same, E::GrantNotFound)?;
+            if let Some(ref expected) = req.expected_jti {
+                if !g.origin_jti.is_empty() {
+                    ensure(g.origin_jti == *expected, E::GrantNotFound)?;
+                }
+            }
             ensure(g.key_fingerprint == key_fp, E::KeyFingerprintMismatch)?;
             let win_end = parse_utc_rfc3339(&g.window_end, "window_end")?;
             ensure(now < win_end, E::GrantExpired)?;
@@ -617,6 +685,9 @@ impl SignerService {
                         c.kind == TokenKind::Ssh,
                         E::ClaimMismatch("stored original approval".into()),
                     )?;
+                    if let Some(ref expected) = req.expected_jti {
+                        ensure(c.jti == *expected, E::GrantNotFound)?;
+                    }
                     version.get_or_insert(c.version);
                 }
                 ensure(
@@ -701,6 +772,7 @@ impl SignerService {
         let key = grant_map_key(parent_pod, parent_session);
         self.state.transact(|state| {
             if let Some(g) = state.grants.get_mut(&key) {
+                ensure(!g.revoked, E::GrantNotFound)?;
                 let same =
                     g.pod == parent_pod && g.session == parent_session && !g.tokens.is_empty();
                 ensure(same, E::GrantNotFound)?;

@@ -694,6 +694,9 @@ pub fn sync_grant_expiries_once(
                     continue;
                 }
             }
+            if rec.expires <= now_secs {
+                continue;
+            }
             if capped_expiry > rec.expires {
                 rec.expires = capped_expiry;
                 write_user_record(cfg, &rec)?;
@@ -914,5 +917,60 @@ mod tests {
             .expect("read revoked")
             .expect("revoked present");
         assert_eq!(revoked_after.expires, now_u64 + 300);
+    }
+
+    #[test]
+    fn rv_p5_expired_record_is_not_resurrected() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = NodeConfig {
+            node: "node-a".to_owned(),
+            state_dir: dir.path().to_path_buf(),
+            max_minutes: 60,
+            ..NodeConfig::default()
+        };
+        let n = 1_800_000_000_u64;
+        write_user_record(
+            &cfg,
+            &UserRecord {
+                user: "agent-0123456789".to_owned(),
+                uid: 61001,
+                thread: "t".to_owned(),
+                pod: "p".to_owned(),
+                session: "s".to_owned(),
+                approval: "j".to_owned(),
+                serial: "10".to_owned(),
+                key_id: "v1".to_owned(),
+                node: "node-a".to_owned(),
+                first_seen: n - 9000,
+                last_login: n - 9000,
+                expires: n - 1800,
+            },
+        )
+        .expect("write expired record");
+
+        let broker = StubExpiryBroker(vec![GrantExpiryRenewal {
+            user: "agent-0123456789".to_owned(),
+            pod: "p".to_owned(),
+            session: "s".to_owned(),
+            expires_at: n + 3000,
+            serial: Some(11),
+        }]);
+        let renewed = sync_grant_expiries_once(
+            &cfg,
+            &broker,
+            OffsetDateTime::from_unix_timestamp(n as i64).expect("ts"),
+        )
+        .expect("sync expiries");
+        assert_eq!(renewed, 0, "expired record must never be renewed");
+        let e = read_user_record(&cfg, "agent-0123456789")
+            .expect("read record")
+            .expect("record present")
+            .expires;
+        assert_eq!(
+            e,
+            n - 1800,
+            "record that expired 30 min ago was renewed to now+{}s",
+            e as i64 - n as i64
+        );
     }
 }

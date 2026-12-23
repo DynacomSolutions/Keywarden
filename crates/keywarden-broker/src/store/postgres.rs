@@ -1323,12 +1323,22 @@ impl Store for PostgresStore {
         let kind = grant.kind.as_str();
         let state = grant.state.as_str();
         let serials = serials_to_i64(&grant.serials);
-        let mut sql = String::from("WITH g AS (");
+        let mut sql = String::from("WITH ");
         let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
         match change.write {
             GrantWrite::Insert => {
+                // B2 (F-06): A new active SSH grant for (pod, session) atomically supersedes any
+                // prior active SSH grant for the same (pod, session) in the same statement.
+                if grant.kind == GrantKind::Ssh && grant.state == GrantState::Active {
+                    sql.push_str(
+                        "superseded AS (\
+                         UPDATE \"grant\" SET state = 'revoked', updated_at = GREATEST(updated_at, $16) \
+                         WHERE kind = 'ssh' AND pod = $3 AND session = $4 AND state = 'active' AND id <> $1 \
+                         RETURNING 1), ",
+                    );
+                }
                 sql.push_str(
-                    "INSERT INTO \"grant\" \
+                    "g AS (INSERT INTO \"grant\" \
                      (id, kind, pod, session, principal, key_fingerprint, nodes, \
                       first_grant_at, expires_at, state, approver, issuer, serials, \
                       metadata, created_at, updated_at) \
@@ -1356,7 +1366,7 @@ impl Store for PostgresStore {
             }
             GrantWrite::Update => {
                 sql.push_str(concat!(
-                    "UPDATE \"grant\" \
+                    "g AS (UPDATE \"grant\" \
                      SET principal = $2, key_fingerprint = $3, nodes = $4, \
                          expires_at = GREATEST(expires_at, $5), state = $6, \
                          serials = ARRAY(SELECT x FROM unnest(serials || $7::bigint[]) \
@@ -1381,7 +1391,7 @@ impl Store for PostgresStore {
             }
             GrantWrite::AppendResign => {
                 sql.push_str(concat!(
-                    "UPDATE \"grant\" \
+                    "g AS (UPDATE \"grant\" \
                      SET serials = ARRAY(SELECT x FROM unnest(serials || $2::bigint[]) \
                              WITH ORDINALITY AS t(x, o) GROUP BY x ORDER BY min(o)), \
                          metadata = ",

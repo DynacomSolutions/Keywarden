@@ -229,6 +229,22 @@ fn apply_grant_change(g: &mut Inner, change: &GrantChange) -> Result<(), BrokerE
                     grant.id
                 )));
             }
+            // B2 (F-06): A new active SSH grant for (pod, session) atomically supersedes any
+            // prior active SSH grant for the same (pod, session) so two active SSH grants can
+            // never coexist for the same pod+session.
+            if grant.kind == GrantKind::Ssh && grant.state == GrantState::Active {
+                for existing in g.grants.values_mut() {
+                    if existing.kind == GrantKind::Ssh
+                        && existing.pod == grant.pod
+                        && existing.session == grant.session
+                        && existing.state == GrantState::Active
+                        && existing.id != grant.id
+                    {
+                        existing.state = GrantState::Revoked;
+                        existing.updated_at = existing.updated_at.max(grant.updated_at);
+                    }
+                }
+            }
         }
         GrantWrite::Update => check_update_allowed(g, grant)?,
         GrantWrite::AppendResign => match g.grants.get(&grant.id) {

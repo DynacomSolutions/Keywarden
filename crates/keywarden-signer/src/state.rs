@@ -135,6 +135,10 @@ pub struct GrantRecord {
     pub key_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_jti: String,
+    #[serde(default)]
+    pub revoked: bool,
     pub approved_nodes: BTreeSet<String>,
     pub first_grant_at: String,
     pub window_end: String,
@@ -303,6 +307,8 @@ mod tests {
             session: "sess-1".into(),
             key_fingerprint: "SHA256:test".into(),
             approval_version: Some(1),
+            origin_jti: "jti-origin".into(),
+            revoked: false,
             approved_nodes: BTreeSet::from(["node-a".into()]),
             first_grant_at: format_utc_rfc3339(first_grant_at).unwrap(),
             window_end: format_utc_rfc3339(window_end).unwrap(),

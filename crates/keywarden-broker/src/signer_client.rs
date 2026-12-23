@@ -85,15 +85,17 @@ impl SignerClient {
         }
     }
 
-    /// Notifies the signer to remove revoked grant record(s) for `(pod, session)` (F-06).
+    /// Notifies the signer to mark matching grant record(s) revoked for `(pod, session)` (F-06).
     pub async fn revoke(
         &self,
         pod: &str,
         session: Option<&str>,
+        expected_jti: Option<&str>,
     ) -> Result<RevokeGrantResponse, BrokerError> {
         let req = RevokeGrantRequest {
             pod: pod.to_owned(),
             session: session.map(str::to_owned),
+            expected_jti: expected_jti.map(str::to_owned),
         };
         match self.call(&RpcRequest::Revoke(req)).await? {
             RpcResponse::Revoke { ok: true, revoke } => Ok(revoke),

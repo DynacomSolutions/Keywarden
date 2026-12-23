@@ -4496,3 +4496,418 @@ async fn r2_owner_revoke_healthy_store_writes_all_audits_without_short_circuit()
         "healthy store must not record any audit write failure:\n{prom}"
     );
 }
+
+// ---- PR #47 review regression tests (B1–B5) ----
+
+async fn rv_issue(
+    fx: &Fixture,
+    pod: &str,
+    sess: &str,
+    nodes: &[&str],
+    minutes: u32,
+    jti: &str,
+) -> SshAccessResponse {
+    let nodes: Vec<String> = nodes.iter().map(|s| (*s).to_owned()).collect();
+    let tok = make_token(
+        &fx.signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        fx.deployment_id,
+        TokenKind::Ssh,
+        pod,
+        sess,
+        nodes.clone(),
+        minutes,
+        jti,
+        OffsetDateTime::now_utc(),
+    );
+    let mut r = resign_req(pod, sess, &fx.user_key);
+    r.nodes = nodes;
+    r.minutes = Some(minutes);
+    r.token = Some(tok);
+    fx.service
+        .request_ssh(peer_for(pod), r)
+        .await
+        .expect("rv issue")
+}
+
+fn rv_db_grant(id: &str, pod: &str, sess: &str) -> GrantRecord {
+    let mut g = pg_test_grant("rv", vec![]);
+    g.id = id.into();
+    g.kind = GrantKind::DbRead;
+    g.pod = pod.into();
+    g.session = sess.into();
+    g.principal = None;
+    g.key_fingerprint = None;
+    g.nodes = vec![];
+    g
+}
+
+/// P1 (B1): revoking an unrelated DB grant of the same (pod, session) must not break the SSH grant.
+#[tokio::test]
+async fn rv_p1_db_grant_revoke_keeps_ssh_resign() {
+    let fx = Fixture::new().await;
+    let pod = "99999999-9999-9999-9999-999999999991";
+    let ssh = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a"],
+        20,
+        "jti-rv-p1-0123456789abcdef",
+    )
+    .await;
+    fx.store
+        .insert_grant(&rv_db_grant("grt-db", pod, "s1"))
+        .await
+        .unwrap();
+    let r = fx
+        .service
+        .revoke(peer_for(pod), revoke_req(None, Some("grt-db"), None))
+        .await
+        .unwrap();
+    assert_eq!(r.revoked_grant_ids, vec!["grt-db".to_owned()]);
+    let g = fx.store.get_grant(&ssh.grant_id).await.unwrap().unwrap();
+    assert_eq!(g.state, GrantState::Active);
+    let res = fx
+        .service
+        .request_ssh(peer_for(pod), resign_req(pod, "s1", &fx.user_key))
+        .await;
+    assert!(
+        res.is_ok(),
+        "SSH grant still active in store but re-sign fails: {res:?}"
+    );
+}
+
+/// P1b (B1): owner-revoking a DB grant of the same (pod, session) must not break the SSH grant.
+#[tokio::test]
+async fn rv_p1b_owner_db_grant_revoke_keeps_ssh_resign() {
+    let fx = Fixture::new().await;
+    let pod = "99999999-9999-9999-9999-999999999992";
+    rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a"],
+        20,
+        "jti-rv-p1b-0123456789abcdef",
+    )
+    .await;
+    fx.store
+        .insert_grant(&rv_db_grant("grt-db", pod, "s1"))
+        .await
+        .unwrap();
+    fx.service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "o".into(),
+            grant_id: Some("grt-db".into()),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    let res = fx
+        .service
+        .request_ssh(peer_for(pod), resign_req(pod, "s1", &fx.user_key))
+        .await;
+    assert!(
+        res.is_ok(),
+        "SSH grant still active in store but re-sign fails: {res:?}"
+    );
+}
+
+/// P2 (B1+B2): revoking an older superseded grant ID must not break the newer replacement grant.
+#[tokio::test]
+async fn rv_p2_revoke_replaced_grant_keeps_new_grant() {
+    let fx = Fixture::new().await;
+    let pod = "99999999-9999-9999-9999-999999999993";
+    let a = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a"],
+        20,
+        "jti-rv-p2a-0123456789abcdef",
+    )
+    .await;
+    rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a"],
+        20,
+        "jti-rv-p2b-0123456789abcdef",
+    )
+    .await;
+    let n = fx
+        .store
+        .list_active_grants_for_pod(pod, OffsetDateTime::now_utc())
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(n, 1, "only replacement grant must remain active");
+    fx.service
+        .revoke(peer_for(pod), revoke_req(None, Some(&a.grant_id), None))
+        .await
+        .unwrap();
+    let res = fx
+        .service
+        .request_ssh(peer_for(pod), resign_req(pod, "s1", &fx.user_key))
+        .await;
+    assert!(
+        res.is_ok(),
+        "new grant cannot re-sign after old id revoked: {res:?}"
+    );
+}
+
+/// P2b (B2): replacing an SSH grant atomically supersedes the old store row.
+#[tokio::test]
+async fn rv_p2b_replacement_supersedes_old_store_row() {
+    let fx = Fixture::new().await;
+    let pod = "99999999-9999-9999-9999-999999999994";
+    rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a"],
+        20,
+        "jti-rv-p2c-0123456789abcdef",
+    )
+    .await;
+    rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a"],
+        20,
+        "jti-rv-p2d-0123456789abcdef",
+    )
+    .await;
+    let n = fx
+        .store
+        .list_active_grants_for_pod(pod, OffsetDateTime::now_utc())
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(n, 1, "replaced grant is still active in the store");
+}
+
+/// P3 (B2): when replacement grant B (with node-b) is revoked via another broker, the local
+/// pod must not be able to mint a node-b certificate via old grant A or stale signer state.
+#[tokio::test]
+async fn rv_p3_revoked_replacement_not_resignable_via_old_grant() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-999999999995";
+    rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a"],
+        20,
+        "jti-rv-p3a-0123456789abcdef",
+    )
+    .await;
+    let b = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        20,
+        "jti-rv-p3b-0123456789abcdef",
+    )
+    .await;
+    let work = TempDir::new().unwrap();
+    let remote = BrokerService::new(
+        BrokerConfig::new(
+            fx.deployment_id,
+            fx.signer.issuer_keys.clone(),
+            fx.signer.node_keys.clone(),
+        ),
+        Arc::clone(&fx.store) as Arc<dyn Store>,
+        SignerClient::new(work.path().join("other-signer.sock"), current_uid()),
+        RevokeSpool::open(work.path().join("sp")).unwrap(),
+    )
+    .unwrap();
+    let r = remote
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "o".into(),
+            grant_id: Some(b.grant_id.clone()),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    assert!(r.flushed && !r.incomplete);
+    let mut req = resign_req(pod, "s1", &fx.user_key);
+    req.nodes = vec!["node-b".into()];
+    let res = fx.service.request_ssh(peer_for(pod), req).await;
+    assert!(
+        res.is_err(),
+        "node-b certificate minted after grant B was revoked: {:?}",
+        res.map(|r| (r.grant_id, r.sign.serial, r.sign.approved_nodes))
+    );
+}
+
+/// P7 (B4): a hung signer must not stall revoke or make a healthy store look degraded.
+#[tokio::test]
+async fn rv_p7_hung_signer_does_not_stall_owner_revoke() {
+    let fx = Fixture::new().await;
+    let pod = "99999999-9999-9999-9999-999999999996";
+    for i in 0..3 {
+        fx.store
+            .insert_grant(&rv_db_grant(&format!("grt-{i}"), pod, &format!("s{i}")))
+            .await
+            .unwrap();
+    }
+    let work = TempDir::new().unwrap();
+    let sock = work.path().join("hung.sock");
+    let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let svc = BrokerService::new(
+        BrokerConfig::new(
+            fx.deployment_id,
+            fx.signer.issuer_keys.clone(),
+            fx.signer.node_keys.clone(),
+        ),
+        Arc::clone(&fx.store) as Arc<dyn Store>,
+        SignerClient::new(&sock, current_uid()),
+        RevokeSpool::open(work.path().join("sp")).unwrap(),
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let r = svc
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "o".into(),
+            grant_id: None,
+            pod: Some(pod.into()),
+            thread_id: None,
+            include_descendants: false,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    let el = t.elapsed();
+    assert!(
+        el < StdDuration::from_secs(2) && r.flushed,
+        "elapsed={el:?} flushed={} (store healthy)",
+        r.flushed
+    );
+}
+
+/// P7b (B4): even when revoking multiple SSH grants against a hung signer, store flush lands
+/// first and signer notifications finish within the shared 500ms budget.
+#[tokio::test]
+async fn rv_p7b_hung_signer_does_not_stall_ssh_owner_revoke() {
+    let fx = Fixture::new().await;
+    let pod = "99999999-9999-9999-9999-999999999998";
+    for i in 0..3 {
+        rv_issue(
+            &fx,
+            pod,
+            &format!("s{i}"),
+            &["node-a"],
+            20,
+            &format!("jti-rv-p7b-{i}-0123456789abcdef"),
+        )
+        .await;
+    }
+    let work = TempDir::new().unwrap();
+    let sock = work.path().join("hung-ssh.sock");
+    let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let svc = BrokerService::new(
+        BrokerConfig::new(
+            fx.deployment_id,
+            fx.signer.issuer_keys.clone(),
+            fx.signer.node_keys.clone(),
+        ),
+        Arc::clone(&fx.store) as Arc<dyn Store>,
+        SignerClient::new(&sock, current_uid()),
+        RevokeSpool::open(work.path().join("sp")).unwrap(),
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let r = svc
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "o".into(),
+            grant_id: None,
+            pod: Some(pod.into()),
+            thread_id: None,
+            include_descendants: false,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    let el = t.elapsed();
+    assert_eq!(r.revoked_grant_ids.len(), 3);
+    assert!(
+        el < StdDuration::from_secs(2) && r.flushed,
+        "elapsed={el:?} flushed={} (store healthy)",
+        r.flushed
+    );
+}
+
+/// P6 (B5): one unattested/unhealthy node must not stop renewal for sessions on healthy nodes.
+#[tokio::test]
+async fn rv_p6_one_dead_node_blocks_renewal() {
+    let fx = Fixture::with_nodes(&["node-a", "node-b"]).await;
+    let pod = "99999999-9999-9999-9999-999999999997";
+    let init = rv_issue(
+        &fx,
+        pod,
+        "s1",
+        &["node-a", "node-b"],
+        60,
+        "jti-rv-p6a-0123456789abcdef",
+    )
+    .await;
+    let tok = make_token(
+        &fx.signer.issuer_sk,
+        "issuer-1",
+        "approval-service",
+        fx.deployment_id,
+        TokenKind::SshExtend,
+        pod,
+        "s1",
+        vec!["node-a".into(), "node-b".into()],
+        60,
+        "jti-rv-p6b-0123456789abcdef",
+        OffsetDateTime::now_utc(),
+    );
+    let mut r = resign_req(pod, "s1", &fx.user_key);
+    r.nodes = vec!["node-a".into(), "node-b".into()];
+    r.minutes = Some(60);
+    r.token = Some(tok);
+    fx.service.request_ssh(peer_for(pod), r).await.unwrap();
+    let mut att = fx
+        .store
+        .get_node_attestation("node-b")
+        .await
+        .unwrap()
+        .unwrap();
+    att.sshd_config_ok = false;
+    fx.store.upsert_node_attestation(&att).await.unwrap();
+    let work = TempDir::new().unwrap();
+    let svc = BrokerService::new(
+        BrokerConfig::new(
+            fx.deployment_id,
+            fx.signer.issuer_keys.clone(),
+            fx.signer.node_keys.clone(),
+        ),
+        Arc::clone(&fx.store) as Arc<dyn Store>,
+        SignerClient::new(&fx.signer.socket_path, current_uid()),
+        RevokeSpool::open(work.path().join("sp")).unwrap(),
+    )
+    .unwrap();
+    let n = svc
+        .resign_expiring_ssh_grants(StdDuration::from_secs(70 * 60))
+        .await
+        .unwrap();
+    assert_eq!(
+        n, 1,
+        "grant {} not renewed for healthy node-a because node-b is down",
+        init.grant_id
+    );
+}
