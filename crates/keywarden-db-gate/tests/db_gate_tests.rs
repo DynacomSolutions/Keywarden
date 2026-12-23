@@ -928,7 +928,8 @@ async fn postgres_backend_live_query_limits_and_cancellation_when_env_configured
         .expect_err("parameterized SQL must be rejected");
     assert!(matches!(param_err, DbGateError::SqlRejected(_)));
 
-    // 7. H3 regression: oversized PostgreSQL error payload must be bounded and never OOM.
+    // 7. H3 & N3 regression: oversized PostgreSQL error payload must be bounded,
+    // never OOM, and surface as a non-retryable query limit/rejection error.
     let huge_err = backend
         .query(
             &role,
@@ -940,6 +941,17 @@ async fn postgres_backend_live_query_limits_and_cancellation_when_env_configured
         )
         .await
         .expect_err("oversized error message must fail cleanly");
+    assert!(
+        !huge_err.is_retryable(),
+        "wire-cap exceeded error must not be retryable, got {huge_err:?}"
+    );
+    assert!(
+        matches!(
+            huge_err,
+            DbGateError::SqlRejected(_) | DbGateError::Backend(_)
+        ),
+        "expected non-retryable query limit error, got {huge_err:?}"
+    );
     assert!(
         huge_err.to_string().len() <= 1024,
         "error message must remain bounded, got {} bytes",

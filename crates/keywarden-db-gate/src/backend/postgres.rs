@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -238,7 +239,8 @@ impl PgDbBackend {
         &self,
         pg_cfg: &PgConfig,
         max_read_bytes: usize,
-    ) -> Result<Client, DbGateError> {
+        wire_limit_exceeded: Arc<AtomicBool>,
+    ) -> Result<(Client, SocketAddr), DbGateError> {
         let connect_err = |e: tokio_postgres::Error| classify_pg_error(e, "postgres connect");
         let timeout_err =
             || DbGateError::BackendUnavailable("postgres connect timed out".to_owned());
@@ -251,7 +253,10 @@ impl PgDbBackend {
         .map_err(|_| timeout_err())?
         .map_err(|e| DbGateError::BackendUnavailable(format!("postgres tcp connect: {e}")))?;
         let _ = tcp.set_nodelay(true);
-        let bounded = BoundedPgStream::new(tcp, max_read_bytes);
+        let peer_addr = tcp
+            .peer_addr()
+            .map_err(|e| DbGateError::BackendUnavailable(format!("postgres peer_addr: {e}")))?;
+        let bounded = BoundedPgStream::new(tcp, max_read_bytes, wire_limit_exceeded);
 
         let client = if let Some(ref tls) = self.tls_connector {
             let mut make_tls = tls.clone();
@@ -282,15 +287,46 @@ impl PgDbBackend {
             });
             client
         };
-        Ok(client)
+        Ok((client, peer_addr))
     }
 
-    async fn cancel_query(&self, cancel_token: CancelToken) {
-        if let Some(ref tls) = self.tls_connector {
-            let _ =
-                tokio::time::timeout(CANCEL_TIMEOUT, cancel_token.cancel_query(tls.clone())).await;
-        } else {
-            let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel_token.cancel_query(NoTls)).await;
+    async fn cancel_query(&self, cancel_token: CancelToken, peer_addr: SocketAddr) {
+        let result = tokio::time::timeout(CANCEL_TIMEOUT, async {
+            let stream = TcpStream::connect(peer_addr)
+                .await
+                .map_err(|e| format!("tcp connect: {e}"))?;
+            let _ = stream.set_nodelay(true);
+            if let Some(ref tls) = self.tls_connector {
+                let mut make_tls = tls.clone();
+                let tls_connect =
+                    MakeTlsConnect::<TcpStream>::make_tls_connect(&mut make_tls, &self.ro_host)
+                        .map_err(|e| format!("tls connect config: {e}"))?;
+                cancel_token
+                    .cancel_query_raw(stream, tls_connect)
+                    .await
+                    .map_err(|e| format!("cancel_query_raw (tls): {e}"))
+            } else {
+                cancel_token
+                    .cancel_query_raw(stream, NoTls)
+                    .await
+                    .map_err(|e| format!("cancel_query_raw: {e}"))
+            }
+        })
+        .await;
+
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!(
+                    "keywarden-db-gate: warning: failed to cancel query on {peer_addr}: {err}"
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "keywarden-db-gate: warning: query cancel timed out on {peer_addr} after {}ms",
+                    CANCEL_TIMEOUT.as_millis()
+                );
+            }
         }
     }
 
@@ -401,13 +437,17 @@ impl DbBackend for PgDbBackend {
             .saturating_mul(2)
             .saturating_add(max_rows.saturating_mul(128))
             .saturating_add(WIRE_OVERHEAD_BYTES);
-        let cancel_slot: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
+        let wire_limit_exceeded = Arc::new(AtomicBool::new(false));
+        let wire_limit_inner = Arc::clone(&wire_limit_exceeded);
+        let cancel_slot: Arc<Mutex<Option<(CancelToken, SocketAddr)>>> = Arc::new(Mutex::new(None));
         let cancel_slot_inner = Arc::clone(&cancel_slot);
 
         let outcome = tokio::time::timeout(self.cfg.query_timeout, async move {
-            let mut client = self.dial_ro_bounded(&ro_cfg, max_wire_bytes).await?;
+            let (mut client, peer_addr) = self
+                .dial_ro_bounded(&ro_cfg, max_wire_bytes, wire_limit_inner)
+                .await?;
             let cancel_token = client.cancel_token();
-            *cancel_slot_inner.lock().await = Some(cancel_token.clone());
+            *cancel_slot_inner.lock().await = Some((cancel_token.clone(), peer_addr));
 
             let tx = client
                 .build_transaction()
@@ -544,7 +584,7 @@ impl DbBackend for PgDbBackend {
             if truncated {
                 // Cancel any residual server-side work and close the dedicated
                 // read-only connection instead of letting ROLLBACK drain rows.
-                self.cancel_query(cancel_token).await;
+                self.cancel_query(cancel_token, peer_addr).await;
                 drop(tx);
                 drop(client);
             } else {
@@ -564,14 +604,24 @@ impl DbBackend for PgDbBackend {
         match outcome {
             Ok(Ok(res)) => Ok(res),
             Ok(Err(err)) => {
-                if let Some(token) = cancel_slot.lock().await.take() {
-                    self.cancel_query(token).await;
+                if let Some((token, peer_addr)) = cancel_slot.lock().await.take() {
+                    self.cancel_query(token, peer_addr).await;
+                }
+                if wire_limit_exceeded.load(Ordering::Acquire) {
+                    return Err(DbGateError::SqlRejected(
+                        "postgres response exceeded wire byte limit".to_owned(),
+                    ));
                 }
                 Err(err)
             }
             Err(_) => {
-                if let Some(token) = cancel_slot.lock().await.take() {
-                    self.cancel_query(token).await;
+                if let Some((token, peer_addr)) = cancel_slot.lock().await.take() {
+                    self.cancel_query(token, peer_addr).await;
+                }
+                if wire_limit_exceeded.load(Ordering::Acquire) {
+                    return Err(DbGateError::SqlRejected(
+                        "postgres response exceeded wire byte limit".to_owned(),
+                    ));
                 }
                 Err(DbGateError::BackendUnavailable(
                     "query operation timed out".to_owned(),
@@ -654,6 +704,74 @@ impl DbBackend for PgDbBackend {
                 self.reset_minter_client().await;
                 Err(DbGateError::BackendUnavailable(
                     "drop_role operation timed out".to_owned(),
+                ))
+            }
+        }
+    }
+
+    async fn drop_role_if_expired(
+        &self,
+        role: &str,
+        expired_cutoff: OffsetDateTime,
+    ) -> Result<bool, DbGateError> {
+        if parse_role_name(role).is_none() {
+            return Err(DbGateError::InvalidRequest(
+                "refusing to drop role outside agro_<pod_hash>_<tenant>".to_owned(),
+            ));
+        }
+        let cutoff_str = format_utc_rfc3339(expired_cutoff)
+            .map_err(|e| DbGateError::InvalidRequest(format!("format expired_cutoff: {e}")))?;
+        let escaped_role = escape_sql_literal(role);
+        let escaped_cutoff = escape_sql_literal(&cutoff_str);
+
+        let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
+            let client = self.get_minter_client().await?;
+            // Re-check `rolvaliduntil` inside the same DO block as the drop so a
+            // concurrent mint from another gate instance cannot be raced and dropped.
+            let sql = format!(
+                "DO $kw$ \
+                 DECLARE \
+                     v_valid timestamptz; \
+                 BEGIN \
+                     SELECT rolvaliduntil INTO v_valid \
+                     FROM pg_roles \
+                     WHERE rolname = '{escaped_role}'; \
+                     IF FOUND AND v_valid IS NOT NULL AND isfinite(v_valid) \
+                        AND v_valid < '{escaped_cutoff}'::timestamptz THEN \
+                         EXECUTE format('DROP ROLE IF EXISTS %I', '{escaped_role}'); \
+                     END IF; \
+                 END \
+                 $kw$;"
+            );
+            client
+                .batch_execute(&sql)
+                .await
+                .map_err(|e| classify_pg_error(e, "drop expired role"))?;
+            let dropped: bool = client
+                .query_one(
+                    "SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+                    &[&role],
+                )
+                .await
+                .map_err(|e| classify_pg_error(e, "verify dropped role"))?
+                .try_get(0)
+                .map_err(|e| classify_pg_error(e, "decode drop verification"))?;
+            Ok::<bool, DbGateError>(dropped)
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(dropped)) => Ok(dropped),
+            Ok(Err(err)) => {
+                if err.is_retryable() {
+                    self.reset_minter_client().await;
+                }
+                Err(err)
+            }
+            Err(_) => {
+                self.reset_minter_client().await;
+                Err(DbGateError::BackendUnavailable(
+                    "drop_role_if_expired operation timed out".to_owned(),
                 ))
             }
         }
@@ -811,14 +929,16 @@ struct BoundedPgStream<S> {
     inner: S,
     bytes_read: usize,
     max_read_bytes: usize,
+    limit_exceeded: Arc<AtomicBool>,
 }
 
 impl<S> BoundedPgStream<S> {
-    fn new(inner: S, max_read_bytes: usize) -> Self {
+    fn new(inner: S, max_read_bytes: usize, limit_exceeded: Arc<AtomicBool>) -> Self {
         Self {
             inner,
             bytes_read: 0,
             max_read_bytes,
+            limit_exceeded,
         }
     }
 }
@@ -835,6 +955,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for BoundedPgStream<S> {
                 let n = buf.filled().len().saturating_sub(before);
                 self.bytes_read = self.bytes_read.saturating_add(n);
                 if self.bytes_read > self.max_read_bytes {
+                    self.limit_exceeded.store(true, Ordering::Release);
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "postgres response exceeded wire byte limit",

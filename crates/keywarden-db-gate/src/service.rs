@@ -372,13 +372,22 @@ impl DbGateService {
                 continue;
             }
 
-            match self.backend.drop_role(&role).await {
-                Ok(()) => {
+            let drop_result = if pod_inactive {
+                self.backend.drop_role(&role).await.map(|()| true)
+            } else {
+                self.backend
+                    .drop_role_if_expired(&role, expired_cutoff)
+                    .await
+            };
+
+            match drop_result {
+                Ok(true) => {
                     self.metrics
                         .sweep_roles_dropped_total
                         .fetch_add(1, Ordering::Relaxed);
                     dropped.push(role);
                 }
+                Ok(false) => {}
                 Err(err) => {
                     self.metrics
                         .sweep_errors_total
