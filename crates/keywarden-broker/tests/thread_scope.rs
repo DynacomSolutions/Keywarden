@@ -3197,9 +3197,874 @@ async fn test15_owner_authenticated_revoke_revokes_grant_or_full_thread_tree() {
         .expect_err("re-revoking inactive grant must fail");
     assert_eq!(missing_err.code(), "grant_error");
 
-    // Audit trail recorded owner_revoke entries.
+    // Audit trail recorded owner_revoke entries with explicit root_socket attribution.
     let audits = h.store.list_audits().await.expect("list audits");
-    assert!(audits
+    let owner_audit = audits
         .iter()
-        .any(|a| a.action == "owner_revoke" && a.approver.as_deref() == Some("owner:thomas")));
+        .find(|a| {
+            a.action == "owner_revoke" && a.approver.as_deref() == Some("root_socket:owner:thomas")
+        })
+        .expect("owner_revoke audit entry with root_socket attribution");
+    assert_eq!(
+        owner_audit.details.get("self_reported_actor"),
+        Some(&json!("owner:thomas"))
+    );
+    assert_eq!(
+        owner_audit.details.get("auth_source"),
+        Some(&json!("root_node_socket_uid"))
+    );
+}
+
+#[tokio::test]
+async fn child_pod_repeated_revoke_is_idempotent_and_omits_nodes_from_feed() {
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-p",
+                ThreadLineage {
+                    thread_id: "thr-p".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-c",
+                ThreadLineage {
+                    thread_id: "thr-c".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: Some("thr-p".to_owned()),
+                    ancestor_thread_ids: vec!["thr-p".to_owned()],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a"], Some(lineage), |cfg| {
+        cfg.revoke_per_minute = 100;
+    })
+    .await;
+
+    let tok = h.sign_ssh_token(
+        "pod-p",
+        "s-p",
+        &["node-a"],
+        30,
+        "jti-h2-parent-0123456789",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-p"),
+        None,
+    );
+    let p = h
+        .service
+        .request_ssh(
+            peer_for("pod-p"),
+            h.ssh_req("pod-p", "s-p", "thr-p", &["node-a"], Some(30), Some(tok)),
+        )
+        .await
+        .expect("parent grant");
+
+    let mut child_serials = BTreeSet::new();
+    for i in 0..3 {
+        let c = h
+            .service
+            .request_ssh(
+                peer_for("pod-c"),
+                h.ssh_req(
+                    "pod-c",
+                    &format!("sc-{i}"),
+                    "thr-c",
+                    &["node-a"],
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("child delegated cert");
+        child_serials.insert(c.sign.serial);
+    }
+
+    // Multi-byte UTF-8 node names exceeding 128 bytes must be rejected at validation.
+    let emoji_err = h
+        .service
+        .revoke(
+            peer_for("pod-c"),
+            RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: None,
+                nodes: vec!["\u{1F600}".repeat(64)],
+                reason: None,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("oversized multi-byte node name must be rejected");
+    assert_eq!(emoji_err.code(), "invalid_request");
+
+    // Repeated child revokes with max valid nodes must be idempotent: zero duplicate rows.
+    let valid_nodes: Vec<String> = (0..64).map(|i| format!("node-{i:03}")).collect();
+    for _ in 0..10 {
+        let resp = h
+            .service
+            .revoke(
+                peer_for("pod-c"),
+                RevokeRequest {
+                    session: None,
+                    grant_id: None,
+                    serial: None,
+                    nodes: valid_nodes.clone(),
+                    reason: Some("repeat".to_owned()),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("child revoke succeeds");
+        assert!(resp.flushed);
+        assert!(
+            resp.revoked_grant_ids.is_empty(),
+            "child-only revoke must not report parent grant as revoked"
+        );
+    }
+
+    let rows = h.store.list_revocations_after(0).await.expect("list rows");
+    assert_eq!(
+        rows.len(),
+        child_serials.len(),
+        "repeated child revokes must create exactly one deterministic tombstone per serial: {rows:?}"
+    );
+    for serial in &child_serials {
+        let expected_tid = format!("grant:{}:{serial}", p.grant_id);
+        assert!(
+            rows.iter()
+                .any(|r| r.tombstone_id.as_deref() == Some(expected_tid.as_str())),
+            "missing deterministic tombstone {expected_tid}"
+        );
+    }
+
+    // Node revocation feed must omit `nodes` entirely on the wire.
+    let page = h
+        .service
+        .list_revocations_page(0, Some("node-a"), Some(100), None)
+        .await
+        .expect("list feed");
+    assert_eq!(page.revocations.len(), child_serials.len());
+    for rec in &page.revocations {
+        assert!(rec.nodes.is_empty(), "feed must clear nodes");
+        let wire = serde_json::to_string(rec).expect("serialize rec");
+        assert!(
+            !wire.contains("\"nodes\""),
+            "nodes must be omitted from wire JSON: {wire}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn store_outage_unfiltered_revoke_spools_and_applies_on_recovery_while_filtered_errors_retryably(
+) {
+    let h = ScopedSshHarness::start(&["node-a"], None, |_| {}).await;
+    let now = h.now();
+
+    // Seed an active grant directly in the store (as if issued by another broker or before restart
+    // so it is absent from this broker's in-memory `local_grants`).
+    let grant_id = "grt-store-only-h3".to_owned();
+    h.store
+        .insert_grant(&GrantRecord {
+            id: grant_id.clone(),
+            kind: GrantKind::Ssh,
+            pod: "pod-h3".to_owned(),
+            session: "sess-h3".to_owned(),
+            principal: Some(derive_principal("pod-h3")),
+            key_fingerprint: None,
+            nodes: vec!["node-a".to_owned()],
+            first_grant_at: now,
+            expires_at: now + Duration::minutes(30),
+            state: GrantState::Active,
+            approver: "owner".to_owned(),
+            issuer: "approval-service".to_owned(),
+            serials: vec![4242],
+            metadata: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("insert store-only grant");
+
+    // Take the store offline.
+    h.store.set_offline(true);
+
+    // 1. Filtered revoke during store outage returns retryable StoreUnavailable.
+    let filtered_err = h
+        .service
+        .revoke(
+            peer_for("pod-h3"),
+            RevokeRequest {
+                session: None,
+                grant_id: Some(grant_id.clone()),
+                serial: None,
+                nodes: vec![],
+                reason: Some("filtered during outage".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("filtered revoke during store outage must return retryable error");
+    assert!(
+        filtered_err.is_retryable(),
+        "expected retryable: {filtered_err:?}"
+    );
+    assert_eq!(filtered_err.code(), "store_unavailable");
+
+    // 2. Unfiltered revoke during store outage spools a pod-scoped revocation instead of failing.
+    let spooled_resp = h
+        .service
+        .revoke(
+            peer_for("pod-h3"),
+            RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: None,
+                nodes: vec![],
+                reason: Some("unfiltered during outage".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("unfiltered revoke during store outage must spool");
+    assert!(!spooled_resp.flushed);
+    assert_eq!(spooled_resp.spool_depth, 1);
+
+    // While offline, node feed immediately exposes the spooled tombstone with the pod principal.
+    let offline_page = h
+        .service
+        .list_revocations_page(0, Some("node-a"), Some(50), None)
+        .await
+        .expect("offline feed");
+    assert!(offline_page.incomplete);
+    assert!(offline_page.revocations.iter().any(|r| {
+        r.tombstone_id.as_deref() == Some(spooled_resp.tombstone_id.as_str())
+            && r.user.as_deref() == Some(derive_principal("pod-h3").as_str())
+    }));
+
+    // 3. Bring store back online and flush: the store-only grant is now revoked!
+    h.store.set_offline(false);
+    let (flushed, remaining) = h.service.flush_spool().await.expect("flush spool");
+    assert_eq!((flushed, remaining), (1, 0));
+
+    let g_after = h
+        .store
+        .get_grant(&grant_id)
+        .await
+        .expect("get grant")
+        .expect("grant exists");
+    assert_eq!(
+        g_after.state,
+        GrantState::Revoked,
+        "spooled pod-wide revoke must revoke the grant on recovery"
+    );
+}
+
+#[tokio::test]
+async fn lineage_resolver_failure_for_resumed_pod_returns_retryable_error() {
+    #[derive(Debug)]
+    struct FlakyLineage {
+        inner: StaticThreadLineageResolver,
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl keywarden_broker::ThreadLineageResolver for FlakyLineage {
+        async fn resolve_lineage(
+            &self,
+            peer: &PeerIdentity,
+        ) -> Result<Option<ThreadLineage>, BrokerError> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(BrokerError::Io("kube api timed out".to_owned()));
+            }
+            self.inner.resolve_lineage(peer).await
+        }
+    }
+
+    let flaky = Arc::new(FlakyLineage {
+        inner: StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-p",
+                ThreadLineage {
+                    thread_id: "thr-p".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-p2",
+                ThreadLineage {
+                    thread_id: "thr-p".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            ),
+        fail: AtomicBool::new(false),
+    });
+    let flaky_cfg = Arc::clone(&flaky);
+    let h = ScopedSshHarness::start(&["node-a"], None, move |cfg| {
+        cfg.lineage_resolver = Some(flaky_cfg);
+    })
+    .await;
+
+    let tok = h.sign_ssh_token(
+        "pod-p",
+        "s-p",
+        &["node-a"],
+        30,
+        "jti-h4-parent-0123456789",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-p"),
+        None,
+    );
+    let p = h
+        .service
+        .request_ssh(
+            peer_for("pod-p"),
+            h.ssh_req("pod-p", "s-p", "thr-p", &["node-a"], Some(30), Some(tok)),
+        )
+        .await
+        .expect("parent grant");
+    // Resumed pod signs a cert on the same thread before lineage fails.
+    let _p2_cert = h
+        .service
+        .request_ssh(
+            peer_for("pod-p2"),
+            h.ssh_req("pod-p2", "s-p2", "thr-p", &["node-a"], None, None),
+        )
+        .await
+        .expect("resumed pod cert");
+
+    // Break lineage resolution: resumed pod revoking the thread's grant MUST fail retryably,
+    // NEVER return flushed=true while leaving the grant active!
+    flaky.fail.store(true, Ordering::Release);
+    let err = h
+        .service
+        .revoke(
+            peer_for("pod-p2"),
+            RevokeRequest {
+                session: None,
+                grant_id: Some(p.grant_id.clone()),
+                serial: None,
+                nodes: vec![],
+                reason: Some("revoke while lineage down".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("lineage failure must return retryable error");
+    assert!(err.is_retryable(), "expected retryable error, got: {err:?}");
+    assert_eq!(err.code(), "lineage_unavailable");
+
+    // Grant must still be active (not partially/falsely revoked).
+    assert_eq!(
+        h.store
+            .get_grant(&p.grant_id)
+            .await
+            .expect("get grant")
+            .expect("grant")
+            .state,
+        GrantState::Active
+    );
+
+    // Once lineage recovers, the resumed pod successfully revokes the thread's grant.
+    flaky.fail.store(false, Ordering::Release);
+    let resp = h
+        .service
+        .revoke(
+            peer_for("pod-p2"),
+            RevokeRequest {
+                session: None,
+                grant_id: Some(p.grant_id.clone()),
+                serial: None,
+                nodes: vec![],
+                reason: Some("revoke after lineage recovery".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke succeeds after lineage recovers");
+    assert!(resp.flushed);
+    assert_eq!(resp.revoked_grant_ids, vec![p.grant_id.clone()]);
+    assert_eq!(
+        h.store
+            .get_grant(&p.grant_id)
+            .await
+            .expect("get grant")
+            .expect("grant")
+            .state,
+        GrantState::Revoked
+    );
+}
+
+#[tokio::test]
+async fn pod_holding_own_grant_and_delegated_cert_revokes_both_on_unfiltered_revoke() {
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-p",
+                ThreadLineage {
+                    thread_id: "thr-p".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-c",
+                ThreadLineage {
+                    thread_id: "thr-c".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: Some("thr-p".to_owned()),
+                    ancestor_thread_ids: vec!["thr-p".to_owned()],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a", "node-b"], Some(lineage), |_| {}).await;
+
+    let tok_p = h.sign_ssh_token(
+        "pod-p",
+        "s-p",
+        &["node-a"],
+        30,
+        "jti-h5-parent-0123456789",
+        Some(GrantScope::ThreadAndChildren),
+        Some("thr-p"),
+        None,
+    );
+    let p = h
+        .service
+        .request_ssh(
+            peer_for("pod-p"),
+            h.ssh_req("pod-p", "s-p", "thr-p", &["node-a"], Some(30), Some(tok_p)),
+        )
+        .await
+        .expect("parent grant");
+    let del = h
+        .service
+        .request_ssh(
+            peer_for("pod-c"),
+            h.ssh_req("pod-c", "s-c-del", "thr-c", &["node-a"], None, None),
+        )
+        .await
+        .expect("delegated child cert");
+
+    let tok_c = h.sign_ssh_token(
+        "pod-c",
+        "s-c-own",
+        &["node-b"],
+        30,
+        "jti-h5-child-own-01234567",
+        Some(GrantScope::Thread),
+        Some("thr-c"),
+        None,
+    );
+    let own = h
+        .service
+        .request_ssh(
+            peer_for("pod-c"),
+            h.ssh_req(
+                "pod-c",
+                "s-c-own",
+                "thr-c",
+                &["node-b"],
+                Some(30),
+                Some(tok_c),
+            ),
+        )
+        .await
+        .expect("child own grant");
+
+    // Unfiltered revoke by pod-c must tombstone BOTH its own grant's serial AND its delegated serial,
+    // while leaving pod-p's parent grant active.
+    let resp = h
+        .service
+        .revoke(
+            peer_for("pod-c"),
+            RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: None,
+                nodes: vec![],
+                reason: Some("revoke all for pod-c".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("unfiltered revoke");
+    assert!(resp.flushed);
+    assert_eq!(resp.revoked_grant_ids, vec![own.grant_id.clone()]);
+
+    let rows = h.store.list_revocations_after(0).await.expect("list rows");
+    assert!(
+        rows.iter().any(|r| r.serial == Some(own.sign.serial)),
+        "own serial must be tombstoned: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.serial == Some(del.sign.serial)),
+        "delegated serial must also be tombstoned: {rows:?}"
+    );
+    assert_eq!(
+        h.store
+            .get_grant(&own.grant_id)
+            .await
+            .expect("get own")
+            .expect("own")
+            .state,
+        GrantState::Revoked
+    );
+    assert_eq!(
+        h.store
+            .get_grant(&p.grant_id)
+            .await
+            .expect("get parent")
+            .expect("parent")
+            .state,
+        GrantState::Active,
+        "parent grant must remain active"
+    );
+}
+
+#[tokio::test]
+async fn spooled_revocation_feed_paginates_past_page_one_and_terminates() {
+    let h = ScopedSshHarness::start(&["node-a"], None, |_| {}).await;
+    let mut expected_tids = BTreeSet::new();
+    for i in 0..5 {
+        let tok = h.sign_ssh_token(
+            &format!("pod-{i}"),
+            &format!("s-{i}"),
+            &["node-a"],
+            30,
+            &format!("jti-m1-{i:02}-01234567890123"),
+            None,
+            None,
+            None,
+        );
+        h.service
+            .request_ssh(
+                peer_for(&format!("pod-{i}")),
+                h.ssh_req(
+                    &format!("pod-{i}"),
+                    &format!("s-{i}"),
+                    "thr-m1",
+                    &["node-a"],
+                    Some(30),
+                    Some(tok),
+                ),
+            )
+            .await
+            .expect("issue ssh");
+    }
+
+    // Store goes offline -> 5 revocations remain spooled locally.
+    h.store.set_offline(true);
+    for i in 0..5 {
+        let resp = h
+            .service
+            .revoke(
+                peer_for(&format!("pod-{i}")),
+                RevokeRequest {
+                    session: None,
+                    grant_id: None,
+                    serial: None,
+                    nodes: vec![],
+                    reason: None,
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("spooled revoke");
+        assert!(!resp.flushed);
+        expected_tids.insert(resp.tombstone_id);
+    }
+
+    // Paginate through spooled entries with limit=2 using `next_spool_cursor`.
+    let mut cursor = 0i64;
+    let mut spool_cursor: Option<String> = None;
+    let mut delivered = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let page = h
+            .service
+            .list_revocations_page_with_spool(
+                cursor,
+                Some("node-a"),
+                Some(2),
+                None,
+                spool_cursor.as_deref(),
+            )
+            .await
+            .expect("spooled page");
+        assert!(page.incomplete);
+        assert!(page.revocations.len() <= 2);
+        for rec in page.revocations {
+            delivered.push(rec.tombstone_id.expect("tombstone_id"));
+        }
+        pages += 1;
+        cursor = page.next_cursor;
+        spool_cursor = page.next_spool_cursor;
+        if !page.has_more {
+            break;
+        }
+        assert!(
+            spool_cursor.is_some(),
+            "has_more on spooled entries must return a continuation spool cursor"
+        );
+        assert!(
+            pages < 10,
+            "spooled pagination must terminate without looping"
+        );
+    }
+    assert_eq!(pages, 3, "5 spooled items at limit=2 must take 3 pages");
+    assert_eq!(
+        delivered.len(),
+        5,
+        "zero duplicates and zero missing entries"
+    );
+    let delivered_set: BTreeSet<String> = delivered.into_iter().collect();
+    assert_eq!(delivered_set, expected_tids);
+}
+
+#[tokio::test]
+async fn resumed_pod_can_revoke_same_thread_db_read_grant() {
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-p",
+                ThreadLineage {
+                    thread_id: "thr-p".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-p2",
+                ThreadLineage {
+                    thread_id: "thr-p".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a"], Some(lineage), |_| {}).await;
+    let now = h.now();
+
+    let insert_db_grant = |id: &str, session: &str| GrantRecord {
+        id: id.to_owned(),
+        kind: GrantKind::DbRead,
+        pod: "pod-p".to_owned(),
+        session: session.to_owned(),
+        principal: None,
+        key_fingerprint: None,
+        nodes: vec!["billing".to_owned()],
+        first_grant_at: now,
+        expires_at: now + Duration::minutes(30),
+        state: GrantState::Active,
+        approver: "owner".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![],
+        metadata: json!({
+            "grant_scope": "thread",
+            "owner_thread_id": "thr-p",
+            "target_threads": [],
+            "owner_ancestor_thread_ids": [],
+        }),
+        created_at: now,
+        updated_at: now,
+    };
+
+    // 1. Revoke same-thread db-read grant by grant_id from resumed pod-p2.
+    h.store
+        .insert_grant(&insert_db_grant("grt-db-m2-by-id", "s-db-1"))
+        .await
+        .expect("insert db grant 1");
+    let resp_id = h
+        .service
+        .revoke(
+            peer_for("pod-p2"),
+            RevokeRequest {
+                session: None,
+                grant_id: Some("grt-db-m2-by-id".to_owned()),
+                serial: None,
+                nodes: vec![],
+                reason: Some("revoke db grant by id".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("resumed pod revokes same-thread db-read grant by id");
+    assert!(resp_id.flushed);
+    assert_eq!(
+        resp_id.revoked_grant_ids,
+        vec!["grt-db-m2-by-id".to_owned()]
+    );
+    assert_eq!(
+        h.store
+            .get_grant("grt-db-m2-by-id")
+            .await
+            .expect("get")
+            .expect("grant")
+            .state,
+        GrantState::Revoked
+    );
+
+    // 2. Unfiltered revoke from resumed pod-p2 revokes another same-thread db-read grant.
+    h.store
+        .insert_grant(&insert_db_grant("grt-db-m2-unfiltered", "s-db-2"))
+        .await
+        .expect("insert db grant 2");
+    let resp_all = h
+        .service
+        .revoke(
+            peer_for("pod-p2"),
+            RevokeRequest {
+                session: None,
+                grant_id: None,
+                serial: None,
+                nodes: vec![],
+                reason: Some("revoke all same-thread grants".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("resumed pod revokes same-thread db-read grant unfiltered");
+    assert!(resp_all.flushed);
+    assert_eq!(
+        resp_all.revoked_grant_ids,
+        vec!["grt-db-m2-unfiltered".to_owned()]
+    );
+    assert_eq!(
+        h.store
+            .get_grant("grt-db-m2-unfiltered")
+            .await
+            .expect("get")
+            .expect("grant")
+            .state,
+        GrantState::Revoked
+    );
+}
+
+#[tokio::test]
+async fn owner_revoke_include_descendants_does_not_revoke_thread_to_thread_grantee_own_grant() {
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                "pod-p",
+                ThreadLineage {
+                    thread_id: "thr-p".to_owned(),
+                    root_thread_id: Some("thr-p".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            )
+            .with_pod(
+                "pod-t",
+                ThreadLineage {
+                    thread_id: "thr-t".to_owned(),
+                    root_thread_id: Some("thr-t".to_owned()),
+                    parent_thread_id: None,
+                    ancestor_thread_ids: vec![],
+                },
+            ),
+    );
+    let h = ScopedSshHarness::start(&["node-a", "node-b"], Some(lineage), |_| {}).await;
+
+    // Thread P shares a ThreadToThread grant with peer thread T.
+    let tok_p = h.sign_ssh_token(
+        "pod-p",
+        "s-p",
+        &["node-a"],
+        30,
+        "jti-m3-parent-0123456789",
+        Some(GrantScope::ThreadToThread),
+        Some("thr-p"),
+        Some(vec!["thr-t"]),
+    );
+    let p = h
+        .service
+        .request_ssh(
+            peer_for("pod-p"),
+            h.ssh_req("pod-p", "s-p", "thr-p", &["node-a"], Some(30), Some(tok_p)),
+        )
+        .await
+        .expect("thread-to-thread grant");
+    // Peer pod-t uses the delegated grant (recording thr-t in child_pods of grant P).
+    let _del = h
+        .service
+        .request_ssh(
+            peer_for("pod-t"),
+            h.ssh_req("pod-t", "s-t-del", "thr-t", &["node-a"], None, None),
+        )
+        .await
+        .expect("delegated cert for peer thr-t");
+
+    // Peer thread T also holds its own independent grant on node-b.
+    let tok_t = h.sign_ssh_token(
+        "pod-t",
+        "s-t-own",
+        &["node-b"],
+        30,
+        "jti-m3-peer-own-01234567",
+        Some(GrantScope::Thread),
+        Some("thr-t"),
+        None,
+    );
+    let own_t = h
+        .service
+        .request_ssh(
+            peer_for("pod-t"),
+            h.ssh_req(
+                "pod-t",
+                "s-t-own",
+                "thr-t",
+                &["node-b"],
+                Some(30),
+                Some(tok_t),
+            ),
+        )
+        .await
+        .expect("peer thr-t own grant");
+
+    // Owner revokes thr-p with include_descendants=true: P is revoked, but peer thr-t's
+    // independent grant MUST remain Active.
+    let resp = h
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "owner:thomas".to_owned(),
+            grant_id: None,
+            pod: None,
+            thread_id: Some("thr-p".to_owned()),
+            include_descendants: true,
+            reason: Some("incident on thr-p".to_owned()),
+        })
+        .await
+        .expect("owner revoke thr-p");
+    assert!(resp.flushed);
+    assert!(!resp.incomplete);
+    assert_eq!(resp.revoked_grant_ids, vec![p.grant_id.clone()]);
+    assert_eq!(
+        h.store
+            .get_grant(&p.grant_id)
+            .await
+            .expect("get p")
+            .expect("p")
+            .state,
+        GrantState::Revoked
+    );
+    assert_eq!(
+        h.store
+            .get_grant(&own_t.grant_id)
+            .await
+            .expect("get own_t")
+            .expect("own_t")
+            .state,
+        GrantState::Active,
+        "unrelated ThreadToThread peer's own grant must NOT be revoked as a descendant"
+    );
 }

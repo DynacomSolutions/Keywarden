@@ -11,11 +11,11 @@ use keywarden_broker::store::contract::{
 use keywarden_broker::{
     retry_on_unavailable, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
     BrokerConfig, BrokerError, BrokerService, InMemoryStore, MetricsHttpServer, NodeRequest,
-    NodeResponse, NodeServer, PostgresConfig, PostgresStore, RevokeRequest, RevokeSpool,
-    ServiceAccountClaims, ServiceAccountVerifier, ShadowCompareRequest, SignerClient,
-    SshAccessRequest, StaticPeerIdentityResolver, Store, MAX_REVOKE_GRANT_ID_CHARS,
-    MAX_REVOKE_NODES, MAX_REVOKE_NODE_NAME_CHARS, MAX_REVOKE_REASON_CHARS,
-    MAX_REVOKE_SESSION_CHARS,
+    NodeResponse, NodeServer, OwnerRevokeRequest, PostgresConfig, PostgresStore, RevokeRequest,
+    RevokeSpool, ServiceAccountClaims, ServiceAccountVerifier, ShadowCompareRequest, SignerClient,
+    SshAccessRequest, StaticPeerIdentityResolver, Store, MAX_REVOCATION_PAGE_BYTES,
+    MAX_REVOCATION_PAGE_ROWS, MAX_REVOKE_GRANT_ID_CHARS, MAX_REVOKE_NODES,
+    MAX_REVOKE_NODE_NAME_CHARS, MAX_REVOKE_REASON_CHARS, MAX_REVOKE_SESSION_CHARS,
 };
 use keywarden_signer::{
     sign_attestation, CaSigner, NodeAttestation, NodeKeyRing, ServerConfig, SignerConfig,
@@ -651,6 +651,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
             node: Some("node-a".to_owned()),
             limit: None,
             max_bytes: None,
+            spool_cursor: None,
         },
     )
     .await
@@ -689,6 +690,7 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
             node: Some("node-a".to_owned()),
             limit: None,
             max_bytes: None,
+            spool_cursor: None,
         },
     )
     .await
@@ -698,11 +700,13 @@ async fn end_to_end_broker_signer_lifecycle_offline_revoke_and_metrics() {
             revocations,
             has_more,
             next_cursor,
+            next_spool_cursor,
             incomplete,
         } => {
             assert!(!incomplete);
             assert!(!has_more);
             assert!(next_cursor > 0);
+            assert!(next_spool_cursor.is_none());
             // The flush revokes the whole grant row, so it also tombstones the other
             // serials stored on the row (the extend sign and the re-sign).
             assert!(revocations.len() > 1, "{revocations:?}");
@@ -1280,13 +1284,25 @@ struct HangingStore {
     /// Fail revoke writes with `StoreUnavailable` while reads still work, so a revoke waits
     /// in the spool and the store still shows the grant as active.
     block_revoke_writes: AtomicBool,
+    /// Fail revoke writes with a non-quarantinable operational `BrokerError::Store` (e.g.
+    /// SQLSTATE 53100 disk full) so H1 tests can verify items stay spooled rather than dropped.
+    fail_revoke_writes_disk_full: AtomicBool,
     /// Fail revocation feed reads with `StoreUnavailable` so tests can verify degraded
     /// `incomplete: true` feed signalling (F-11).
     fail_reads: AtomicBool,
+    /// Fail `list_active_grants` with `StoreUnavailable` while `get_grant` succeeds, so H6
+    /// tests can reproduce partial store failure in `owner_revoke`.
+    fail_list_active_grants: AtomicBool,
 }
 
 impl HangingStore {
     fn check_revoke_writes(&self) -> Result<(), BrokerError> {
+        if self.fail_revoke_writes_disk_full.load(Ordering::Acquire) {
+            return Err(BrokerError::Store(
+                "database error: ERROR: could not extend file (SQLSTATE 53100): No space left on device"
+                    .to_owned(),
+            ));
+        }
         if self.block_revoke_writes.load(Ordering::Acquire) {
             return Err(BrokerError::StoreUnavailable(
                 "revoke writes blocked by test".to_owned(),
@@ -1389,6 +1405,11 @@ impl Store for HangingStore {
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
         self.gate().await;
+        if self.fail_list_active_grants.load(Ordering::Acquire) {
+            return Err(BrokerError::StoreUnavailable(
+                "list_active_grants failed by test".to_owned(),
+            ));
+        }
         self.inner.list_active_grants(now).await
     }
     async fn list_active_scoped_grants(
@@ -1562,7 +1583,9 @@ impl Fixture {
             hang: AtomicBool::new(false),
             revoke_before_write: AtomicBool::new(false),
             block_revoke_writes: AtomicBool::new(false),
+            fail_revoke_writes_disk_full: AtomicBool::new(false),
             fail_reads: AtomicBool::new(false),
+            fail_list_active_grants: AtomicBool::new(false),
         });
         let spool = RevokeSpool::open(work.path().join("sp")).expect("open spool");
         let cfg = BrokerConfig::new(
@@ -2433,6 +2456,7 @@ async fn old_node_server_drain_keeps_replacement_socket() {
             node: None,
             limit: None,
             max_bytes: None,
+            spool_cursor: None,
         },
     )
     .await;
@@ -3625,6 +3649,7 @@ async fn revoking_one_grant_by_id_or_serial_preserves_unrelated_grants_of_same_p
         .await
         .expect("revoke ssh_1 by grant_id");
     assert!(r1.flushed);
+    assert_eq!(r1.revoked_grant_ids, vec![ssh_1.grant_id.clone()]);
 
     let active_after_1: BTreeSet<String> = fx
         .store
@@ -3654,6 +3679,7 @@ async fn revoking_one_grant_by_id_or_serial_preserves_unrelated_grants_of_same_p
         .await
         .expect("revoke ssh_2 by serial");
     assert!(r2.flushed);
+    assert_eq!(r2.revoked_grant_ids, vec![ssh_2.grant_id.clone()]);
 
     let active_after_2: BTreeSet<String> = fx
         .store
@@ -3676,6 +3702,7 @@ async fn revoking_one_grant_by_id_or_serial_preserves_unrelated_grants_of_same_p
         .await
         .expect("explicit pod-wide revoke");
     assert!(r3.flushed);
+    assert_eq!(r3.revoked_grant_ids, vec![metrics_grant_id.clone()]);
     let active_after_3 = fx
         .store
         .list_active_grants_for_pod(pod, now)
@@ -3684,5 +3711,422 @@ async fn revoking_one_grant_by_id_or_serial_preserves_unrelated_grants_of_same_p
     assert!(
         active_after_3.is_empty(),
         "explicit pod-wide revoke must revoke all remaining active grants"
+    );
+}
+
+#[tokio::test]
+async fn spool_53100_disk_full_preserves_revoke_until_store_recovers() {
+    // H1 regression: operational errors like PostgreSQL SQLSTATE 53100 (disk full) must NOT
+    // quarantine the spooled revocation. It must stay in the spool and flush once PG recovers.
+    let fx = Fixture::new().await;
+    let pod = "53100531-0053-1005-3100-531005310053";
+    let ssh = fx
+        .issue(pod, "sess-53100", "jti-53100-0123456789abcdefgh")
+        .await;
+
+    fx.store
+        .fail_revoke_writes_disk_full
+        .store(true, Ordering::Release);
+
+    let rev = fx
+        .service
+        .revoke(peer_for(pod), revoke_req(None, Some(&ssh.grant_id), None))
+        .await
+        .expect("revoke during 53100 disk full must spool rather than lose the revoke");
+    assert!(!rev.flushed);
+    assert_eq!(rev.spool_depth, 1);
+
+    // Repeated flush attempt during disk-full must NOT quarantine or drop the item.
+    let err = fx
+        .service
+        .flush_spool()
+        .await
+        .expect_err("flush during 53100 must report store error");
+    assert!(!err.is_quarantinable_data_error());
+    let prom = fx.service.metrics().render_prometheus(None);
+    assert!(
+        prom.contains("keywarden_revoke_spool_depth 1\n"),
+        "53100 disk full must leave the revoke in the spool: {prom}"
+    );
+    assert!(
+        prom.contains("keywarden_revoke_spool_quarantined_total 0\n"),
+        "53100 disk full must not increment spool_quarantined: {prom}"
+    );
+
+    // Once disk space recovers, flush applies the tombstone and revokes the grant.
+    fx.store
+        .fail_revoke_writes_disk_full
+        .store(false, Ordering::Release);
+    let (flushed, remaining) = fx
+        .service
+        .flush_spool()
+        .await
+        .expect("flush after recovery");
+    assert_eq!(flushed, 1);
+    assert_eq!(remaining, 0);
+    let g = fx
+        .store
+        .get_grant(&ssh.grant_id)
+        .await
+        .expect("get grant")
+        .expect("grant exists");
+    assert_eq!(g.state, GrantState::Revoked);
+}
+
+#[tokio::test]
+async fn owner_revoke_partial_store_failure_reports_incomplete_and_still_audits() {
+    // H6 + M4 + L4 regression: when owner_revoke matches a grant via get_grant but the
+    // descendant query fails, it must revoke what matched, return incomplete=true with a
+    // reason, and still record the audit trail even when revoke writes are blocked (outage).
+    let fx = Fixture::new().await;
+    let pod = "66666666-6666-6666-6666-666666666666";
+    let ssh = fx
+        .issue(pod, "sess-h6", "jti-h6-0123456789abcdefghijk")
+        .await;
+
+    // 1. Partial failure: get_grant succeeds, list_active_grants fails (include_descendants).
+    fx.store
+        .fail_list_active_grants
+        .store(true, Ordering::Release);
+    let resp = fx
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "thomas".to_owned(),
+            grant_id: Some(ssh.grant_id.clone()),
+            pod: None,
+            thread_id: None,
+            include_descendants: true,
+            reason: Some("partial outage check".to_owned()),
+        })
+        .await
+        .expect("owner_revoke revokes matched grant and flags incomplete");
+    assert_eq!(resp.revoked_grant_ids, vec![ssh.grant_id.clone()]);
+    assert!(
+        resp.incomplete,
+        "partial store failure must set incomplete=true (H6)"
+    );
+    assert!(
+        resp.incomplete_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("list_active_grants")),
+        "incomplete_reason should explain the failure: {:?}",
+        resp.incomplete_reason
+    );
+    fx.store
+        .fail_list_active_grants
+        .store(false, Ordering::Release);
+
+    // 2. M4: owner_revoke during revoke-write outage (flushed=false) must STILL write the
+    // audit record attributing the root socket separately from the self-reported actor.
+    let ssh2 = fx
+        .issue(pod, "sess-m4", "jti-m4-0123456789abcdefghijk")
+        .await;
+    fx.store.block_revoke_writes.store(true, Ordering::Release);
+    let outage_resp = fx
+        .service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "ops-alice".to_owned(),
+            grant_id: Some(ssh2.grant_id.clone()),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: Some("revoke during write outage".to_owned()),
+        })
+        .await
+        .expect("owner_revoke during write outage must spool");
+    assert!(!outage_resp.flushed);
+    assert_eq!(outage_resp.revoked_grant_ids, vec![ssh2.grant_id.clone()]);
+    fx.store.block_revoke_writes.store(false, Ordering::Release);
+
+    let audits = fx.store.list_audits().await.expect("list audits");
+    let matching_audit = audits
+        .iter()
+        .find(|a| {
+            a.action == "owner_revoke"
+                && a.details.get("grant_id").and_then(|v| v.as_str())
+                    == Some(ssh2.grant_id.as_str())
+        })
+        .expect("owner_revoke must record an audit row even when flushed=false (M4)");
+    assert_eq!(
+        matching_audit.approver.as_deref(),
+        Some("root_socket:ops-alice")
+    );
+    assert_eq!(
+        matching_audit
+            .details
+            .get("self_reported_actor")
+            .and_then(|v| v.as_str()),
+        Some("ops-alice")
+    );
+    assert_eq!(
+        matching_audit
+            .details
+            .get("auth_source")
+            .and_then(|v| v.as_str()),
+        Some("root_node_socket_uid")
+    );
+}
+
+#[tokio::test]
+async fn owner_revoke_over_node_unix_socket_end_to_end() {
+    // M4 + M5 regression: calling `owner_revoke` over the NodeServer Unix socket with raw
+    // minimal JSON (like the `keywarden owner-revoke` CLI) revokes the grant end-to-end.
+    let fx = Fixture::new().await;
+    let pod = "77777777-7777-7777-7777-777777777777";
+    let ssh = fx
+        .issue(pod, "sess-sock-owner", "jti-sock-owner-0123456789abc")
+        .await;
+
+    let work = TempDir::new().expect("node sock tempdir");
+    let node_sock = work.path().join("node.sock");
+    let server =
+        NodeServer::bind(&node_sock, current_uid(), Arc::clone(&fx.service)).expect("bind node");
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+
+    // Send raw JSON matching the CLI wire format.
+    let mut stream = UnixStream::connect(&node_sock)
+        .await
+        .expect("connect node sock");
+    let raw = serde_json::json!({
+        "op": "owner_revoke",
+        "actor": "ops-cli",
+        "grant_id": ssh.grant_id,
+        "reason": "socket e2e"
+    });
+    let mut line = serde_json::to_vec(&raw).expect("encode");
+    line.push(b'\n');
+    stream.write_all(&line).await.expect("write");
+    stream.flush().await.expect("flush");
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.expect("read resp");
+    let resp: NodeResponse = serde_json::from_str(resp_line.trim()).expect("decode resp");
+    match resp {
+        NodeResponse::OwnerRevoke {
+            ok: true,
+            owner_revoke,
+        } => {
+            assert!(owner_revoke.flushed);
+            assert!(!owner_revoke.incomplete);
+            assert_eq!(owner_revoke.revoked_grant_ids, vec![ssh.grant_id.clone()]);
+        }
+        other => panic!("unexpected node socket owner_revoke response: {other:?}"),
+    }
+
+    let g = fx
+        .store
+        .get_grant(&ssh.grant_id)
+        .await
+        .expect("get grant")
+        .expect("grant exists");
+    assert_eq!(g.state, GrantState::Revoked);
+
+    let _ = tx.send(true);
+    task.await.expect("join").expect("clean");
+}
+
+#[tokio::test]
+async fn max_size_revocation_feed_page_fits_well_within_1mib_frame_limit() {
+    // M5 + H2 regression: even with maximum-sized rows (max nodes, max reason, max grant_id,
+    // max pod) and maximum page limits, the serialized NodeResponse::ListRevocations frame
+    // must stay well under the 1 MiB node daemon RPC frame limit.
+    let fx = Fixture::new().await;
+    let now = OffsetDateTime::now_utc();
+    let max_nodes: Vec<String> = (0..MAX_REVOKE_NODES)
+        .map(|i| format!("node-{i:03}-{}", "x".repeat(MAX_REVOKE_NODE_NAME_CHARS - 9)))
+        .collect();
+    let max_reason = "r".repeat(MAX_REVOKE_REASON_CHARS);
+    for i in 0..(MAX_REVOCATION_PAGE_ROWS + 50) {
+        fx.store
+            .record_revocation(&NewRevocation {
+                tombstone_id: Some(format!("max-page-tomb-{i:04}")),
+                serial: Some(900_000 + i as u64),
+                grant_id: format!("g-{i:04}-{}", "a".repeat(MAX_REVOKE_GRANT_ID_CHARS - 7)),
+                pod: format!("pod-{i:04}-{}", "b".repeat(50)),
+                nodes: max_nodes.clone(),
+                reason: max_reason.clone(),
+                created_at: now,
+            })
+            .await
+            .expect("seed max-size revocation");
+    }
+
+    let page = fx
+        .service
+        .list_revocations_page_with_spool(
+            0,
+            Some("node-a"),
+            Some(MAX_REVOCATION_PAGE_ROWS),
+            Some(MAX_REVOCATION_PAGE_BYTES),
+            None,
+        )
+        .await
+        .expect("list max page");
+    assert!(!page.revocations.is_empty());
+    assert!(page.has_more);
+    for rec in &page.revocations {
+        assert!(rec.reason.is_empty(), "reason must be omitted");
+        assert!(rec.nodes.is_empty(), "nodes must be omitted (H2)");
+    }
+
+    let wire = NodeResponse::ListRevocations {
+        ok: true,
+        revocations: page.revocations,
+        has_more: page.has_more,
+        next_cursor: page.next_cursor,
+        next_spool_cursor: page.next_spool_cursor,
+        incomplete: page.incomplete,
+    };
+    let encoded = serde_json::to_vec(&wire).expect("serialize wire response");
+    assert!(
+        encoded.len() < 768 * 1024,
+        "max-size revocation feed response ({} bytes) must stay well below 1 MiB limit",
+        encoded.len()
+    );
+}
+
+#[tokio::test]
+async fn postgres_revocation_grant_ids_child_serials_and_batched_prune() {
+    // M5 + L1 PostgreSQL integration test: verifies `apply_revocation_for_grants` with
+    // explicit `grant_ids`, `mark_grants_revoked_by_ids`, `child_serials` JSONB preservation
+    // across updates, and batched `prune_revocations_before` over >1 batch (>1000 rows).
+    let Ok(dsn) = std::env::var("KEYWARDEN_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "KEYWARDEN_TEST_DATABASE_URL must be set in CI"
+        );
+        return;
+    };
+    let _serial = REVOCATION_LOCK_TESTS.lock().await;
+    let prefix = format!("wsa-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let store = PostgresStore::connect_and_migrate(PostgresConfig::without_tls(
+        dsn_with_application_name(&dsn, &prefix),
+    ))
+    .await
+    .expect("connect and migrate postgres");
+    let now = OffsetDateTime::now_utc();
+    let pod = format!("{prefix}-pod");
+
+    let mut g1 = pg_test_grant(&format!("{prefix}-1"), vec![8101]);
+    g1.pod = pod.clone();
+    g1.session = "sess-1".to_owned();
+    g1.metadata = serde_json::json!({
+        "child_serials": [
+            {"serial": 9101, "pod": format!("{prefix}-child-1"), "thread_id": "t-child-1"}
+        ]
+    });
+
+    let mut g2 = pg_test_grant(&format!("{prefix}-2"), vec![8102]);
+    g2.pod = pod.clone();
+    g2.session = "sess-2".to_owned();
+
+    let mut g3 = pg_test_grant(&format!("{prefix}-3"), vec![8103]);
+    g3.pod = pod.clone();
+    g3.kind = GrantKind::DbRead;
+    g3.session = "db-sess".to_owned();
+
+    store.insert_grant(&g1).await.expect("insert g1");
+    store.insert_grant(&g2).await.expect("insert g2");
+    store.insert_grant(&g3).await.expect("insert g3");
+
+    // 1. child_serials merge via update_grant preserves existing entries and adds new ones.
+    let mut g1_updated = store
+        .get_grant(&g1.id)
+        .await
+        .expect("get g1")
+        .expect("g1 exists");
+    g1_updated.metadata = serde_json::json!({
+        "child_serials": [
+            {"serial": 9101, "pod": format!("{prefix}-child-1"), "thread_id": "t-child-1"},
+            {"serial": 9102, "pod": format!("{prefix}-child-2"), "thread_id": "t-child-2"}
+        ]
+    });
+    g1_updated.updated_at = now + Duration::seconds(1);
+    store.update_grant(&g1_updated).await.expect("update g1");
+    let fetched_g1 = store
+        .get_grant(&g1.id)
+        .await
+        .expect("get g1 after update")
+        .expect("g1 exists");
+    let child_arr = fetched_g1
+        .metadata
+        .get("child_serials")
+        .and_then(|v| v.as_array())
+        .expect("child_serials array");
+    assert_eq!(child_arr.len(), 2, "both child_serials must be persisted");
+
+    // 2. apply_revocation_for_grants with grant_ids revokes ONLY g1, keeping g2 and g3 active.
+    let rev = NewRevocation {
+        tombstone_id: Some(format!("{prefix}-tomb-g1")),
+        serial: Some(8101),
+        grant_id: g1.id.clone(),
+        pod: pod.clone(),
+        nodes: vec!["node-a".to_owned()],
+        reason: "selective".to_owned(),
+        created_at: now + Duration::seconds(2),
+    };
+    let rec = store
+        .apply_revocation_for_grants(&pod, None, Some(std::slice::from_ref(&g1.id)), &rev)
+        .await
+        .expect("apply_revocation_for_grants");
+    assert!(rec.id > 0);
+    assert_eq!(
+        store.get_grant(&g1.id).await.unwrap().unwrap().state,
+        GrantState::Revoked
+    );
+    assert_eq!(
+        store.get_grant(&g2.id).await.unwrap().unwrap().state,
+        GrantState::Active
+    );
+    assert_eq!(
+        store.get_grant(&g3.id).await.unwrap().unwrap().state,
+        GrantState::Active
+    );
+
+    // 3. mark_grants_revoked_by_ids revokes ONLY g2, keeping g3 active.
+    let marked = store
+        .mark_grants_revoked_by_ids(std::slice::from_ref(&g2.id), now + Duration::seconds(3))
+        .await
+        .expect("mark_grants_revoked_by_ids");
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0].id, g2.id);
+    assert_eq!(
+        store.get_grant(&g2.id).await.unwrap().unwrap().state,
+        GrantState::Revoked
+    );
+    assert_eq!(
+        store.get_grant(&g3.id).await.unwrap().unwrap().state,
+        GrantState::Active
+    );
+
+    // 4. L1 batched prune_revocations_before: insert 1,050 very old revocations (far older
+    // than any live test data) so the batch loop (1,000/batch) executes at least 2 iterations.
+    let ancient_ts = OffsetDateTime::from_unix_timestamp(946_684_800).expect("2000-01-01");
+    let cutoff = OffsetDateTime::from_unix_timestamp(946_684_900).expect("2000-01-01+100s");
+    let (raw_client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("connect raw pg");
+    let conn_task = tokio::spawn(conn);
+    raw_client
+        .execute(
+            "INSERT INTO revocation (tombstone_id, serial, grant_id, pod, nodes, reason, created_at) \
+             SELECT $1 || '-' || g::text, 900000 + g, $1 || '-g', $2, '[]'::jsonb, 'prune', $3 \
+             FROM generate_series(1, 1050) AS g",
+            &[&prefix, &pod, &ancient_ts],
+        )
+        .await
+        .expect("bulk seed 1050 ancient revocations");
+    drop(raw_client);
+    conn_task.abort();
+
+    let pruned = store
+        .prune_revocations_before(cutoff)
+        .await
+        .expect("batched prune");
+    assert!(
+        pruned >= 1050,
+        "batched prune must delete all 1,050 ancient rows across multiple batches, got {pruned}"
     );
 }
