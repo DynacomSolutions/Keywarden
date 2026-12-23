@@ -19,10 +19,10 @@ Pass one JSON object with `payload` and `signature` fields. Each field uses unpa
 | `command_id` | Original resolving T3 command ID. An owner-client ID is a bare lowercase UUIDv4. |
 | `decision` | `allow` or `deny`. Only `allow` can issue a token. |
 | `approver` | Owner ID from the trusted decision. |
-| `pod`, `session`, `thread_id` | Verified pod UID, session and original worker thread ID. |
-| `request_id` | ID of the specific SSH request bound to the original prompt. Use 1 to 128 printable ASCII characters without spaces. |
+| `pod`, `session`, `thread_id` | Verified pod UID, session and original worker thread ID. Each value uses 1 to 128 characters matching `[A-Za-z0-9._:-]`. |
+| `request_id` | ID of the specific SSH request bound to the original prompt. Use 1 to 128 characters matching `[A-Za-z0-9._:-]`. |
 | `kind` | `ssh` or `ssh-extend`. |
-| `nodes`, `minutes` | Exact approved node set and duration. Node names must be unique. |
+| `nodes`, `minutes` | Exact approved node set and duration. Each node name is unique and uses 1 to 128 characters matching `[A-Za-z0-9._:-]` (the `+`-joined node list in certificate key IDs is also capped at 128 characters). |
 | `key_fp` | OpenSSH `SHA256:` fingerprint for the worker's Ed25519 SSH key. |
 | `decided_at`, `expires_at` | Whole-second RFC 3339 UTC timestamps. Expiry is at most 600 seconds after the decision. |
 

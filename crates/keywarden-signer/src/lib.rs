@@ -17,12 +17,15 @@ pub use attestation::{
 };
 pub use cert::{
     format_key_id, parse_ed25519_public_key, validate_extra_principal, validate_principal,
-    CaSigner, CertKeyId, SignedCert,
+    validate_request_key_id_fields, CaSigner, CertKeyId, SignedCert,
 };
 pub use error::SignerError;
 pub use metrics::SignerMetrics;
 pub use rpc::{HealthzResponse, RpcRequest, RpcResponse, ServerConfig, SignerServer};
 pub use seccomp::apply_af_unix_only_filter;
 pub use service::{SignRequest, SignResponse, SignerConfig, SignerService};
-pub use state::{grant_map_key, GrantRecord, SignerState, StateStore, STATE_SCHEMA_VERSION};
+pub use state::{
+    grant_map_key, GrantRecord, PruneStats, SignerState, StateStore, DEFAULT_PRUNE_MARGIN_SECONDS,
+    STATE_SCHEMA_VERSION,
+};
 pub use targets::{StaticTarget, StaticTargets};
