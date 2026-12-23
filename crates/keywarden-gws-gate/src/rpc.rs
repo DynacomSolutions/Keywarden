@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
+use keywarden_token::accept::{
+    classify_unix_accept_error, AcceptBackoff, AcceptErrorClass, FATAL_DRAIN_GRACE,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -201,7 +203,7 @@ impl GwsGateServer {
                                 handle_conn(stream, allowed_uid, svc).await;
                             });
                         }
-                        Err(e) => match classify_accept_error(&e) {
+                        Err(e) => match classify_unix_accept_error(&e) {
                             AcceptErrorClass::Transient => {
                                 let delay = backoff.next_delay();
                                 eprintln!(
@@ -228,7 +230,18 @@ impl GwsGateServer {
         };
 
         drop(listener);
-        while tasks.join_next().await.is_some() {}
+        if result.is_err() {
+            let _ = tokio::time::timeout(FATAL_DRAIN_GRACE, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if !tasks.is_empty() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
+        } else {
+            while tasks.join_next().await.is_some() {}
+        }
         result
     }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keywarden_token::accept::{
-    classify_accept_error, sleep_interruptible, AcceptBackoff, AcceptErrorClass,
+    classify_unix_accept_error, sleep_interruptible, AcceptBackoff, AcceptErrorClass,
 };
 use listenfd::ListenFd;
 use rustix::event::{poll, PollFd, PollFlags};
@@ -188,7 +188,7 @@ impl UserDbServer {
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => {
                     let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
-                    match classify_accept_error(&io_err) {
+                    match classify_unix_accept_error(&io_err) {
                         AcceptErrorClass::Transient => {
                             let delay = backoff.next_delay();
                             eprintln!(
@@ -226,7 +226,7 @@ impl UserDbServer {
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => match classify_accept_error(&e) {
+                Err(e) => match classify_unix_accept_error(&e) {
                     AcceptErrorClass::Transient => {
                         let delay = backoff.next_delay();
                         eprintln!(

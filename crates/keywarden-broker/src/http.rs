@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
+use keywarden_token::accept::{
+    classify_tcp_accept_error, AcceptBackoff, AcceptErrorClass, FATAL_DRAIN_GRACE,
+};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -32,6 +34,8 @@ pub struct MetricsHttpServer {
     service: Arc<BrokerService>,
     ready: Arc<AtomicBool>,
     liveness_sockets: Arc<Vec<PathBuf>>,
+    fatal_shutdown: Option<watch::Sender<bool>>,
+    fatal_drain_grace: Duration,
 }
 
 /// Deadline for one local listener round trip (connect, write, read).
@@ -100,7 +104,24 @@ impl MetricsHttpServer {
             service,
             ready,
             liveness_sockets: Arc::new(Vec::new()),
+            fatal_shutdown: None,
+            fatal_drain_grace: FATAL_DRAIN_GRACE,
         })
+    }
+
+    /// Configures a shared shutdown sender notified immediately upon a fatal
+    /// listener `accept()` error (before draining open connections).
+    #[must_use]
+    pub fn with_fatal_shutdown(mut self, shutdown_tx: watch::Sender<bool>) -> Self {
+        self.fatal_shutdown = Some(shutdown_tx);
+        self
+    }
+
+    /// Overrides the bounded drain grace period used after a fatal `accept()` error.
+    #[must_use]
+    pub fn with_fatal_drain_grace(mut self, grace: Duration) -> Self {
+        self.fatal_drain_grace = grace;
+        self
     }
 
     /// Sets the local Unix sockets (agent and node listeners) that `/healthz`
@@ -152,7 +173,7 @@ impl MetricsHttpServer {
                                 handle_http_conn(stream, svc, ready, socks).await;
                             });
                         }
-                        Err(e) => match classify_accept_error(&e) {
+                        Err(e) => match classify_tcp_accept_error(&e) {
                             AcceptErrorClass::Transient => {
                                 let delay = backoff.next_delay();
                                 eprintln!(
@@ -171,6 +192,9 @@ impl MetricsHttpServer {
                             }
                             AcceptErrorClass::Fatal => {
                                 self.ready.store(false, Ordering::Release);
+                                if let Some(tx) = &self.fatal_shutdown {
+                                    let _ = tx.send(true);
+                                }
                                 eprintln!("keywarden-broker: error: HTTP fatal accept error: {e}");
                                 break Err(BrokerError::Io(format!("HTTP accept error: {e}")));
                             }
@@ -181,7 +205,18 @@ impl MetricsHttpServer {
         };
 
         drop(self.listener);
-        while tasks.join_next().await.is_some() {}
+        if result.is_err() {
+            let _ = tokio::time::timeout(self.fatal_drain_grace, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if !tasks.is_empty() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
+        } else {
+            while tasks.join_next().await.is_some() {}
+        }
         result
     }
 }

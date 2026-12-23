@@ -1074,16 +1074,19 @@ where
             Arc::new(LinuxPeerIdentityResolver::new()),
             Arc::clone(&ready),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_fatal_shutdown(shutdown_tx.clone());
         let node_server = NodeServer::bind(node_socket, allowed_node_uid, Arc::clone(&service))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&ready));
         let shadow_server = match shadow_socket {
             Some(path) => {
                 let uid = allowed_shadow_uid
                     .ok_or_else(|| "--shadow-socket requires --allowed-shadow-uid".to_owned())?;
                 Some(
                     ShadowServer::bind(path, uid, Arc::clone(&service))
-                        .map_err(|e| e.to_string())?,
+                        .map_err(|e| e.to_string())?
+                        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&ready)),
                 )
             }
             None => None,
@@ -1092,7 +1095,8 @@ where
             Some((stable, per_pod, uid)) => {
                 let server =
                     NodeServer::bind_t3_ssh_cancellation(per_pod, uid, Arc::clone(&service))
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?
+                        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&ready));
                 Some((stable, server))
             }
             None => None,
@@ -1108,7 +1112,8 @@ where
             MetricsHttpServer::bind(metrics_addr, Arc::clone(&service), Arc::clone(&ready))
                 .await
                 .map_err(|e| e.to_string())?
-                .with_liveness_sockets(liveness_sockets);
+                .with_liveness_sockets(liveness_sockets)
+                .with_fatal_shutdown(shutdown_tx.clone());
 
         let (agent_server, cancellation_server) = agent_server
             .publish_or_drain(cancellation_server)
@@ -1485,9 +1490,10 @@ where
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
     rt.block_on(async move {
-        let server = DbGateServer::bind(cli.socket_path, cli.allowed_uid, service)
-            .map_err(|e| e.to_string())?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = DbGateServer::bind(cli.socket_path, cli.allowed_uid, service)
+            .map_err(|e| e.to_string())?
+            .with_fatal_shutdown(shutdown_tx.clone());
         tokio::spawn(async move {
             wait_for_shutdown_signal().await;
             let _ = shutdown_tx.send(true);

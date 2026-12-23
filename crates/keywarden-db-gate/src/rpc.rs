@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
+use keywarden_token::accept::{
+    classify_unix_accept_error, AcceptBackoff, AcceptErrorClass, FATAL_DRAIN_GRACE,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -114,6 +116,7 @@ pub struct DbGateServer {
     allowed_uid: u32,
     service: Arc<DbGateService>,
     sweep_interval: Duration,
+    fatal_shutdown: Option<watch::Sender<bool>>,
 }
 
 impl fmt::Debug for DbGateServer {
@@ -192,7 +195,16 @@ impl DbGateServer {
             allowed_uid,
             service,
             sweep_interval: DEFAULT_SWEEP_INTERVAL,
+            fatal_shutdown: None,
         })
+    }
+
+    /// Configures a shutdown sender notified immediately upon a fatal listener
+    /// `accept()` error (before draining open connections or sweep tasks).
+    #[must_use]
+    pub fn with_fatal_shutdown(mut self, shutdown_tx: watch::Sender<bool>) -> Self {
+        self.fatal_shutdown = Some(shutdown_tx);
+        self
     }
 
     /// Overrides the automatic periodic sweep interval (defaults to [`DEFAULT_SWEEP_INTERVAL`]).
@@ -277,7 +289,7 @@ impl DbGateServer {
                                 handle_conn(stream, allowed_uid, svc).await;
                             });
                         }
-                        Err(e) => match classify_accept_error(&e) {
+                        Err(e) => match classify_unix_accept_error(&e) {
                             AcceptErrorClass::Transient => {
                                 let delay = backoff.next_delay();
                                 eprintln!(
@@ -294,6 +306,9 @@ impl DbGateServer {
                                 }
                             }
                             AcceptErrorClass::Fatal => {
+                                if let Some(tx) = &self.fatal_shutdown {
+                                    let _ = tx.send(true);
+                                }
                                 eprintln!("keywarden-db-gate: error: fatal accept error: {e}");
                                 break Err(DbGateError::Io(format!("accept error: {e}")));
                             }
@@ -304,8 +319,24 @@ impl DbGateServer {
         };
 
         drop(listener);
-        while tasks.join_next().await.is_some() {}
-        while sweep_tasks.join_next().await.is_some() {}
+        if result.is_err() {
+            let _ = tokio::time::timeout(FATAL_DRAIN_GRACE, async {
+                while tasks.join_next().await.is_some() {}
+                while sweep_tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if !tasks.is_empty() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
+            if !sweep_tasks.is_empty() {
+                sweep_tasks.abort_all();
+                while sweep_tasks.join_next().await.is_some() {}
+            }
+        } else {
+            while tasks.join_next().await.is_some() {}
+            while sweep_tasks.join_next().await.is_some() {}
+        }
         result
     }
 }

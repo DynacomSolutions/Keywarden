@@ -3,10 +3,13 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use keywarden_token::accept::{classify_accept_error, AcceptBackoff, AcceptErrorClass};
+use keywarden_token::accept::{
+    classify_unix_accept_error, AcceptBackoff, AcceptErrorClass, FATAL_DRAIN_GRACE,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
@@ -37,6 +40,8 @@ pub struct ShadowServer {
     allowed_uid: u32,
     service: Arc<BrokerService>,
     compare_timeout: Duration,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>)>,
+    fatal_drain_grace: Duration,
 }
 
 impl std::fmt::Debug for ShadowServer {
@@ -81,7 +86,28 @@ impl ShadowServer {
             allowed_uid,
             service,
             compare_timeout: DEFAULT_COMPARE_TIMEOUT,
+            fatal_shutdown: None,
+            fatal_drain_grace: FATAL_DRAIN_GRACE,
         })
+    }
+
+    /// Configures a shared shutdown sender and readiness flag cleared immediately
+    /// upon a fatal listener `accept()` error (before draining open connections).
+    #[must_use]
+    pub fn with_fatal_shutdown(
+        mut self,
+        shutdown_tx: watch::Sender<bool>,
+        ready: Arc<AtomicBool>,
+    ) -> Self {
+        self.fatal_shutdown = Some((shutdown_tx, ready));
+        self
+    }
+
+    /// Overrides the bounded drain grace period used after a fatal `accept()` error.
+    #[must_use]
+    pub fn with_fatal_drain_grace(mut self, grace: Duration) -> Self {
+        self.fatal_drain_grace = grace;
+        self
     }
 
     /// Overrides the per-compare timeout (default 5 s).
@@ -130,7 +156,7 @@ impl ShadowServer {
                                 handle_shadow_conn(stream, allowed_uid, svc, compare_timeout).await;
                             });
                         }
-                        Err(e) => match classify_accept_error(&e) {
+                        Err(e) => match classify_unix_accept_error(&e) {
                             AcceptErrorClass::Transient => {
                                 let delay = backoff.next_delay();
                                 eprintln!(
@@ -147,6 +173,10 @@ impl ShadowServer {
                                 }
                             }
                             AcceptErrorClass::Fatal => {
+                                if let Some((tx, ready)) = &self.fatal_shutdown {
+                                    ready.store(false, Ordering::Release);
+                                    let _ = tx.send(true);
+                                }
                                 eprintln!("keywarden-broker: error: shadow fatal accept error: {e}");
                                 break Err(BrokerError::Io(format!("shadow accept error: {e}")));
                             }
@@ -157,7 +187,18 @@ impl ShadowServer {
         };
 
         drop(self.listener);
-        while tasks.join_next().await.is_some() {}
+        if result.is_err() {
+            let _ = tokio::time::timeout(self.fatal_drain_grace, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if !tasks.is_empty() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
+        } else {
+            while tasks.join_next().await.is_some() {}
+        }
         // Remove the path only when it still matches the inode this server created.
         if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
             if (meta.dev(), meta.ino()) == self.socket_id {

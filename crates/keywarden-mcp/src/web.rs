@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use keywarden_token::accept::{
-    classify_accept_error, sleep_interruptible, AcceptBackoff, AcceptErrorClass,
+    classify_tcp_accept_error, sleep_interruptible, AcceptBackoff, AcceptErrorClass,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -348,7 +348,7 @@ impl WebServer {
                     if stop.load(Ordering::SeqCst) {
                         return Ok(());
                     }
-                    match classify_accept_error(&err) {
+                    match classify_tcp_accept_error(&err) {
                         AcceptErrorClass::Transient => {
                             let delay = backoff.next_delay();
                             eprintln!(
