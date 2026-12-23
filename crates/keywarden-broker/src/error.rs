@@ -13,6 +13,9 @@ pub enum BrokerError {
     /// Invalid client request payload or parameters.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// Caller exceeded a per-pod request rate limit.
+    #[error("rate limited: {0}")]
+    RateLimited(String),
     /// Caller failed Unix socket peer verification or pod mapping.
     #[error("unauthorised peer: {0}")]
     UnauthorizedPeer(String),
@@ -113,6 +116,7 @@ impl BrokerError {
         match self {
             Self::Config(_) => "config_error",
             Self::InvalidRequest(_) => "invalid_request",
+            Self::RateLimited(_) => "rate_limited",
             Self::UnauthorizedPeer(_) => "unauthorized_peer",
             Self::InvalidToken(_) => "invalid_token",
             Self::TokenSpent => "token_spent",
@@ -146,7 +150,8 @@ impl BrokerError {
     pub const fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::StoreUnavailable(_)
+            Self::RateLimited(_)
+                | Self::StoreUnavailable(_)
                 | Self::SignerUnavailable(_)
                 | Self::T3SshCheckUnavailable(_)
                 | Self::DbGateUnavailable(_)

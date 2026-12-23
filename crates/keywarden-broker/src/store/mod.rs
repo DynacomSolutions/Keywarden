@@ -22,12 +22,17 @@ pub const LABEL_SWEEP_INDEX_MIGRATION_SQL: &str =
 pub const THREAD_SCOPE_INDEX_MIGRATION_SQL: &str =
     include_str!("../../migrations/003_thread_scope_index.sql");
 
+/// Versioned SQL migration that indexes `revocation(created_at)` for bounded retention pruning.
+pub const REVOCATION_RETENTION_INDEX_MIGRATION_SQL: &str =
+    include_str!("../../migrations/005_revocation_created_at_index.sql");
+
 /// All bundled idempotent schema migrations in execution order.
 pub const MIGRATIONS_SQL: &[&str] = &[
     INIT_MIGRATION_SQL,
     LABEL_SWEEP_INDEX_MIGRATION_SQL,
     THREAD_SCOPE_INDEX_MIGRATION_SQL,
     include_str!("../../migrations/004_t3_ssh_denials.sql"),
+    REVOCATION_RETENTION_INDEX_MIGRATION_SQL,
 ];
 
 /// Grant kind stored in the `grant` and `audit` tables.
@@ -172,6 +177,7 @@ pub struct RevocationRecord {
     pub grant_id: String,
     pub pod: String,
     pub nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(with = "crate::rfc3339_utc")]
     pub created_at: OffsetDateTime,
@@ -189,6 +195,7 @@ pub struct NewRevocation {
     pub grant_id: String,
     pub pod: String,
     pub nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(with = "crate::rfc3339_utc")]
     pub created_at: OffsetDateTime,
@@ -289,9 +296,30 @@ pub async fn apply_revocation_stepwise<S: Store + ?Sized>(
     session: Option<&str>,
     revocation: &NewRevocation,
 ) -> Result<RevocationRecord, BrokerError> {
-    let revoked = store
-        .mark_grants_revoked(pod, session, revocation.created_at)
-        .await?;
+    apply_revocation_for_grants_stepwise(store, pod, session, None, revocation).await
+}
+
+/// Marks selected grants (or all grants for `pod`/`session`) revoked and records a tombstone
+/// as separate store calls.
+pub async fn apply_revocation_for_grants_stepwise<S: Store + ?Sized>(
+    store: &S,
+    pod: &str,
+    session: Option<&str>,
+    grant_ids: Option<&[String]>,
+    revocation: &NewRevocation,
+) -> Result<RevocationRecord, BrokerError> {
+    let revoked = match grant_ids {
+        Some(ids) if !ids.is_empty() => {
+            store
+                .mark_grants_revoked_by_ids(ids, revocation.created_at)
+                .await?
+        }
+        _ => {
+            store
+                .mark_grants_revoked(pod, session, revocation.created_at)
+                .await?
+        }
+    };
     let primary = store.record_revocation(revocation).await?;
     for extra in extra_serial_tombstones(&revoked, revocation) {
         store.record_revocation(&extra).await?;
@@ -487,12 +515,25 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         now: OffsetDateTime,
     ) -> Result<Option<GrantRecord>, BrokerError>;
 
+    /// Fetches one grant record by ID regardless of state.
+    async fn get_grant(&self, _grant_id: &str) -> Result<Option<GrantRecord>, BrokerError> {
+        Ok(None)
+    }
+
     /// Lists all active grants for a pod at `now`.
     async fn list_active_grants_for_pod(
         &self,
         pod: &str,
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError>;
+
+    /// Lists all active, non-expired grants across all pods at `now`.
+    async fn list_active_grants(
+        &self,
+        _now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        Ok(Vec::new())
+    }
 
     /// Lists all active, non-expired grants of `kind` that carry `grant_scope` metadata.
     async fn list_active_scoped_grants(
@@ -535,6 +576,15 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         at: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError>;
 
+    /// Marks specific active grants by ID as revoked without touching unrelated grants.
+    async fn mark_grants_revoked_by_ids(
+        &self,
+        _grant_ids: &[String],
+        _at: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        Ok(Vec::new())
+    }
+
     /// Appends a lifecycle event to `grant_event`.
     async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError>;
 
@@ -555,6 +605,24 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         &self,
         last_id: i64,
     ) -> Result<Vec<RevocationRecord>, BrokerError>;
+
+    /// Lists at most `limit` revocations with `id > last_id`, ordered by ascending `id`.
+    async fn list_revocations_after_limited(
+        &self,
+        last_id: i64,
+        limit: usize,
+    ) -> Result<Vec<RevocationRecord>, BrokerError> {
+        let mut records = self.list_revocations_after(last_id).await?;
+        records.truncate(limit);
+        Ok(records)
+    }
+
+    /// Deletes expired revocation tombstones created strictly before `cutoff`.
+    ///
+    /// Returns the number of rows deleted.
+    async fn prune_revocations_before(&self, _cutoff: OffsetDateTime) -> Result<u64, BrokerError> {
+        Ok(0)
+    }
 
     /// Upserts the latest signed attestation for a node.
     async fn upsert_node_attestation(
@@ -616,6 +684,24 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         revocation: &NewRevocation,
     ) -> Result<RevocationRecord, BrokerError> {
         apply_revocation_stepwise(self, pod, session, revocation).await
+    }
+
+    /// Marks either specific `grant_ids` (when `Some` and non-empty) or all active grants
+    /// for `(pod, session)` revoked and records a revocation tombstone in one transaction.
+    async fn apply_revocation_for_grants(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        grant_ids: Option<&[String]>,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
+        match grant_ids {
+            Some(ids) if !ids.is_empty() => {
+                apply_revocation_for_grants_stepwise(self, pod, session, Some(ids), revocation)
+                    .await
+            }
+            _ => self.apply_revocation(pod, session, revocation).await,
+        }
     }
 
     /// Lists all stored node attestations.

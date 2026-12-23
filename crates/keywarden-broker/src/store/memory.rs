@@ -147,7 +147,7 @@ fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
         }
         merged.serials = serials;
 
-        for array_key in ["child_pods", "approval_tokens"] {
+        for array_key in ["child_pods", "child_serials", "approval_tokens"] {
             if let Some(stored_items) = stored
                 .metadata
                 .get(array_key)
@@ -375,6 +375,12 @@ impl Store for InMemoryStore {
         Ok(found)
     }
 
+    async fn get_grant(&self, grant_id: &str) -> Result<Option<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let g = self.lock();
+        Ok(g.grants.get(grant_id).cloned())
+    }
+
     async fn list_active_grants_for_pod(
         &self,
         pod: &str,
@@ -386,6 +392,22 @@ impl Store for InMemoryStore {
             .grants
             .values()
             .filter(|rec| rec.pod == pod && rec.state == GrantState::Active && rec.expires_at > now)
+            .cloned()
+            .collect();
+        out.sort_by_key(|rec| rec.created_at);
+        Ok(out)
+    }
+
+    async fn list_active_grants(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let g = self.lock();
+        let mut out: Vec<GrantRecord> = g
+            .grants
+            .values()
+            .filter(|rec| rec.state == GrantState::Active && rec.expires_at > now)
             .cloned()
             .collect();
         out.sort_by_key(|rec| rec.created_at);
@@ -478,6 +500,26 @@ impl Store for InMemoryStore {
         Ok(revoked)
     }
 
+    async fn mark_grants_revoked_by_ids(
+        &self,
+        grant_ids: &[String],
+        at: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let mut g = self.lock();
+        let mut revoked = Vec::new();
+        for id in grant_ids {
+            if let Some(rec) = g.grants.get_mut(id) {
+                if rec.state == GrantState::Active {
+                    rec.state = GrantState::Revoked;
+                    rec.updated_at = at;
+                    revoked.push(rec.clone());
+                }
+            }
+        }
+        Ok(revoked)
+    }
+
     async fn append_grant_event(&self, event: &NewGrantEvent) -> Result<GrantEvent, BrokerError> {
         self.check_available()?;
         let mut g = self.lock();
@@ -552,6 +594,30 @@ impl Store for InMemoryStore {
             .filter(|r| r.id > last_id)
             .cloned()
             .collect())
+    }
+
+    async fn list_revocations_after_limited(
+        &self,
+        last_id: i64,
+        limit: usize,
+    ) -> Result<Vec<RevocationRecord>, BrokerError> {
+        self.check_available()?;
+        let g = self.lock();
+        Ok(g.revocations
+            .iter()
+            .filter(|r| r.id > last_id)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn prune_revocations_before(&self, cutoff: OffsetDateTime) -> Result<u64, BrokerError> {
+        self.check_available()?;
+        let mut g = self.lock();
+        let before = g.revocations.len();
+        g.revocations.retain(|r| r.created_at >= cutoff);
+        let removed = before.saturating_sub(g.revocations.len());
+        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }
 
     async fn upsert_node_attestation(
@@ -693,15 +759,41 @@ impl Store for InMemoryStore {
         session: Option<&str>,
         revocation: &NewRevocation,
     ) -> Result<RevocationRecord, BrokerError> {
+        self.apply_revocation_for_grants(pod, session, None, revocation)
+            .await
+    }
+
+    async fn apply_revocation_for_grants(
+        &self,
+        pod: &str,
+        session: Option<&str>,
+        grant_ids: Option<&[String]>,
+        revocation: &NewRevocation,
+    ) -> Result<RevocationRecord, BrokerError> {
         self.check_available()?;
         let mut g = self.lock();
         let mut revoked = Vec::new();
-        for rec in g.grants.values_mut() {
-            let session_match = session.is_none_or(|s| rec.session == s);
-            if rec.pod == pod && session_match && rec.state == GrantState::Active {
-                rec.state = GrantState::Revoked;
-                rec.updated_at = revocation.created_at;
-                revoked.push(rec.clone());
+        match grant_ids {
+            Some(ids) if !ids.is_empty() => {
+                for id in ids {
+                    if let Some(rec) = g.grants.get_mut(id) {
+                        if rec.state == GrantState::Active {
+                            rec.state = GrantState::Revoked;
+                            rec.updated_at = revocation.created_at;
+                            revoked.push(rec.clone());
+                        }
+                    }
+                }
+            }
+            _ => {
+                for rec in g.grants.values_mut() {
+                    let session_match = session.is_none_or(|s| rec.session == s);
+                    if rec.pod == pod && session_match && rec.state == GrantState::Active {
+                        rec.state = GrantState::Revoked;
+                        rec.updated_at = revocation.created_at;
+                        revoked.push(rec.clone());
+                    }
+                }
             }
         }
         // Tombstone every serial stored on the revoked rows, not only the requested one.
