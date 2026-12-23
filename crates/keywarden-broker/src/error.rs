@@ -13,6 +13,9 @@ pub enum BrokerError {
     /// Invalid client request payload or parameters.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// Caller exceeded a per-pod request rate limit.
+    #[error("rate limited: {0}")]
+    RateLimited(String),
     /// Caller failed Unix socket peer verification or pod mapping.
     #[error("unauthorised peer: {0}")]
     UnauthorizedPeer(String),
@@ -95,9 +98,16 @@ pub enum BrokerError {
     /// Store is temporarily unavailable (transient or connection failure).
     #[error("store unavailable: {0}")]
     StoreUnavailable(String),
-    /// Non-transient store query or data error.
+    /// Non-transient store query or operational error (not eligible for spool quarantine).
     #[error("store error: {0}")]
     Store(String),
+    /// Permanent store data error (for example PostgreSQL SQLSTATE class `22`:
+    /// invalid byte sequence / NUL / malformed data). Eligible for spool quarantine.
+    #[error("store data error: {0}")]
+    StoreData(String),
+    /// Configured pod lineage resolver failed or timed out when lineage was required.
+    #[error("lineage resolver unavailable: {0}")]
+    LineageUnavailable(String),
     /// Local revoke spool I/O failure.
     #[error("spool error: {0}")]
     Spool(String),
@@ -113,6 +123,7 @@ impl BrokerError {
         match self {
             Self::Config(_) => "config_error",
             Self::InvalidRequest(_) => "invalid_request",
+            Self::RateLimited(_) => "rate_limited",
             Self::UnauthorizedPeer(_) => "unauthorized_peer",
             Self::InvalidToken(_) => "invalid_token",
             Self::TokenSpent => "token_spent",
@@ -136,6 +147,8 @@ impl BrokerError {
             Self::AwsGateUnavailable(_) => "aws_gate_unavailable",
             Self::StoreUnavailable(_) => "store_unavailable",
             Self::Store(_) => "store_error",
+            Self::StoreData(_) => "store_data_error",
+            Self::LineageUnavailable(_) => "lineage_unavailable",
             Self::Spool(_) => "spool_error",
             Self::Io(_) => "io_error",
         }
@@ -146,7 +159,9 @@ impl BrokerError {
     pub const fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::StoreUnavailable(_)
+            Self::RateLimited(_)
+                | Self::StoreUnavailable(_)
+                | Self::LineageUnavailable(_)
                 | Self::SignerUnavailable(_)
                 | Self::T3SshCheckUnavailable(_)
                 | Self::DbGateUnavailable(_)
@@ -170,5 +185,16 @@ impl BrokerError {
                     ..
                 }
         )
+    }
+
+    /// Returns `true` only for genuine permanent data errors (such as PostgreSQL SQLSTATE
+    /// class `22` data exceptions: invalid UTF-8 / NUL bytes / malformed payload) that can
+    /// never succeed on retry and should be quarantined from the revocation spool.
+    ///
+    /// Operational errors (`53100` disk full, `53200` OOM, `42501` permission denied,
+    /// transient connection/timeout failures, etc.) return `false` so revocations stay spooled.
+    #[must_use]
+    pub const fn is_quarantinable_data_error(&self) -> bool {
+        matches!(self, Self::StoreData(_))
     }
 }

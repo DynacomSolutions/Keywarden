@@ -18,10 +18,12 @@ use keywarden_aws_gate::{
 use keywarden_broker::{
     AgentServer, AgentServerConfig, AwsGateClient, BrokerConfig, BrokerService, DbGateClient,
     GwsGateClient, InMemoryStore, KubePodLabeler, KubePodLineageResolver,
-    LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
-    PostgresConfig, PostgresStore, RevokeSpool, SecretsGateClient, ShadowServer, SignerClient,
-    Store, T3SshCheckClient, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX,
-    DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_LINEAGE_ANNOTATION_PREFIX, DEFAULT_SA_DIR,
+    LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeRequest,
+    NodeResponse, NodeServer, OwnerRevokeRequest, PostgresConfig, PostgresStore, RevokeSpool,
+    SecretsGateClient, ShadowServer, SignerClient, Store, T3SshCheckClient, TokenReviewVerifier,
+    DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_ATTESTATION_CACHE_SECONDS,
+    DEFAULT_LINEAGE_ANNOTATION_PREFIX, DEFAULT_REVOCATION_RETENTION_HOURS,
+    DEFAULT_REVOKE_PER_MINUTE, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
     parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
@@ -109,7 +111,13 @@ impl Role {
 }
 
 fn usage() -> &'static str {
-    "Usage: keywarden <broker|signer|node|db-gate|secrets-gate|gws-gate|aws-gate> | --version | --help"
+    "Usage: keywarden <broker|signer|node|db-gate|secrets-gate|gws-gate|aws-gate|owner-revoke> | --version | --help"
+}
+
+fn owner_revoke_usage() -> &'static str {
+    "Usage: keywarden owner-revoke [--node-socket <path>] --actor <name> \
+     [--grant-id <id>] [--pod <uid>] [--thread-id <id>] [--include-descendants] \
+     [--reason <text>]\n     --node-socket defaults to /run/keywarden-node/node.sock (env: KEYWARDEN_NODE_SOCKET)"
 }
 
 fn db_gate_usage() -> &'static str {
@@ -153,7 +161,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--revoke-per-minute <n>] [--revocation-retention-hours <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     Env fallbacks: KEYWARDEN_DATABASE_URL, KEYWARDEN_REVOKE_PER_MINUTE, KEYWARDEN_REVOCATION_RETENTION_HOURS\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -415,6 +423,8 @@ struct BrokerCli {
     max_grant_minutes: u32,
     max_window_minutes: u32,
     attestation_cache_seconds: i64,
+    revoke_per_minute: usize,
+    revocation_retention_hours: i64,
     require_sa_token: bool,
     sa_audience: Option<String>,
     allowed_namespaces: Vec<String>,
@@ -449,6 +459,24 @@ enum BrokerParse {
 }
 
 fn parse_broker_args<I, S>(args: I, env_pod_uid: Option<String>) -> Result<BrokerParse, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_broker_args_with_env(
+        args,
+        env_pod_uid,
+        env::var("KEYWARDEN_REVOKE_PER_MINUTE").ok(),
+        env::var("KEYWARDEN_REVOCATION_RETENTION_HOURS").ok(),
+    )
+}
+
+fn parse_broker_args_with_env<I, S>(
+    args: I,
+    env_pod_uid: Option<String>,
+    env_revoke_per_minute: Option<String>,
+    env_revocation_retention_hours: Option<String>,
+) -> Result<BrokerParse, String>
 where
     I: Iterator<Item = S>,
     S: AsRef<str>,
@@ -493,6 +521,23 @@ where
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
     let mut attestation_cache_seconds = DEFAULT_ATTESTATION_CACHE_SECONDS;
+    let mut revoke_per_minute = match env_revoke_per_minute.filter(|v| !v.trim().is_empty()) {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid KEYWARDEN_REVOKE_PER_MINUTE '{raw}'"))?,
+        None => DEFAULT_REVOKE_PER_MINUTE,
+    };
+    let mut revocation_retention_hours =
+        match env_revocation_retention_hours.filter(|v| !v.trim().is_empty()) {
+            Some(raw) => raw
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|v| *v >= 1)
+                .ok_or_else(|| format!("invalid KEYWARDEN_REVOCATION_RETENTION_HOURS '{raw}'"))?,
+            None => DEFAULT_REVOCATION_RETENTION_HOURS,
+        };
     let mut require_sa_token = false;
     let mut sa_audience: Option<String> = None;
     let mut allowed_namespaces: Vec<String> = Vec::new();
@@ -608,6 +653,20 @@ where
                     .ok()
                     .filter(|v| *v >= 0)
                     .ok_or_else(|| format!("invalid --attestation-cache-seconds '{raw}'"))?;
+            }
+            "--revoke-per-minute" => {
+                let raw = next_val("--revoke-per-minute")?;
+                revoke_per_minute = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --revoke-per-minute '{raw}'"))?;
+            }
+            "--revocation-retention-hours" => {
+                let raw = next_val("--revocation-retention-hours")?;
+                revocation_retention_hours = raw
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v >= 1)
+                    .ok_or_else(|| format!("invalid --revocation-retention-hours '{raw}'"))?;
             }
             "--static-targets" => {
                 static_targets_path = Some(PathBuf::from(next_val("--static-targets")?));
@@ -765,6 +824,8 @@ where
         max_grant_minutes,
         max_window_minutes,
         attestation_cache_seconds,
+        revoke_per_minute,
+        revocation_retention_hours,
         require_sa_token,
         sa_audience,
         allowed_namespaces,
@@ -859,6 +920,8 @@ where
         max_grant_minutes,
         max_window_minutes,
         attestation_cache_seconds,
+        revoke_per_minute,
+        revocation_retention_hours,
         require_sa_token,
         sa_audience,
         allowed_namespaces,
@@ -933,6 +996,8 @@ where
     broker_cfg.max_grant_minutes = max_grant_minutes;
     broker_cfg.max_window_minutes = max_window_minutes;
     broker_cfg.attestation_cache_seconds = attestation_cache_seconds;
+    broker_cfg.revoke_per_minute = revoke_per_minute;
+    broker_cfg.revocation_retention_hours = revocation_retention_hours;
     broker_cfg.metrics_targets = metrics_targets;
     broker_cfg.access_label_prefix = access_label_prefix;
     if kube_pod_labeler {
@@ -1070,10 +1135,12 @@ where
             }
         });
 
-        // Background stale pod label sweep. Delay the first tick so startup is never slowed down,
-        // and pass shutdown so the sweep stops cleanly between grants.
+        // Background stale pod label sweep and periodic expired revocation pruning. Delay the
+        // first tick so startup is never slowed down, and pass shutdown so the sweep stops cleanly
+        // between grants.
         const LABEL_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
         const LABEL_SWEEP_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+        const REVOCATION_PRUNE_EVERY_TICKS: u64 = 5;
         let sweep_svc = Arc::clone(&service);
         let mut sweep_rx = shutdown_rx.clone();
         let mut sweep_handle = tokio::spawn(async move {
@@ -1082,6 +1149,7 @@ where
                 LABEL_SWEEP_INTERVAL,
             );
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     _ = sweep_rx.changed() => {
@@ -1098,6 +1166,10 @@ where
                             .await;
                         if *sweep_rx.borrow() {
                             break;
+                        }
+                        tick_count = tick_count.wrapping_add(1);
+                        if tick_count % REVOCATION_PRUNE_EVERY_TICKS == 0 {
+                            let _ = sweep_svc.prune_expired_revocations().await;
                         }
                     }
                 }
@@ -1846,6 +1918,159 @@ where
     })
 }
 
+/// Parsed `keywarden owner-revoke` command line.
+#[derive(Debug)]
+struct OwnerRevokeCli {
+    node_socket: PathBuf,
+    request: OwnerRevokeRequest,
+}
+
+#[derive(Debug)]
+enum OwnerRevokeParse {
+    Help,
+    Run(Box<OwnerRevokeCli>),
+}
+
+fn parse_owner_revoke_args<I, S>(
+    args: I,
+    env_node_socket: Option<String>,
+) -> Result<OwnerRevokeParse, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut node_socket = env_node_socket
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_NODE_SOCKET));
+    let mut actor: Option<String> = None;
+    let mut grant_id: Option<String> = None;
+    let mut pod: Option<String> = None;
+    let mut thread_id: Option<String> = None;
+    let mut include_descendants = false;
+    let mut reason: Option<String> = None;
+
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let mut next_val = |flag: &str| -> Result<String, String> {
+            iter.next()
+                .map(|v| v.as_ref().to_owned())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg.as_ref() {
+            "--node-socket" => node_socket = PathBuf::from(next_val("--node-socket")?),
+            "--actor" => actor = Some(next_val("--actor")?),
+            "--grant-id" => grant_id = Some(next_val("--grant-id")?),
+            "--pod" => pod = Some(next_val("--pod")?),
+            "--thread-id" => thread_id = Some(next_val("--thread-id")?),
+            "--include-descendants" => include_descendants = true,
+            "--reason" => reason = Some(next_val("--reason")?),
+            "--help" | "-h" => return Ok(OwnerRevokeParse::Help),
+            other => {
+                return Err(format!(
+                    "unknown owner-revoke flag '{other}'\n{}",
+                    owner_revoke_usage()
+                ))
+            }
+        }
+    }
+
+    let actor = actor
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| "missing --actor".to_owned())?;
+    if grant_id.is_none() && pod.is_none() && thread_id.is_none() {
+        return Err(
+            "owner-revoke requires at least one of --grant-id, --pod, or --thread-id".to_owned(),
+        );
+    }
+
+    Ok(OwnerRevokeParse::Run(Box::new(OwnerRevokeCli {
+        node_socket,
+        request: OwnerRevokeRequest {
+            actor,
+            grant_id,
+            pod,
+            thread_id,
+            include_descendants,
+            reason,
+        },
+    })))
+}
+
+#[cfg(unix)]
+fn send_owner_revoke_over_socket(
+    socket_path: &Path,
+    request: OwnerRevokeRequest,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        format!(
+            "connect to broker node socket '{}': {e}",
+            socket_path.display()
+        )
+    })?;
+    let timeout = Duration::from_secs(10);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let payload = serde_json::to_string(&NodeRequest::OwnerRevoke(request))
+        .map_err(|e| format!("serialise owner_revoke request: {e}"))?;
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write owner_revoke request: {e}"))?;
+
+    let mut reader = BufReader::new(stream.take(1024 * 1024));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read owner_revoke response: {e}"))?;
+    if n == 0 {
+        return Err("broker closed node socket without a response".to_owned());
+    }
+    let resp: NodeResponse =
+        serde_json::from_str(&line).map_err(|e| format!("parse broker response JSON: {e}"))?;
+    match resp {
+        NodeResponse::OwnerRevoke {
+            ok: true,
+            owner_revoke,
+        } => serde_json::to_string_pretty(&owner_revoke)
+            .map_err(|e| format!("format owner_revoke response: {e}")),
+        NodeResponse::Error {
+            code,
+            retryable,
+            error,
+            ..
+        } => Err(format!(
+            "owner_revoke failed ({code}, retryable={retryable}): {error}"
+        )),
+        other => Err(format!("unexpected broker response: {other:?}")),
+    }
+}
+
+#[cfg(not(unix))]
+fn send_owner_revoke_over_socket(
+    _socket_path: &Path,
+    _request: OwnerRevokeRequest,
+) -> Result<String, String> {
+    Err("owner-revoke requires Unix domain sockets".to_owned())
+}
+
+fn run_owner_revoke<I, S>(args: I) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cli = match parse_owner_revoke_args(args, env::var("KEYWARDEN_NODE_SOCKET").ok())? {
+        OwnerRevokeParse::Help => return Ok(owner_revoke_usage().to_owned()),
+        OwnerRevokeParse::Run(cli) => *cli,
+    };
+    send_owner_revoke_over_socket(&cli.node_socket, cli.request)
+}
+
 fn run<I, S>(mut args: I) -> Result<String, String>
 where
     I: Iterator<Item = S>,
@@ -1858,6 +2083,7 @@ where
     match first.as_ref() {
         "--help" | "-h" => Ok(usage().to_owned()),
         "--version" | "-V" => Ok(format!("keywarden {}", env!("CARGO_PKG_VERSION"))),
+        "owner-revoke" => run_owner_revoke(args),
         other => match Role::parse(other) {
             Some(Role::Broker) => run_broker(args),
             Some(Role::Signer) => run_signer(args),
@@ -2861,6 +3087,131 @@ mod tests {
         assert!(run(["keywarden", "aws-gate", "--help"].into_iter())
             .expect("aws-gate help succeeds")
             .contains("--profiles-file"));
+    }
+
+    #[test]
+    fn broker_revocation_flags_and_env_fallbacks_are_parsed() {
+        let base = [
+            "--socket-dir",
+            "/run/kw",
+            "--signer-socket",
+            "/run/signer.sock",
+            "--signer-uid",
+            "1000",
+            "--spool-dir",
+            "/var/spool/kw",
+            "--metrics-addr",
+            "127.0.0.1:9100",
+            "--deployment-id",
+            "dep-1",
+            "--issuer-keys",
+            "/etc/kw/issuer.json",
+            "--node-keys",
+            "/etc/kw/nodes.json",
+            "--in-memory-store",
+        ];
+
+        // Defaults when neither flags nor env vars are set.
+        let BrokerParse::Run(cli) =
+            parse_broker_args_with_env(base.into_iter(), Some("pod-1".to_owned()), None, None)
+                .expect("defaults")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.revoke_per_minute, DEFAULT_REVOKE_PER_MINUTE);
+        assert_eq!(
+            cli.revocation_retention_hours,
+            DEFAULT_REVOCATION_RETENTION_HOURS
+        );
+
+        // Env fallbacks work when flags are omitted.
+        let BrokerParse::Run(cli) = parse_broker_args_with_env(
+            base.into_iter(),
+            Some("pod-1".to_owned()),
+            Some("75".to_owned()),
+            Some("48".to_owned()),
+        )
+        .expect("env fallbacks") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.revoke_per_minute, 75);
+        assert_eq!(cli.revocation_retention_hours, 48);
+
+        // CLI flags override env fallbacks.
+        let mut with_flags = base.to_vec();
+        with_flags.extend([
+            "--revoke-per-minute",
+            "12",
+            "--revocation-retention-hours",
+            "72",
+        ]);
+        let BrokerParse::Run(cli) = parse_broker_args_with_env(
+            with_flags.into_iter(),
+            Some("pod-1".to_owned()),
+            Some("75".to_owned()),
+            Some("48".to_owned()),
+        )
+        .expect("cli overrides env") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.revoke_per_minute, 12);
+        assert_eq!(cli.revocation_retention_hours, 72);
+
+        // Zero retention hours fails closed.
+        let mut bad_ret = base.to_vec();
+        bad_ret.extend(["--revocation-retention-hours", "0"]);
+        assert!(parse_broker_args_with_env(
+            bad_ret.into_iter(),
+            Some("pod-1".to_owned()),
+            None,
+            None
+        )
+        .is_err());
+
+        // Help documents both flags and env vars.
+        let help =
+            run(["keywarden", "broker", "--help"].into_iter()).expect("broker help succeeds");
+        assert!(help.contains("--revoke-per-minute"));
+        assert!(help.contains("--revocation-retention-hours"));
+        assert!(help.contains("KEYWARDEN_REVOKE_PER_MINUTE"));
+        assert!(help.contains("KEYWARDEN_REVOCATION_RETENTION_HOURS"));
+    }
+
+    #[test]
+    fn owner_revoke_cli_parses_flags_and_prints_help() {
+        let help = run(["keywarden", "owner-revoke", "--help"].into_iter())
+            .expect("owner-revoke help succeeds");
+        assert!(help.contains("--actor"));
+        assert!(help.contains("--include-descendants"));
+
+        // Missing actor fails closed.
+        assert!(parse_owner_revoke_args(["--grant-id", "g1"].into_iter(), None).is_err());
+        // Missing selector fails closed.
+        assert!(parse_owner_revoke_args(["--actor", "alice"].into_iter(), None).is_err());
+
+        let OwnerRevokeParse::Run(cli) = parse_owner_revoke_args(
+            [
+                "--node-socket",
+                "/tmp/custom-node.sock",
+                "--actor",
+                "alice",
+                "--thread-id",
+                "thr-1",
+                "--include-descendants",
+                "--reason",
+                "incident",
+            ]
+            .into_iter(),
+            Some("/tmp/env-node.sock".to_owned()),
+        )
+        .expect("parse owner-revoke") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.node_socket, PathBuf::from("/tmp/custom-node.sock"));
+        assert_eq!(cli.request.actor, "alice");
+        assert_eq!(cli.request.thread_id.as_deref(), Some("thr-1"));
+        assert!(cli.request.include_descendants);
+        assert_eq!(cli.request.reason.as_deref(), Some("incident"));
     }
 
     #[test]

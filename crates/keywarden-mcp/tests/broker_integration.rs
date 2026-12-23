@@ -364,12 +364,12 @@ fn unix_socket_client_round_trips_real_broker_status_metrics_and_revoke() {
             ..RevokeRequest::default()
         })
         .expect("revoke specific grant");
-    // Broker RevokeResponse only returns tombstone_id/flushed/spool_depth, so client must not
-    // fabricate revoked_grant_ids or local_revoked=true without explicit broker confirmation.
-    assert!(!rev_one.local_revoked);
+    // Broker RevokeResponse confirms the exact revoked grant IDs, so client reports
+    // local_revoked=true and surfaces the confirmed IDs.
+    assert!(rev_one.local_revoked);
     assert_eq!(rev_one.spool_status, SpoolStatus::Synced);
-    assert!(rev_one.revoked_grant_ids.is_empty());
-    assert!(rev_one.message.contains("did not confirm"));
+    assert_eq!(rev_one.revoked_grant_ids, vec![grant_app.grant_id.clone()]);
+    assert!(rev_one.message.contains("Revoked 1 grant(s)"));
 
     let after_one = client.status(None).expect("status after single revoke");
     assert_eq!(after_one.grants.len(), 1);
@@ -392,7 +392,7 @@ fn unix_socket_client_round_trips_real_broker_status_metrics_and_revoke() {
     assert!(after_access.grants.is_empty());
 
     // 6. Request again and verify grant_id="all" normalizes cleanly to broker revoke-all.
-    let _ = client
+    let re_grant = client
         .request_metrics_scrape(&MetricsScrapeRequest {
             target: "prom-app".to_owned(),
             minutes: Some(5),
@@ -407,8 +407,8 @@ fn unix_socket_client_round_trips_real_broker_status_metrics_and_revoke() {
             ..RevokeRequest::default()
         })
         .expect("revoke all grants");
-    assert!(!rev_all.local_revoked);
-    assert!(rev_all.revoked_grant_ids.is_empty());
+    assert!(rev_all.local_revoked);
+    assert_eq!(rev_all.revoked_grant_ids, vec![re_grant.grant_id]);
     assert_eq!(rev_all.spool_status, SpoolStatus::Synced);
     assert!(client.status(None).expect("final status").grants.is_empty());
 
@@ -512,12 +512,12 @@ fn unix_socket_client_enforces_secondary_sa_token_with_real_broker() {
 
     let revoked = file_client
         .revoke(&RevokeRequest {
-            grant_id: Some(granted.grant_id),
+            grant_id: Some(granted.grant_id.clone()),
             ..RevokeRequest::default()
         })
         .expect("revoke via sa_token_file");
-    assert!(!revoked.local_revoked);
-    assert!(revoked.revoked_grant_ids.is_empty());
+    assert!(revoked.local_revoked);
+    assert_eq!(revoked.revoked_grant_ids, vec![granted.grant_id]);
     assert!(file_client
         .status(None)
         .expect("status after revoke")
@@ -600,21 +600,22 @@ fn mcp_server_and_web_server_operate_end_to_end_against_real_broker() {
     assert_eq!(responses.len(), 4);
     assert_eq!(responses[0]["result"]["isError"], false);
     assert_eq!(responses[1]["result"]["isError"], false);
-    assert_eq!(
-        responses[1]["result"]["structuredContent"]["grants"]
-            .as_array()
-            .expect("grants array")
-            .len(),
-        1
-    );
+    let active_grants = responses[1]["result"]["structuredContent"]["grants"]
+        .as_array()
+        .expect("grants array");
+    assert_eq!(active_grants.len(), 1);
+    let active_grant_id = active_grants[0]["grant_id"]
+        .as_str()
+        .expect("grant_id string")
+        .to_owned();
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(
         responses[2]["result"]["structuredContent"]["local_revoked"],
-        false
+        true
     );
     assert_eq!(
         responses[2]["result"]["structuredContent"]["revoked_grant_ids"],
-        json!([])
+        json!([active_grant_id])
     );
     assert_eq!(responses[3]["result"]["isError"], false);
     assert!(responses[3]["result"]["structuredContent"]["grants"]
@@ -625,7 +626,7 @@ fn mcp_server_and_web_server_operate_end_to_end_against_real_broker() {
     // Part B: WebServer wired to UnixSocketBrokerClient against real BrokerService.
     let web_client =
         Arc::new(UnixSocketBrokerClient::new(harness.socket_path()).with_sa_token("sa-jwt-e2e"));
-    let _ = web_client
+    let web_grant = web_client
         .request_metrics_scrape(&MetricsScrapeRequest {
             target: "prom-db".to_owned(),
             minutes: Some(10),
@@ -679,8 +680,11 @@ fn mcp_server_and_web_server_operate_end_to_end_against_real_broker() {
     );
     assert_eq!(status, 200);
     let revoke_json: Value = serde_json::from_str(&revoke_body).expect("revoke JSON");
-    assert_eq!(revoke_json["card"]["local_revoked"], false);
-    assert_eq!(revoke_json["card"]["revoked_grant_ids"], json!([]));
+    assert_eq!(revoke_json["card"]["local_revoked"], true);
+    assert_eq!(
+        revoke_json["card"]["revoked_grant_ids"],
+        json!([web_grant.grant_id])
+    );
 
     let (status, _, cards_after) = send_http(
         addr,
@@ -767,30 +771,27 @@ fn real_broker_revoke_unknown_and_inherited_grants_never_claims_revoked() {
     assert_eq!(initial.grants[0].issuer, None);
     assert_eq!(initial.grants[0].approver, None);
 
-    // 2. When calling pod owns 0 grants, revoking an unknown grant_id records a tombstone but
-    //    must NEVER report the unknown ID in revoked_grant_ids or claim local_revoked=true.
-    let unknown_rev = client
-        .revoke(&RevokeRequest {
+    // 2. When calling pod owns 0 grants, revoking an unknown grant_id is explicitly rejected
+    //    with InvalidRequest (never writes a silent tombstone or claims revoked).
+    assert!(matches!(
+        client.revoke(&RevokeRequest {
             grant_id: Some("grant-does-not-exist".to_owned()),
             reason: Some("probe unknown grant".to_owned()),
             ..RevokeRequest::default()
-        })
-        .expect("revoke unknown grant returns tombstone response");
-    assert!(!unknown_rev.local_revoked);
-    assert!(unknown_rev.revoked_grant_ids.is_empty());
-    assert!(unknown_rev.message.contains("did not confirm"));
+        }),
+        Err(BrokerError::InvalidRequest(_))
+    ));
 
-    // 3. Revoking the inherited grant from the child pod when child owns 0 grants does NOT revoke
-    //    the parent-owned grant, and client must NOT report it as revoked.
-    let inherited_rev = client
-        .revoke(&RevokeRequest {
+    // 3. Revoking the inherited grant from the child pod when child owns 0 grants is also
+    //    rejected with InvalidRequest and leaves the parent-owned grant active.
+    assert!(matches!(
+        client.revoke(&RevokeRequest {
             grant_id: Some(inherited_grant_id.to_owned()),
             reason: Some("attempt revoke inherited grant".to_owned()),
             ..RevokeRequest::default()
-        })
-        .expect("revoke inherited grant returns tombstone response");
-    assert!(!inherited_rev.local_revoked);
-    assert!(inherited_rev.revoked_grant_ids.is_empty());
+        }),
+        Err(BrokerError::InvalidRequest(_))
+    ));
 
     let after_inherited = client
         .status(None)
