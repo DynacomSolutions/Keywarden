@@ -241,8 +241,13 @@ impl DbGateServer {
                 _ = sweep_ticker.tick(), if !sweep_in_flight => {
                     sweep_in_flight = true;
                     let svc = Arc::clone(&self.service);
+                    let sweep_shutdown = shutdown.clone();
                     sweep_tasks.spawn(async move {
-                        let _ = svc.sweep(None).await;
+                        if let Err(err) = svc.sweep_with_cancel(None, Some(&sweep_shutdown)).await {
+                            eprintln!(
+                                "keywarden-db-gate: warning: periodic role sweep failed: {err}"
+                            );
+                        }
                     });
                 }
                 accept_res = listener.accept() => {

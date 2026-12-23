@@ -780,11 +780,7 @@ async fn postgres_backend_live_query_limits_and_cancellation_when_env_configured
     let dsn = match std::env::var("KEYWARDEN_TEST_DATABASE_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("DATABASE_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        }) {
+    {
         Some(url) => url,
         None => return,
     };
@@ -908,7 +904,68 @@ async fn postgres_backend_live_query_limits_and_cancellation_when_env_configured
     assert!(byte_trunc.truncated);
     assert!(byte_trunc.row_count >= 1 && byte_trunc.row_count <= 3);
 
-    // 5. Outer timeout triggers query cancellation (F-13).
+    // 5. H2 regression: caller column named `_kw_q` must not collide with internal alias or panic.
+    let alias_res = backend
+        .query(
+            &role,
+            password,
+            &tenant,
+            "SELECT NULL::pg_catalog.pg_class AS _kw_q",
+            10,
+            4096,
+        )
+        .await
+        .expect("_kw_q alias query must succeed without panicking");
+    assert_eq!(alias_res.columns, vec!["_kw_q"]);
+    assert_eq!(alias_res.row_count, 1);
+    assert!(!alias_res.truncated);
+    assert_eq!(alias_res.rows[0]["_kw_q"], serde_json::Value::Null);
+
+    // 6. L6 regression: parameterized SQL ($1) must be rejected before wrapping.
+    let param_err = backend
+        .query(&role, password, &tenant, "SELECT $1::bigint", 10, 4096)
+        .await
+        .expect_err("parameterized SQL must be rejected");
+    assert!(matches!(param_err, DbGateError::SqlRejected(_)));
+
+    // 7. H3 regression: oversized PostgreSQL error payload must be bounded and never OOM.
+    let huge_err = backend
+        .query(
+            &role,
+            password,
+            &tenant,
+            "SELECT repeat('x', 5000000)::int",
+            10,
+            4096,
+        )
+        .await
+        .expect_err("oversized error message must fail cleanly");
+    assert!(
+        huge_err.to_string().len() <= 1024,
+        "error message must remain bounded, got {} bytes",
+        huge_err.to_string().len()
+    );
+
+    // 8. M4 regression: VALID UNTIL 'infinity' must not panic list_roles.
+    let inf_role = role_name("fffffffffe", &tenant).expect("valid infinity role name");
+    admin
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS \"{inf_role}\"; \
+             CREATE ROLE \"{inf_role}\" WITH LOGIN VALID UNTIL 'infinity';"
+        ))
+        .await
+        .expect("create infinity role");
+    let listed_with_inf = backend
+        .list_roles()
+        .await
+        .expect("list_roles must handle VALID UNTIL 'infinity'");
+    assert_eq!(listed_with_inf.get(&inf_role), Some(&None));
+    backend
+        .drop_role(&inf_role)
+        .await
+        .expect("drop infinity role");
+
+    // 9. Outer timeout triggers query cancellation (F-13) and leaves no lingering backend.
     let mut fast_timeout_cfg = PgDbConfig::without_tls(dsn, ro_addr);
     fast_timeout_cfg.query_timeout = std::time::Duration::from_millis(250);
     fast_timeout_cfg.statement_timeout = std::time::Duration::from_secs(10);
@@ -924,7 +981,29 @@ async fn postgres_backend_live_query_limits_and_cancellation_when_env_configured
         "timed-out query must return promptly after cancellation"
     );
 
-    // 6. Drop ephemeral role and clean up fixture table.
+    // Verify no lingering active query backend remains in pg_stat_activity.
+    let activity_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let active_count: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE usename = $1 AND state = 'active'",
+                &[&role],
+            )
+            .await
+            .expect("query pg_stat_activity")
+            .get(0);
+        if active_count == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < activity_deadline,
+            "lingering active backend for {role} in pg_stat_activity after cancellation"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // 10. Drop ephemeral role and clean up fixture table.
     backend.drop_role(&role).await.expect("drop role");
     let after_drop = backend.list_roles().await.expect("list roles after drop");
     assert!(!after_drop.contains_key(&role));
@@ -933,4 +1012,107 @@ async fn postgres_backend_live_query_limits_and_cancellation_when_env_configured
         .batch_execute("DROP TABLE IF EXISTS kw_db_gate_test")
         .await
         .expect("cleanup fixture table");
+}
+
+#[tokio::test]
+async fn sweep_continues_past_drop_failure_and_honours_shutdown() {
+    #[derive(Debug)]
+    struct FailOneDropBackend {
+        inner: InMemoryDbBackend,
+        fail_role: String,
+    }
+
+    #[async_trait::async_trait]
+    impl DbBackend for FailOneDropBackend {
+        async fn mint(
+            &self,
+            role: &str,
+            group: &str,
+            password: &str,
+            not_after: OffsetDateTime,
+        ) -> Result<(), DbGateError> {
+            self.inner.mint(role, group, password, not_after).await
+        }
+
+        async fn query(
+            &self,
+            role: &str,
+            password: &str,
+            tenant: &str,
+            sql: &str,
+            max_rows: usize,
+            max_bytes: usize,
+        ) -> Result<keywarden_db_gate::DbQueryResult, DbGateError> {
+            self.inner
+                .query(role, password, tenant, sql, max_rows, max_bytes)
+                .await
+        }
+
+        async fn list_roles(
+            &self,
+        ) -> Result<std::collections::BTreeMap<String, Option<OffsetDateTime>>, DbGateError>
+        {
+            self.inner.list_roles().await
+        }
+
+        async fn drop_role(&self, role: &str) -> Result<(), DbGateError> {
+            if role == self.fail_role {
+                return Err(DbGateError::Backend("role owns objects".to_owned()));
+            }
+            self.inner.drop_role(role).await
+        }
+
+        async fn ping(&self) -> Result<(), DbGateError> {
+            self.inner.ping().await
+        }
+    }
+
+    let now = OffsetDateTime::from_unix_timestamp(1_760_000_000).unwrap();
+    let (_clock_cell, clock) = test_clock(now);
+
+    let inner = InMemoryDbBackend::new();
+    inner.seed_role(
+        "agro_0000000001_orders",
+        "agent_ro_orders",
+        "pw1",
+        Some(now - Duration::minutes(10)),
+    );
+    inner.seed_role(
+        "agro_0000000002_orders",
+        "agent_ro_orders",
+        "pw2",
+        Some(now - Duration::minutes(10)),
+    );
+
+    let backend = Arc::new(FailOneDropBackend {
+        inner,
+        fail_role: "agro_0000000001_orders".to_owned(),
+    });
+    let svc = DbGateService::with_clock(
+        DbGateConfig::new(allowed_tenants(&["orders"])),
+        GateKey::new(b"m2-test-key".to_vec()).unwrap(),
+        Arc::clone(&backend) as Arc<dyn DbBackend>,
+        clock,
+    )
+    .unwrap();
+
+    // Even though agro_0000000001_orders fails to drop, agro_0000000002_orders must still be dropped.
+    let res = svc
+        .sweep(None)
+        .await
+        .expect("sweep must continue past drop failure");
+    assert_eq!(res.dropped, vec!["agro_0000000002_orders"]);
+    let snap = svc.metrics_snapshot();
+    assert_eq!(snap.sweep_runs_total, 1);
+    assert_eq!(snap.sweep_roles_dropped_total, 1);
+    assert_eq!(snap.sweep_errors_total, 1);
+
+    // Shutdown signal stops sweep before attempting drops.
+    let (_tx, rx) = watch::channel(true);
+    let res2 = svc
+        .sweep_with_cancel(None, Some(&rx))
+        .await
+        .expect("cancelled sweep returns ok");
+    assert!(res2.dropped.is_empty());
+    assert_eq!(svc.metrics_snapshot().sweep_errors_total, 1);
 }

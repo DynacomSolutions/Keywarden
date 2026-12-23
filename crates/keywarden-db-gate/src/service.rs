@@ -1,12 +1,13 @@
 //! Core `DbGateService` coordinating validation, HMAC derivation, and backend calls.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::watch;
 
 use crate::backend::{DbBackend, DbQueryResult};
 use crate::error::DbGateError;
@@ -120,6 +121,7 @@ pub struct DbGateService {
     backend: Arc<dyn DbBackend>,
     clock: ClockFn,
     metrics: DbGateMetrics,
+    recent_mints: Mutex<BTreeMap<String, OffsetDateTime>>,
 }
 
 impl fmt::Debug for DbGateService {
@@ -171,6 +173,7 @@ impl DbGateService {
             backend,
             clock,
             metrics: DbGateMetrics::default(),
+            recent_mints: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -231,6 +234,12 @@ impl DbGateService {
         self.backend
             .mint(&role, &group, password.as_str(), not_after)
             .await?;
+
+        if let Ok(mut recent) = self.recent_mints.lock() {
+            let cutoff = now - self.config.sweep_grace;
+            recent.retain(|_, exp| *exp >= cutoff);
+            recent.insert(role.clone(), not_after);
+        }
 
         Ok(MintResponse {
             role,
@@ -300,56 +309,97 @@ impl DbGateService {
         &self,
         active_pod_hashes: Option<&BTreeSet<String>>,
     ) -> Result<SweepResponse, DbGateError> {
+        self.sweep_with_cancel(active_pod_hashes, None).await
+    }
+
+    /// Sweeps stale `agro_*` roles, checking `shutdown` between drops so server
+    /// drain does not stall on long role lists.
+    ///
+    /// Continues past individual `drop_role` failures, incrementing
+    /// `sweep_roles_dropped_total` per dropped role and `sweep_errors_total`
+    /// per failed drop (or on `list_roles` failure).
+    pub async fn sweep_with_cancel(
+        &self,
+        active_pod_hashes: Option<&BTreeSet<String>>,
+        shutdown: Option<&watch::Receiver<bool>>,
+    ) -> Result<SweepResponse, DbGateError> {
         self.metrics
             .sweep_runs_total
             .fetch_add(1, Ordering::Relaxed);
 
-        let res = self.sweep_inner(active_pod_hashes).await;
-        match &res {
-            Ok(resp) => {
-                self.metrics
-                    .sweep_roles_dropped_total
-                    .fetch_add(resp.dropped.len() as u64, Ordering::Relaxed);
+        if let Some(active) = active_pod_hashes {
+            for pod_hash in active {
+                if let Err(err) = validate_pod_hash(pod_hash) {
+                    self.metrics
+                        .sweep_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
             }
-            Err(_) => {
+        }
+
+        let roles = match self.backend.list_roles().await {
+            Ok(roles) => roles,
+            Err(err) => {
                 self.metrics
                     .sweep_errors_total
                     .fetch_add(1, Ordering::Relaxed);
+                return Err(err);
             }
-        }
-        res
-    }
-
-    async fn sweep_inner(
-        &self,
-        active_pod_hashes: Option<&BTreeSet<String>>,
-    ) -> Result<SweepResponse, DbGateError> {
-        if let Some(active) = active_pod_hashes {
-            for pod_hash in active {
-                validate_pod_hash(pod_hash)?;
-            }
-        }
-
-        let now = (self.clock)();
-        let expired_cutoff = now - self.config.sweep_grace;
-        let roles = self.backend.list_roles().await?;
+        };
 
         let mut dropped = Vec::new();
         for (role, valid_until) in roles {
+            if shutdown.is_some_and(|rx| *rx.borrow()) {
+                break;
+            }
             let Some((pod_hash, _tenant)) = parse_role_name(&role) else {
                 continue;
             };
 
+            let now = (self.clock)();
+            let expired_cutoff = now - self.config.sweep_grace;
             let expired_past_grace = valid_until.is_some_and(|exp| exp < expired_cutoff);
             let pod_inactive = active_pod_hashes.is_some_and(|active| !active.contains(pod_hash));
 
-            if expired_past_grace || pod_inactive {
-                self.backend.drop_role(&role).await?;
-                dropped.push(role);
+            if !(expired_past_grace || pod_inactive) {
+                continue;
+            }
+
+            // Re-check recent in-process mints right before dropping so a concurrent
+            // mint that refreshed `VALID UNTIL` is not raced and dropped.
+            if !pod_inactive && self.was_recently_minted_active(&role, expired_cutoff) {
+                continue;
+            }
+
+            match self.backend.drop_role(&role).await {
+                Ok(()) => {
+                    self.metrics
+                        .sweep_roles_dropped_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    dropped.push(role);
+                }
+                Err(err) => {
+                    self.metrics
+                        .sweep_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "keywarden-db-gate: warning: failed to drop expired role '{role}': {err}"
+                    );
+                }
             }
         }
 
         Ok(SweepResponse { dropped })
+    }
+
+    fn was_recently_minted_active(&self, role: &str, expired_cutoff: OffsetDateTime) -> bool {
+        let Ok(recent) = self.recent_mints.lock() else {
+            return false;
+        };
+        recent
+            .get(role)
+            .is_some_and(|not_after| *not_after >= expired_cutoff)
     }
 
     fn check_allowed_tenant(&self, tenant: &str) -> Result<(), DbGateError> {

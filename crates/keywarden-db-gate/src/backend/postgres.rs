@@ -3,18 +3,26 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::{pin_mut, TryStreamExt};
 use keywarden_token::format_utc_rfc3339;
 use rustls::RootCertStore;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{CancelToken, Client, Config as PgConfig, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -27,8 +35,14 @@ use crate::sql_guard::strip_trailing_semicolon;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded timeout for query cancellation and rollback cleanup.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
-/// Maximum number of rows fetched per server-side portal round-trip.
-const PORTAL_FETCH_BATCH: i32 = 64;
+/// Upper bound on rows requested in a single portal batch when rows are small.
+const MAX_PORTAL_FETCH_BATCH: usize = 16;
+/// Maximum byte length of PostgreSQL error detail surfaced to callers.
+const MAX_ERROR_DETAIL_BYTES: usize = 512;
+/// Fixed framing overhead allowance for read-only PostgreSQL wire reads (256 KiB).
+const WIRE_OVERHEAD_BYTES: usize = 256 * 1024;
+
+static QUERY_ALIAS_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Default outer timeout for mint, list, drop, and ping operations.
 pub const DEFAULT_MINT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default outer timeout for read-only query operations.
@@ -220,6 +234,57 @@ impl PgDbBackend {
         Ok(client)
     }
 
+    async fn dial_ro_bounded(
+        &self,
+        pg_cfg: &PgConfig,
+        max_read_bytes: usize,
+    ) -> Result<Client, DbGateError> {
+        let connect_err = |e: tokio_postgres::Error| classify_pg_error(e, "postgres connect");
+        let timeout_err =
+            || DbGateError::BackendUnavailable("postgres connect timed out".to_owned());
+
+        let tcp = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TcpStream::connect((self.ro_host.as_str(), self.ro_port)),
+        )
+        .await
+        .map_err(|_| timeout_err())?
+        .map_err(|e| DbGateError::BackendUnavailable(format!("postgres tcp connect: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+        let bounded = BoundedPgStream::new(tcp, max_read_bytes);
+
+        let client = if let Some(ref tls) = self.tls_connector {
+            let mut make_tls = tls.clone();
+            let tls_connect = MakeTlsConnect::<BoundedPgStream<TcpStream>>::make_tls_connect(
+                &mut make_tls,
+                &self.ro_host,
+            )
+            .map_err(|e| DbGateError::Config(format!("tls connect config: {e}")))?;
+            let (client, connection) = tokio::time::timeout(
+                CONNECT_TIMEOUT * 2,
+                pg_cfg.connect_raw(bounded, tls_connect),
+            )
+            .await
+            .map_err(|_| timeout_err())?
+            .map_err(connect_err)?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+        } else {
+            let (client, connection) =
+                tokio::time::timeout(CONNECT_TIMEOUT * 2, pg_cfg.connect_raw(bounded, NoTls))
+                    .await
+                    .map_err(|_| timeout_err())?
+                    .map_err(connect_err)?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+        };
+        Ok(client)
+    }
+
     async fn cancel_query(&self, cancel_token: CancelToken) {
         if let Some(ref tls) = self.tls_connector {
             let _ =
@@ -332,11 +397,15 @@ impl DbBackend for PgDbBackend {
 
         let ro_cfg = self.build_ro_pg_config(role, password, tenant);
         let stmt_timeout_ms = self.cfg.statement_timeout.as_millis();
+        let max_wire_bytes = max_bytes
+            .saturating_mul(2)
+            .saturating_add(max_rows.saturating_mul(128))
+            .saturating_add(WIRE_OVERHEAD_BYTES);
         let cancel_slot: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
         let cancel_slot_inner = Arc::clone(&cancel_slot);
 
         let outcome = tokio::time::timeout(self.cfg.query_timeout, async move {
-            let mut client = self.dial_raw(&ro_cfg).await?;
+            let mut client = self.dial_ro_bounded(&ro_cfg, max_wire_bytes).await?;
             let cancel_token = client.cancel_token();
             *cancel_slot_inner.lock().await = Some(cancel_token.clone());
 
@@ -348,35 +417,47 @@ impl DbBackend for PgDbBackend {
                 .map_err(|e| classify_pg_error(e, "start read-only transaction"))?;
 
             tx.batch_execute(&format!(
-                "SET LOCAL statement_timeout = '{stmt_timeout_ms}ms';"
+                "SET LOCAL statement_timeout = '{stmt_timeout_ms}ms'; SET LOCAL TimeZone = 'UTC';"
             ))
             .await
-            .map_err(|e| classify_pg_error(e, "set statement_timeout"))?;
+            .map_err(|e| classify_pg_error(e, "set read-only transaction options"))?;
 
             // Prepare the caller's statement first so syntax/permission errors
-            // reference it directly and we preserve exact column names even on
-            // empty or truncated results.
+            // reference it directly, we reject caller bind parameters ($1, ...),
+            // and we preserve exact column names even on empty or truncated results.
             let orig_stmt = tx
                 .prepare(inner_sql)
                 .await
                 .map_err(|e| classify_pg_error(e, "prepare query"))?;
+            if !orig_stmt.params().is_empty() {
+                return Err(DbGateError::SqlRejected(
+                    "parameterized SQL statements are not allowed".to_owned(),
+                ));
+            }
             let columns: Vec<String> = orig_stmt
                 .columns()
                 .iter()
                 .map(|c| c.name().to_owned())
                 .collect();
 
+            // Generate per-query internal aliases that cannot collide with caller
+            // column names (e.g. `SELECT NULL::pg_catalog.pg_class AS _kw_q`).
+            let suffix = generate_query_alias_suffix(&columns);
+            let q_alias = format!("_kw_q_{suffix}");
+            let j_alias = format!("_kw_j_{suffix}");
+            let s_alias = format!("_kw_s_{suffix}");
+
             // Enforce row-size and row-count caps on the server via a portal so
             // oversized rows (e.g. `SELECT repeat('x', 500000000)`) are never
             // transferred over the wire into keywarden-db-gate memory.
             let wrapped_sql = format!(
-                "SELECT octet_length(_kw_j)::bigint AS _kw_len, \
-                        CASE WHEN octet_length(_kw_j)::bigint <= $1 THEN _kw_j ELSE NULL END AS _kw_row \
+                "SELECT octet_length({j_alias})::bigint AS _kw_len, \
+                        CASE WHEN octet_length({j_alias})::bigint <= $1 THEN {j_alias} ELSE NULL END AS _kw_row \
                  FROM ( \
-                     SELECT row_to_json(_kw_q)::text AS _kw_j \
-                     FROM (\n{inner_sql}\n) AS _kw_q \
+                     SELECT row_to_json({q_alias})::text AS {j_alias} \
+                     FROM (\n{inner_sql}\n) AS {q_alias} \
                      LIMIT $2 \
-                 ) AS _kw_s"
+                 ) AS {s_alias}"
             );
             let wrapped_stmt = tx
                 .prepare(&wrapped_sql)
@@ -397,24 +478,48 @@ impl DbBackend for PgDbBackend {
 
             loop {
                 let remaining_plus_one = max_rows.saturating_sub(rows.len()).saturating_add(1);
-                let batch_limit = i32::try_from(remaining_plus_one)
-                    .unwrap_or(i32::MAX)
-                    .min(PORTAL_FETCH_BATCH);
-                let batch = tx
-                    .query_portal(&portal, batch_limit)
+                // Start with a single-row probe so large rows never amplify memory
+                // across a multi-row batch; scale up only when rows are small.
+                let byte_aware_batch = if rows.is_empty() {
+                    1
+                } else {
+                    let avg_row_bytes = (total_bytes / rows.len()).max(1);
+                    let remaining_bytes = max_bytes.saturating_sub(total_bytes);
+                    (remaining_bytes / avg_row_bytes).clamp(1, MAX_PORTAL_FETCH_BATCH)
+                };
+                let batch_limit = i32::try_from(remaining_plus_one.min(byte_aware_batch))
+                    .unwrap_or(1)
+                    .max(1);
+
+                let stream = tx
+                    .query_portal_raw(&portal, batch_limit)
                     .await
                     .map_err(|e| classify_pg_error(e, "read query row"))?;
-                if batch.is_empty() {
-                    break;
-                }
-                for row in batch {
+                pin_mut!(stream);
+
+                let mut fetched_in_batch = 0usize;
+                while let Some(row) = stream
+                    .try_next()
+                    .await
+                    .map_err(|e| classify_pg_error(e, "read query row"))?
+                {
+                    fetched_in_batch += 1;
                     if rows.len() >= max_rows {
                         truncated = true;
                         break;
                     }
-                    let encoded_len_i64: i64 = row.get(0);
+                    let encoded_len_opt: Option<i64> = row
+                        .try_get(0)
+                        .map_err(|e| classify_pg_error(e, "decode row byte length"))?;
+                    let Some(encoded_len_i64) = encoded_len_opt else {
+                        return Err(DbGateError::Backend(
+                            "postgres returned NULL row byte length".to_owned(),
+                        ));
+                    };
                     let encoded_len = usize::try_from(encoded_len_i64).unwrap_or(usize::MAX);
-                    let raw_json: Option<String> = row.get(1);
+                    let raw_json: Option<String> = row
+                        .try_get(1)
+                        .map_err(|e| classify_pg_error(e, "decode row json"))?;
                     let Some(raw_json) = raw_json else {
                         truncated = true;
                         break;
@@ -428,7 +533,7 @@ impl DbBackend for PgDbBackend {
                     total_bytes = total_bytes.saturating_add(encoded_len);
                     rows.push(json_row);
                 }
-                if truncated {
+                if truncated || fetched_in_batch == 0 {
                     break;
                 }
             }
@@ -457,7 +562,13 @@ impl DbBackend for PgDbBackend {
         .await;
 
         match outcome {
-            Ok(res) => res,
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(err)) => {
+                if let Some(token) = cancel_slot.lock().await.take() {
+                    self.cancel_query(token).await;
+                }
+                Err(err)
+            }
             Err(_) => {
                 if let Some(token) = cancel_slot.lock().await.take() {
                     self.cancel_query(token).await;
@@ -474,7 +585,9 @@ impl DbBackend for PgDbBackend {
             let client = self.get_minter_client().await?;
             let rows = client
                 .query(
-                    "SELECT rolname, rolvaliduntil FROM pg_roles \
+                    "SELECT rolname, \
+                            CASE WHEN isfinite(rolvaliduntil) THEN rolvaliduntil ELSE NULL END \
+                     FROM pg_roles \
                      WHERE rolname LIKE 'agro\\_%' ESCAPE '\\' \
                      ORDER BY rolname ASC",
                     &[],
@@ -483,8 +596,12 @@ impl DbBackend for PgDbBackend {
                 .map_err(|e| classify_pg_error(e, "list roles"))?;
             let mut out = BTreeMap::new();
             for row in rows {
-                let name: String = row.get(0);
-                let valid_until: Option<OffsetDateTime> = row.get(1);
+                let name: String = row
+                    .try_get(0)
+                    .map_err(|e| classify_pg_error(e, "decode rolname"))?;
+                let valid_until: Option<OffsetDateTime> = row
+                    .try_get(1)
+                    .map_err(|e| classify_pg_error(e, "decode rolvaliduntil"))?;
                 out.insert(name, valid_until);
             }
             Ok::<_, DbGateError>(out)
@@ -637,7 +754,7 @@ fn classify_pg_error(err: tokio_postgres::Error, context: &str) -> DbGateError {
         );
         let detail = err
             .as_db_error()
-            .map(|db| db.message().to_owned())
+            .map(|db| truncate_utf8(db.message(), MAX_ERROR_DETAIL_BYTES))
             .unwrap_or_else(|| "database error".to_owned());
         if transient {
             return DbGateError::BackendUnavailable(format!(
@@ -651,6 +768,101 @@ fn classify_pg_error(err: tokio_postgres::Error, context: &str) -> DbGateError {
         ));
     }
     DbGateError::BackendUnavailable(format!("{context}: postgres transport error"))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn generate_query_alias_suffix(columns: &[String]) -> String {
+    loop {
+        let seq = QUERY_ALIAS_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let q = format!("_kw_q_{hex}");
+        let j = format!("_kw_j_{hex}");
+        let s = format!("_kw_s_{hex}");
+        if !columns.iter().any(|c| c == &q || c == &j || c == &s) {
+            return hex;
+        }
+    }
+}
+
+struct BoundedPgStream<S> {
+    inner: S,
+    bytes_read: usize,
+    max_read_bytes: usize,
+}
+
+impl<S> BoundedPgStream<S> {
+    fn new(inner: S, max_read_bytes: usize) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_read_bytes,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for BoundedPgStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let n = buf.filled().len().saturating_sub(before);
+                self.bytes_read = self.bytes_read.saturating_add(n);
+                if self.bytes_read > self.max_read_bytes {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "postgres response exceeded wire byte limit",
+                    )));
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for BoundedPgStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 fn build_rustls_connector(ca_cert_path: &PathBuf) -> Result<MakeRustlsConnect, DbGateError> {
