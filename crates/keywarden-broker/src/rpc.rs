@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use keywarden_token::accept::{
+    classify_unix_accept_error, AcceptBackoff, AcceptErrorClass, FATAL_DRAIN_GRACE,
+};
 use keywarden_token::t3_ssh::{SignedT3SshEvidence, MAX_EVIDENCE_BYTES};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -300,6 +303,8 @@ pub struct AgentServer {
     service: Arc<BrokerService>,
     resolver: Arc<dyn PeerIdentityResolver>,
     ready: Arc<AtomicBool>,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>)>,
+    fatal_drain_grace: Duration,
 }
 
 impl std::fmt::Debug for AgentServer {
@@ -346,7 +351,29 @@ impl AgentServer {
             service,
             resolver,
             ready,
+            fatal_shutdown: None,
+            fatal_drain_grace: FATAL_DRAIN_GRACE,
         })
+    }
+
+    /// Configures a shared shutdown sender and fatal-shutdown flag notified
+    /// immediately upon a fatal listener `accept()` error (before draining open
+    /// connections) so sibling listeners also apply a bounded drain grace.
+    #[must_use]
+    pub fn with_fatal_shutdown(
+        mut self,
+        shutdown_tx: watch::Sender<bool>,
+        fatal_flag: Arc<AtomicBool>,
+    ) -> Self {
+        self.fatal_shutdown = Some((shutdown_tx, fatal_flag));
+        self
+    }
+
+    /// Overrides the bounded drain grace period used after a fatal `accept()` error.
+    #[must_use]
+    pub fn with_fatal_drain_grace(mut self, grace: Duration) -> Self {
+        self.fatal_drain_grace = grace;
+        self
     }
 
     /// Returns the per-pod socket path (`keywarden-<pod-uid>.sock`).
@@ -434,12 +461,30 @@ impl AgentServer {
     pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
         let pod_limiter = PodConnLimiter::new(MAX_CONNS_PER_POD);
+        let ready_for_shutdown = Arc::clone(&self.ready);
+        let ready_for_fatal = Arc::clone(&self.ready);
+        let fatal_flag = self
+            .fatal_shutdown
+            .as_ref()
+            .map(|(_, flag)| Arc::clone(flag));
+        let fatal_shutdown = self.fatal_shutdown;
         let result = serve_connections(
             self.listener,
             shutdown,
             true,
             "agent",
-            || self.ready.store(false, Ordering::Release),
+            fatal_flag,
+            self.fatal_drain_grace,
+            || ready_for_shutdown.store(false, Ordering::Release),
+            move || {
+                if let Some((tx, flag)) = fatal_shutdown {
+                    flag.store(true, Ordering::Release);
+                    ready_for_fatal.store(false, Ordering::Release);
+                    let _ = tx.send(true);
+                } else {
+                    ready_for_fatal.store(false, Ordering::Release);
+                }
+            },
             |stream, tasks| {
                 Self::dispatch(
                     stream,
@@ -603,6 +648,8 @@ pub struct NodeServer {
     allowed_uid: u32,
     service: Arc<BrokerService>,
     cancellation_only: bool,
+    fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
+    fatal_drain_grace: Duration,
 }
 
 impl std::fmt::Debug for NodeServer {
@@ -726,7 +773,30 @@ impl NodeServer {
             allowed_uid,
             service,
             cancellation_only,
+            fatal_shutdown: None,
+            fatal_drain_grace: FATAL_DRAIN_GRACE,
         })
+    }
+
+    /// Configures a shared shutdown sender, readiness flag, and fatal-shutdown
+    /// flag updated immediately upon a fatal listener `accept()` error (before
+    /// draining open connections) so sibling listeners also apply a bounded drain.
+    #[must_use]
+    pub fn with_fatal_shutdown(
+        mut self,
+        shutdown_tx: watch::Sender<bool>,
+        ready: Arc<AtomicBool>,
+        fatal_flag: Arc<AtomicBool>,
+    ) -> Self {
+        self.fatal_shutdown = Some((shutdown_tx, ready, fatal_flag));
+        self
+    }
+
+    /// Overrides the bounded drain grace period used after a fatal `accept()` error.
+    #[must_use]
+    pub fn with_fatal_drain_grace(mut self, grace: Duration) -> Self {
+        self.fatal_drain_grace = grace;
+        self
     }
 
     /// Returns the bound node socket path.
@@ -738,12 +808,30 @@ impl NodeServer {
     /// Serves RPCs through shutdown. The cancellation endpoint also drains its accept queue.
     pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+        let fatal_flag = self
+            .fatal_shutdown
+            .as_ref()
+            .map(|(_, _, flag)| Arc::clone(flag));
+        let fatal_shutdown = self.fatal_shutdown;
         let result = serve_connections(
             self.listener,
             shutdown,
             self.cancellation_only,
-            "node",
+            if self.cancellation_only {
+                "cancellation"
+            } else {
+                "node"
+            },
+            fatal_flag,
+            self.fatal_drain_grace,
             || {},
+            move || {
+                if let Some((tx, ready, flag)) = fatal_shutdown {
+                    flag.store(true, Ordering::Release);
+                    ready.store(false, Ordering::Release);
+                    let _ = tx.send(true);
+                }
+            },
             |stream, tasks| {
                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                     tasks.spawn(async move {
@@ -784,53 +872,140 @@ impl NodeServer {
     }
 }
 
+async fn drain_tasks_bounded(tasks: &mut JoinSet<()>, grace: Option<Duration>) {
+    match grace {
+        None => while tasks.join_next().await.is_some() {},
+        Some(deadline) => {
+            let _ = tokio::time::timeout(deadline, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if !tasks.is_empty() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
+        }
+    }
+}
+
+async fn run_accept_loop<S, F, Fut>(
+    mut accept: F,
+    shutdown: &mut watch::Receiver<bool>,
+    tasks: &mut JoinSet<()>,
+    backoff: &mut AcceptBackoff,
+    name: &str,
+    on_fatal: impl FnOnce(),
+    mut dispatch: impl FnMut(S, &mut JoinSet<()>),
+) -> Result<(), BrokerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<S>>,
+{
+    let mut on_fatal = Some(on_fatal);
+    loop {
+        if *shutdown.borrow_and_update() {
+            return Ok(());
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = accept() => match accepted {
+                Ok(stream) => {
+                    backoff.reset();
+                    dispatch(stream, tasks);
+                }
+                Err(e) => match classify_unix_accept_error(&e) {
+                    AcceptErrorClass::Transient => {
+                        let delay = backoff.next_delay();
+                        eprintln!(
+                            "keywarden-broker: warning: {name} transient accept error ({e}); backing off {}ms",
+                            delay.as_millis()
+                        );
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return Ok(());
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    AcceptErrorClass::Fatal => {
+                        eprintln!("keywarden-broker: error: {name} fatal accept error: {e}");
+                        if let Some(notify) = on_fatal.take() {
+                            notify();
+                        }
+                        return Err(BrokerError::Io(format!("{name} accept error: {e}")));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_connections(
     listener: UnixListener,
     mut shutdown: watch::Receiver<bool>,
     drain_queue: bool,
     name: &str,
+    fatal_flag: Option<Arc<AtomicBool>>,
+    fatal_drain_grace: Duration,
     on_shutdown: impl FnOnce(),
+    on_fatal: impl FnOnce(),
     mut dispatch: impl FnMut(UnixStream, &mut JoinSet<()>),
 ) -> Result<(), BrokerError> {
     let mut tasks = JoinSet::new();
-    let result = loop {
-        if *shutdown.borrow_and_update() {
-            break Ok(());
-        }
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break Ok(());
-                }
-            }
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => dispatch(stream, &mut tasks),
-                Err(e) => break Err(BrokerError::Io(format!("{name} accept error: {e}"))),
-            }
-        }
-    };
+    let mut backoff = AcceptBackoff::new();
+    let result = run_accept_loop(
+        || async { listener.accept().await.map(|(stream, _)| stream) },
+        &mut shutdown,
+        &mut tasks,
+        &mut backoff,
+        name,
+        on_fatal,
+        &mut dispatch,
+    )
+    .await;
     on_shutdown();
-    if drain_queue && result.is_ok() {
+    let is_fatal_shutdown = result.is_err()
+        || fatal_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+    if drain_queue && !is_fatal_shutdown {
         // A client can resolve the old stable link just before handover. Let that
         // connection reach accept, with a quiet period and a hard shutdown cap.
         let hard_deadline = tokio::time::Instant::now() + SHUTDOWN_ACCEPT_MAX;
         let mut quiet_deadline = tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD;
+        backoff.reset();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(quiet_deadline) => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
+                        backoff.reset();
                         dispatch(stream, &mut tasks);
                         quiet_deadline = (tokio::time::Instant::now() + SHUTDOWN_QUIET_PERIOD)
                             .min(hard_deadline);
                     }
-                    Err(_) => break,
+                    Err(e) => match classify_unix_accept_error(&e) {
+                        AcceptErrorClass::Transient => {
+                            let delay = backoff.next_delay();
+                            let wake = (tokio::time::Instant::now() + delay).min(quiet_deadline);
+                            tokio::time::sleep_until(wake).await;
+                        }
+                        AcceptErrorClass::Fatal => break,
+                    }
                 }
             }
         }
         // The quiet timer can win while connections wait in the accept queue.
+        backoff.reset();
         while tokio::time::Instant::now() < hard_deadline {
             let queued = std::future::poll_fn(|cx| match listener.poll_accept(cx) {
                 std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
@@ -838,14 +1013,30 @@ async fn serve_connections(
             })
             .await;
             match queued {
-                Some(Ok((stream, _))) => dispatch(stream, &mut tasks),
-                Some(Err(_)) | None => break,
+                Some(Ok((stream, _))) => {
+                    backoff.reset();
+                    dispatch(stream, &mut tasks);
+                }
+                Some(Err(e)) => match classify_unix_accept_error(&e) {
+                    AcceptErrorClass::Transient => {
+                        let delay = backoff.next_delay();
+                        let wake = (tokio::time::Instant::now() + delay).min(hard_deadline);
+                        tokio::time::sleep_until(wake).await;
+                    }
+                    AcceptErrorClass::Fatal => break,
+                },
+                None => break,
             }
         }
     }
 
     drop(listener);
-    while tasks.join_next().await.is_some() {}
+    let drain_deadline = if is_fatal_shutdown {
+        Some(fatal_drain_grace)
+    } else {
+        None
+    };
+    drain_tasks_bounded(&mut tasks, drain_deadline).await;
     result
 }
 
@@ -1372,5 +1563,351 @@ mod tests {
     #[test]
     fn global_limit_holds_more_than_one_pod_cap() {
         const { assert!(MAX_CONNS_PER_POD < MAX_CONNS) };
+    }
+
+    #[tokio::test]
+    async fn accept_loop_retries_transient_errors_resets_backoff_and_shuts_down_on_fatal() {
+        use std::collections::VecDeque;
+        use std::io::{self, ErrorKind};
+
+        // Sequence: EMFILE (10ms) -> ECONNABORTED (50ms) -> EMFILE (200ms) -> Ok(1) (resets to 10ms)
+        // -> EMFILE (10ms) -> Ok(2) (resets to 10ms) -> EBADF (fatal).
+        let mut events: VecDeque<io::Result<u32>> = VecDeque::from([
+            Err(io::Error::from_raw_os_error(24)), // EMFILE -> sleeps 10ms
+            Err(io::Error::new(ErrorKind::ConnectionAborted, "aborted")), // -> sleeps 50ms
+            Err(io::Error::from_raw_os_error(24)), // EMFILE -> sleeps 200ms
+            Ok(1),                                 // -> resets backoff to 10ms
+            Err(io::Error::from_raw_os_error(24)), // EMFILE -> sleeps 10ms (proves reset)
+            Ok(2),                                 // -> resets backoff to 10ms
+            Err(io::Error::from_raw_os_error(9)),  // EBADF -> fatal
+        ]);
+
+        let (_tx, mut rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let mut backoff = AcceptBackoff::new();
+        let mut dispatched = Vec::new();
+        let start = tokio::time::Instant::now();
+        let mut timestamps = Vec::new();
+
+        let res = run_accept_loop(
+            || {
+                let next = events
+                    .pop_front()
+                    .expect("loop must stop on fatal error before exhausting events");
+                timestamps.push(tokio::time::Instant::now().duration_since(start));
+                async move { next }
+            },
+            &mut rx,
+            &mut tasks,
+            &mut backoff,
+            "test-listener",
+            || {},
+            |conn, _| dispatched.push(conn),
+        )
+        .await;
+
+        assert_eq!(
+            dispatched,
+            vec![1, 2],
+            "transient errors must not exit loop"
+        );
+        assert!(
+            events.is_empty(),
+            "loop must consume up to and including fatal error"
+        );
+        // Backoff was reset by Ok(2) and must not advance on fatal EBADF.
+        assert_eq!(backoff.peek(), Duration::from_millis(10));
+
+        let deltas: Vec<Duration> = timestamps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(deltas.len(), 6);
+        assert!(
+            deltas[0] >= Duration::from_millis(8),
+            "first backoff ~10ms: {:?}",
+            deltas[0]
+        );
+        assert!(
+            deltas[1] >= Duration::from_millis(45),
+            "second backoff ~50ms: {:?}",
+            deltas[1]
+        );
+        assert!(
+            deltas[2] >= Duration::from_millis(180),
+            "third backoff ~200ms: {:?}",
+            deltas[2]
+        );
+        assert!(
+            deltas[4] >= Duration::from_millis(8) && deltas[4] < Duration::from_millis(150),
+            "post-reset backoff must be ~10ms (well below 200ms cap): {:?}",
+            deltas[4]
+        );
+
+        let err = res.expect_err("fatal EBADF must return Err");
+        assert!(
+            err.to_string().contains("test-listener accept error"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_loop_cancels_backoff_promptly_on_shutdown() {
+        use std::io;
+
+        let (tx, mut rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let mut backoff =
+            AcceptBackoff::with_bounds(Duration::from_secs(10), Duration::from_secs(10), 2);
+
+        let shutdown_trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+
+        let start = tokio::time::Instant::now();
+        let res = run_accept_loop(
+            || async { Err::<(), _>(io::Error::from_raw_os_error(24)) },
+            &mut rx,
+            &mut tasks,
+            &mut backoff,
+            "test-shutdown",
+            || {},
+            |_, _| {},
+        )
+        .await;
+        shutdown_trigger.await.unwrap();
+
+        assert!(
+            res.is_ok(),
+            "graceful shutdown during backoff must return Ok"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "shutdown must interrupt long backoff wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_accept_error_signals_shutdown_immediately_and_bounds_open_connection_drain() {
+        use std::io;
+        use tokio::io::AsyncReadExt;
+
+        // Real Unix socket pair simulating a client holding an open connection indefinitely.
+        let (server_stream, _client_stream) = UnixStream::pair().expect("unix stream pair");
+
+        let ready = Arc::new(AtomicBool::new(true));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut sibling_rx = shutdown_rx.clone();
+        let ready_for_fatal = Arc::clone(&ready);
+        let tx_for_fatal = shutdown_tx.clone();
+
+        // Sibling listener must wake up immediately when fatal accept fires, even while
+        // the stalled client connection is still open during the bounded drain grace.
+        let sibling = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            while !*sibling_rx.borrow_and_update() {
+                if sibling_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            start.elapsed()
+        });
+
+        let mut events = std::collections::VecDeque::from([
+            Ok(server_stream),
+            Err(io::Error::from_raw_os_error(9)), // EBADF (fatal)
+        ]);
+        let mut tasks = JoinSet::new();
+        let mut backoff = AcceptBackoff::new();
+        let fatal_grace = Duration::from_millis(80);
+        let start = tokio::time::Instant::now();
+
+        let res = run_accept_loop(
+            || {
+                let next = events.pop_front().expect("event available");
+                async move { next }
+            },
+            &mut shutdown_rx,
+            &mut tasks,
+            &mut backoff,
+            "agent-test",
+            move || {
+                ready_for_fatal.store(false, Ordering::Release);
+                let _ = tx_for_fatal.send(true);
+            },
+            |mut stream, task_set| {
+                // Connection task blocks reading from the real UnixStream while _client_stream stays open.
+                task_set.spawn(async move {
+                    let mut buf = [0u8; 16];
+                    let _ = stream.read(&mut buf).await;
+                });
+            },
+        )
+        .await;
+
+        // Fatal error must have cleared ready and signalled sibling BEFORE draining tasks.
+        assert!(res.is_err(), "fatal EBADF must return Err");
+        assert!(
+            !ready.load(Ordering::Acquire),
+            "ready must be cleared immediately on fatal accept error"
+        );
+        assert!(
+            *shutdown_rx.borrow(),
+            "shutdown must be broadcast immediately on fatal accept error"
+        );
+        let sibling_wake = tokio::time::timeout(Duration::from_millis(50), sibling)
+            .await
+            .expect("sibling must wake before drain grace elapses")
+            .expect("sibling join");
+        assert!(
+            sibling_wake < fatal_grace,
+            "sibling woke too late ({sibling_wake:?} >= {fatal_grace:?})"
+        );
+        assert!(
+            !tasks.is_empty(),
+            "stalled client task should still be open before bounded drain"
+        );
+
+        // Bounded drain aborts the stalled real-socket handler promptly instead of hanging forever.
+        drain_tasks_bounded(&mut tasks, Some(fatal_grace)).await;
+        let total = start.elapsed();
+        assert!(
+            total < Duration::from_secs(1),
+            "bounded drain must exit promptly even with open client connection (took {total:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_listeners_bound_keepalive_drain_when_another_listener_fails_fatally() {
+        use crate::{
+            BrokerConfig, InMemoryStore, RevokeSpool, SignerClient, StaticPeerIdentityResolver,
+        };
+        use keywarden_signer::NodeKeyRing;
+        use keywarden_token::TrustedKeyRing;
+        use std::io;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let work = tempfile::TempDir::new().unwrap();
+        let private_dir = work.path().join("private");
+        fs::create_dir(&private_dir).unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let agent_dir = work.path().join("agent");
+        fs::create_dir(&agent_dir).unwrap();
+
+        let uid = rustix::process::geteuid().as_raw();
+        let service = Arc::new(
+            BrokerService::new(
+                BrokerConfig::new("fixture", TrustedKeyRing::new(), NodeKeyRing::new()),
+                Arc::new(InMemoryStore::new()),
+                SignerClient::new(private_dir.join("signer.sock"), uid),
+                RevokeSpool::open(private_dir.join("spool")).unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let ready = Arc::new(AtomicBool::new(true));
+        let fatal_shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let grace = Duration::from_millis(120);
+
+        let node_path = private_dir.join("node.sock");
+        let node_server = NodeServer::bind(&node_path, uid, Arc::clone(&service))
+            .unwrap()
+            .with_fatal_shutdown(
+                shutdown_tx.clone(),
+                Arc::clone(&ready),
+                Arc::clone(&fatal_shutdown),
+            )
+            .with_fatal_drain_grace(grace);
+
+        let agent_server = AgentServer::bind(
+            &AgentServerConfig::new(&agent_dir, "test-pod"),
+            Arc::clone(&service),
+            StaticPeerIdentityResolver::new("fixture-pod").into_arc(),
+            Arc::clone(&ready),
+        )
+        .unwrap()
+        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown))
+        .with_fatal_drain_grace(grace);
+        let agent_socket_path = agent_server.pod_socket_path().to_path_buf();
+
+        let node_task = tokio::spawn(node_server.serve(shutdown_rx.clone()));
+        let agent_task = tokio::spawn(agent_server.serve(shutdown_rx.clone()));
+
+        // Open a real keep-alive client on NodeServer and complete one request/response
+        // round-trip so handle_node_conn is deterministically waiting in its 15 s read loop.
+        let keepalive_client = UnixStream::connect(&node_path).await.unwrap();
+        let (client_read, mut client_write) = keepalive_client.into_split();
+        let mut client_reader = BufReader::new(client_read);
+        client_write.write_all(b"{}\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        let mut resp_line = String::new();
+        client_reader.read_line(&mut resp_line).await.unwrap();
+        assert!(
+            !resp_line.is_empty(),
+            "expected response from NodeServer keep-alive connection"
+        );
+
+        // Also hold an open idle connection on AgentServer so both real sibling servers
+        // have live client tasks when a third listener suffers a fatal accept error.
+        let _agent_keepalive = UnixStream::connect(&agent_socket_path).await.unwrap();
+
+        // Inject a fatal EBADF accept error on a sibling listener sharing the exact same
+        // fatal_shutdown flag, ready flag, and shutdown channel.
+        let mut failing_rx = shutdown_rx.clone();
+        let mut failing_tasks = JoinSet::new();
+        let mut failing_backoff = AcceptBackoff::new();
+        let flag_for_fatal = Arc::clone(&fatal_shutdown);
+        let ready_for_fatal = Arc::clone(&ready);
+        let tx_for_fatal = shutdown_tx.clone();
+
+        let start = tokio::time::Instant::now();
+        let fatal_res = run_accept_loop(
+            || async { Err::<(), _>(io::Error::from_raw_os_error(9)) }, // EBADF
+            &mut failing_rx,
+            &mut failing_tasks,
+            &mut failing_backoff,
+            "shadow-injected-fatal",
+            move || {
+                flag_for_fatal.store(true, Ordering::Release);
+                ready_for_fatal.store(false, Ordering::Release);
+                let _ = tx_for_fatal.send(true);
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(fatal_res.is_err(), "injected EBADF must return Err");
+        assert!(fatal_shutdown.load(Ordering::Acquire));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(*shutdown_rx.borrow());
+
+        // Both real sibling servers must exit within the bounded fatal_drain_grace
+        // (far below handle_node_conn's 15 s read timeout) even while clients stay open.
+        let (node_res, agent_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(node_task, agent_task)
+        })
+        .await
+        .expect("sibling servers must exit within bounded fatal drain grace");
+        let elapsed = start.elapsed();
+
+        node_res
+            .expect("node task join")
+            .expect("sibling node server returns Ok on shutdown");
+        agent_res
+            .expect("agent task join")
+            .expect("sibling agent server returns Ok on shutdown");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sibling drain took too long ({elapsed:?})"
+        );
+        assert!(
+            !node_path.exists(),
+            "node socket must still be cleaned up after bounded fatal drain"
+        );
+        assert!(
+            !agent_socket_path.exists(),
+            "agent socket must still be cleaned up after bounded fatal drain"
+        );
+
+        // Keep clients alive until after both servers have exited.
+        drop((client_reader, client_write, _agent_keepalive));
     }
 }

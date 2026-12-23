@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use keywarden_token::accept::{
+    classify_unix_accept_error, sleep_interruptible, AcceptBackoff, AcceptErrorClass,
+};
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::io::Errno;
 use rustix::net::sockopt::get_socket_peercred;
@@ -135,18 +138,55 @@ impl SignerServer {
 
     pub fn serve(&self) -> Result<(), E> {
         let active = Arc::new(AtomicUsize::new(0));
+        let mut backoff = AcceptBackoff::new();
         while !self.shutdown.load(Ordering::Acquire) {
             let mut fds = [PollFd::new(&self.listener, PollFlags::IN)];
             match poll(&mut fds, POLL_TIMEOUT_MS) {
                 Ok(0) | Err(Errno::INTR) => continue,
                 Ok(_) => {}
-                Err(e) => return Err(sio(e)),
+                Err(e) => {
+                    let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
+                    match classify_unix_accept_error(&io_err) {
+                        AcceptErrorClass::Transient => {
+                            let delay = backoff.next_delay();
+                            eprintln!(
+                                "keywarden-signer: warning: transient poll error ({io_err}); backing off {}ms",
+                                delay.as_millis()
+                            );
+                            sleep_interruptible(&self.shutdown, delay);
+                            continue;
+                        }
+                        AcceptErrorClass::Fatal => {
+                            eprintln!("keywarden-signer: error: fatal poll error: {io_err}");
+                            self.shutdown.store(true, Ordering::Release);
+                            return Err(sio(io_err));
+                        }
+                    }
+                }
             }
             while !self.shutdown.load(Ordering::Acquire) {
                 match self.listener.accept() {
-                    Ok((stream, _)) => self.spawn_conn(&active, stream),
+                    Ok((stream, _)) => {
+                        backoff.reset();
+                        self.spawn_conn(&active, stream);
+                    }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(sio(e)),
+                    Err(e) => match classify_unix_accept_error(&e) {
+                        AcceptErrorClass::Transient => {
+                            let delay = backoff.next_delay();
+                            eprintln!(
+                                "keywarden-signer: warning: transient accept error ({e}); backing off {}ms",
+                                delay.as_millis()
+                            );
+                            sleep_interruptible(&self.shutdown, delay);
+                            break;
+                        }
+                        AcceptErrorClass::Fatal => {
+                            eprintln!("keywarden-signer: error: fatal accept error: {e}");
+                            self.shutdown.store(true, Ordering::Release);
+                            return Err(sio(e));
+                        }
+                    },
                 }
             }
         }
