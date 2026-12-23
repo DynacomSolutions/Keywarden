@@ -118,14 +118,14 @@ pub(crate) fn classify_spend_conflict(
     if inserted {
         return SpendOutcome::Spent;
     }
-    if cancelled {
-        return SpendOutcome::Cancelled;
-    }
     if let Some(existing_gid) = prior_grant_id {
         if is_retry && existing_gid == expected_grant_id {
             return SpendOutcome::Spent;
         }
         return SpendOutcome::AlreadySpent;
+    }
+    if cancelled {
+        return SpendOutcome::Cancelled;
     }
     SpendOutcome::AlreadySpent
 }
@@ -2027,13 +2027,23 @@ mod tests {
             SpendOutcome::Spent
         );
 
-        // First attempt conflict is always AlreadySpent (or Cancelled), even if grant_id matches.
+        // First attempt conflict is always AlreadySpent when a prior spend exists,
+        // even if a later cancel was also recorded (spend takes precedence over cancel).
         assert_eq!(
             classify_spend_conflict(false, Some("grt-1"), false, "grt-1", false),
             SpendOutcome::AlreadySpent
         );
         assert_eq!(
             classify_spend_conflict(false, Some("grt-1"), true, "grt-1", false),
+            SpendOutcome::AlreadySpent
+        );
+        // Unspent cancelled nonce returns Cancelled on both first attempt and retry.
+        assert_eq!(
+            classify_spend_conflict(false, None, true, "grt-1", false),
+            SpendOutcome::Cancelled
+        );
+        assert_eq!(
+            classify_spend_conflict(false, None, true, "grt-1", true),
             SpendOutcome::Cancelled
         );
 
@@ -2051,12 +2061,6 @@ mod tests {
         assert_eq!(
             classify_spend_conflict(false, None, false, "grt-1", true),
             SpendOutcome::AlreadySpent
-        );
-
-        // Cancelled nonce stays Cancelled even on retry with matching grant_id.
-        assert_eq!(
-            classify_spend_conflict(false, Some("grt-1"), true, "grt-1", true),
-            SpendOutcome::Cancelled
         );
     }
 }
