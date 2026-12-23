@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -84,12 +85,41 @@ pub struct SweepResponse {
     pub dropped: Vec<String>,
 }
 
+/// Point-in-time snapshot of `keywarden-db-gate` sweep metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DbGateMetricsSnapshot {
+    /// Total number of sweep executions attempted.
+    pub sweep_runs_total: u64,
+    /// Total number of expired or inactive `agro_*` roles dropped by sweep.
+    pub sweep_roles_dropped_total: u64,
+    /// Total number of failed sweep executions.
+    pub sweep_errors_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct DbGateMetrics {
+    sweep_runs_total: AtomicU64,
+    sweep_roles_dropped_total: AtomicU64,
+    sweep_errors_total: AtomicU64,
+}
+
+impl DbGateMetrics {
+    fn snapshot(&self) -> DbGateMetricsSnapshot {
+        DbGateMetricsSnapshot {
+            sweep_runs_total: self.sweep_runs_total.load(Ordering::Relaxed),
+            sweep_roles_dropped_total: self.sweep_roles_dropped_total.load(Ordering::Relaxed),
+            sweep_errors_total: self.sweep_errors_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Core database gate service.
 pub struct DbGateService {
     config: DbGateConfig,
     gate_key: GateKey,
     backend: Arc<dyn DbBackend>,
     clock: ClockFn,
+    metrics: DbGateMetrics,
 }
 
 impl fmt::Debug for DbGateService {
@@ -140,7 +170,32 @@ impl DbGateService {
             gate_key,
             backend,
             clock,
+            metrics: DbGateMetrics::default(),
         })
+    }
+
+    /// Returns a point-in-time snapshot of sweep counters.
+    #[must_use]
+    pub fn metrics_snapshot(&self) -> DbGateMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Renders `keywarden-db-gate` counters in Prometheus text exposition format.
+    #[must_use]
+    pub fn render_prometheus_metrics(&self) -> String {
+        let snap = self.metrics.snapshot();
+        format!(
+            "# HELP keywarden_db_gate_sweep_runs_total Total number of expired role sweep executions.\n\
+             # TYPE keywarden_db_gate_sweep_runs_total counter\n\
+             keywarden_db_gate_sweep_runs_total {}\n\
+             # HELP keywarden_db_gate_sweep_roles_dropped_total Total number of expired agro_* roles dropped by sweep.\n\
+             # TYPE keywarden_db_gate_sweep_roles_dropped_total counter\n\
+             keywarden_db_gate_sweep_roles_dropped_total {}\n\
+             # HELP keywarden_db_gate_sweep_errors_total Total number of failed expired role sweep executions.\n\
+             # TYPE keywarden_db_gate_sweep_errors_total counter\n\
+             keywarden_db_gate_sweep_errors_total {}\n",
+            snap.sweep_runs_total, snap.sweep_roles_dropped_total, snap.sweep_errors_total
+        )
     }
 
     /// Checks backend health by calling [`DbBackend::ping`].
@@ -242,6 +297,30 @@ impl DbGateService {
     /// (5 minutes by default), or whose `pod_hash` is absent from `active_pod_hashes`
     /// when that set is provided.
     pub async fn sweep(
+        &self,
+        active_pod_hashes: Option<&BTreeSet<String>>,
+    ) -> Result<SweepResponse, DbGateError> {
+        self.metrics
+            .sweep_runs_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        let res = self.sweep_inner(active_pod_hashes).await;
+        match &res {
+            Ok(resp) => {
+                self.metrics
+                    .sweep_roles_dropped_total
+                    .fetch_add(resp.dropped.len() as u64, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.metrics
+                    .sweep_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    async fn sweep_inner(
         &self,
         active_pod_hashes: Option<&BTreeSet<String>>,
     ) -> Result<SweepResponse, DbGateError> {

@@ -20,7 +20,9 @@ use tokio::task::JoinSet;
 use crate::backend::DbQueryResult;
 use crate::error::DbGateError;
 use crate::rfc3339_utc;
-use crate::service::{DbGateService, DropResponse, MintResponse, SweepResponse};
+use crate::service::{
+    DbGateMetricsSnapshot, DbGateService, DropResponse, MintResponse, SweepResponse,
+};
 
 /// Maximum size of a single newline-delimited JSON RPC request (64 KiB).
 pub const MAX_REQ_BYTES: u64 = 64 * 1024;
@@ -28,6 +30,8 @@ pub const MAX_REQ_BYTES: u64 = 64 * 1024;
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum concurrent active connections.
 pub const MAX_CONNS: usize = 32;
+/// Default interval between automatic expired-role sweeps inside [`DbGateServer::serve`].
+pub const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 static SOCK_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -57,6 +61,7 @@ pub enum DbGateRequest {
         #[serde(default)]
         active_pod_hashes: Option<BTreeSet<String>>,
     },
+    Metrics,
 }
 
 /// Response envelope for the `keywarden-db-gate` Unix domain socket.
@@ -83,6 +88,11 @@ pub enum DbGateResponse {
         ok: bool,
         sweep: SweepResponse,
     },
+    Metrics {
+        ok: bool,
+        metrics: DbGateMetricsSnapshot,
+        prometheus: String,
+    },
     Error {
         ok: bool,
         code: String,
@@ -102,6 +112,7 @@ pub struct DbGateServer {
     socket_id: (u64, u64),
     allowed_uid: u32,
     service: Arc<DbGateService>,
+    sweep_interval: Duration,
 }
 
 impl fmt::Debug for DbGateServer {
@@ -179,7 +190,15 @@ impl DbGateServer {
             socket_id: (meta.dev(), meta.ino()),
             allowed_uid,
             service,
+            sweep_interval: DEFAULT_SWEEP_INTERVAL,
         })
+    }
+
+    /// Overrides the automatic periodic sweep interval (defaults to [`DEFAULT_SWEEP_INTERVAL`]).
+    #[must_use]
+    pub fn with_sweep_interval(mut self, interval: Duration) -> Self {
+        self.sweep_interval = interval.max(Duration::from_millis(1));
+        self
     }
 
     /// Returns the bound Unix socket path.
@@ -188,13 +207,21 @@ impl DbGateServer {
         &self.socket_path
     }
 
-    /// Accepts connections until `shutdown` becomes `true`, then drains in-flight RPCs.
+    /// Accepts connections until `shutdown` becomes `true`, runs periodic expired-role
+    /// sweeps on `sweep_interval`, and drains in-flight RPCs on shutdown.
     pub async fn serve(mut self, mut shutdown: watch::Receiver<bool>) -> Result<(), DbGateError> {
         let listener = self
             .listener
             .take()
             .ok_or_else(|| DbGateError::Io("server listener already consumed".to_owned()))?;
         let mut tasks = JoinSet::new();
+        let mut sweep_tasks = JoinSet::new();
+        let mut sweep_in_flight = false;
+        let mut sweep_ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.sweep_interval,
+            self.sweep_interval,
+        );
+        sweep_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let sem = Arc::new(Semaphore::new(MAX_CONNS));
 
         loop {
@@ -208,6 +235,16 @@ impl DbGateServer {
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                Some(_) = sweep_tasks.join_next(), if sweep_in_flight => {
+                    sweep_in_flight = false;
+                }
+                _ = sweep_ticker.tick(), if !sweep_in_flight => {
+                    sweep_in_flight = true;
+                    let svc = Arc::clone(&self.service);
+                    sweep_tasks.spawn(async move {
+                        let _ = svc.sweep(None).await;
+                    });
+                }
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
@@ -235,6 +272,7 @@ impl DbGateServer {
                         Err(e) => {
                             drop(listener);
                             while tasks.join_next().await.is_some() {}
+                            while sweep_tasks.join_next().await.is_some() {}
                             return Err(DbGateError::Io(format!("accept error: {e}")));
                         }
                     }
@@ -244,6 +282,7 @@ impl DbGateServer {
 
         drop(listener);
         while tasks.join_next().await.is_some() {}
+        while sweep_tasks.join_next().await.is_some() {}
         Ok(())
     }
 }
@@ -362,6 +401,11 @@ async fn dispatch(line: &str, service: &DbGateService) -> DbGateResponse {
                 Err(e) => err_resp(e.code(), e.is_retryable(), e.to_string()),
             }
         }
+        DbGateRequest::Metrics => DbGateResponse::Metrics {
+            ok: true,
+            metrics: service.metrics_snapshot(),
+            prometheus: service.render_prometheus_metrics(),
+        },
     }
 }
 

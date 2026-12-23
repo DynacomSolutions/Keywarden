@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use keywarden_db_gate::{
     group_name, parse_ro_addr, parse_role_name, role_name, validate_pod_hash,
-    validate_read_only_sql, validate_tenant, DbGateConfig, DbGateError, DbGateRequest,
+    validate_read_only_sql, validate_tenant, DbBackend, DbGateConfig, DbGateError, DbGateRequest,
     DbGateResponse, DbGateServer, DbGateService, FailureInjection, GateKey, InMemoryDbBackend,
     PgDbBackend, PgDbConfig, MAX_REQ_BYTES, MAX_SQL_BYTES,
 };
@@ -683,4 +683,254 @@ async fn server_drop_preserves_replaced_socket_inode() {
         sock_path.exists(),
         "dropping old server must keep replacement socket inode"
     );
+}
+
+#[tokio::test]
+async fn server_periodically_sweeps_expired_roles_and_exposes_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("db-gate-sweep.sock");
+    let uid = current_uid();
+
+    let now = OffsetDateTime::from_unix_timestamp(1_760_000_000).unwrap();
+    let (_clock_cell, clock) = test_clock(now);
+
+    let backend = Arc::new(InMemoryDbBackend::new());
+    backend.seed_role(
+        "agro_deadbeef00_orders",
+        "agent_ro_orders",
+        "stale",
+        Some(now - Duration::minutes(10)),
+    );
+    backend.seed_role(
+        "agro_0123456789_orders",
+        "agent_ro_orders",
+        "fresh",
+        Some(now + Duration::minutes(10)),
+    );
+
+    let svc = Arc::new(
+        DbGateService::with_clock(
+            DbGateConfig::new(allowed_tenants(&["orders"])),
+            GateKey::new(b"sweep-loop-key".to_vec()).unwrap(),
+            Arc::clone(&backend) as Arc<dyn DbBackend>,
+            clock,
+        )
+        .unwrap(),
+    );
+
+    let server = DbGateServer::bind(&sock_path, uid, Arc::clone(&svc))
+        .unwrap()
+        .with_sweep_interval(std::time::Duration::from_millis(25));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    // Wait for at least one automatic periodic sweep tick to complete.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if svc.metrics_snapshot().sweep_runs_total >= 1
+            && svc.metrics_snapshot().sweep_roles_dropped_total >= 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "periodic sweep did not drop expired role in time: {:?}",
+            svc.metrics_snapshot()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let roles = backend.list_roles().await.unwrap();
+    assert!(!roles.contains_key("agro_deadbeef00_orders"));
+    assert!(roles.contains_key("agro_0123456789_orders"));
+
+    // Verify metrics RPC and Prometheus exposition output.
+    let mut client = UnixStream::connect(&sock_path).await.unwrap();
+    let resp = send_rpc(&mut client, &json!({"op": "metrics"})).await;
+    assert_eq!(resp["ok"], true);
+    assert!(resp["metrics"]["sweep_runs_total"].as_u64().unwrap() >= 1);
+    assert_eq!(resp["metrics"]["sweep_roles_dropped_total"], 1);
+    assert_eq!(resp["metrics"]["sweep_errors_total"], 0);
+    let prom = resp["prometheus"].as_str().unwrap();
+    assert!(prom.contains("keywarden_db_gate_sweep_runs_total"));
+    assert!(prom.contains("keywarden_db_gate_sweep_roles_dropped_total 1"));
+    assert!(prom.contains("keywarden_db_gate_sweep_errors_total 0"));
+
+    // Inject a sweep failure and confirm sweep_errors_total increments.
+    backend.set_failures(FailureInjection {
+        list_roles: Some("injected list_roles failure".to_owned()),
+        ..FailureInjection::default()
+    });
+    let err = svc.sweep(None).await.expect_err("injected failure");
+    assert!(matches!(err, DbGateError::BackendUnavailable(_)));
+    let snap = svc.metrics_snapshot();
+    assert!(snap.sweep_errors_total >= 1);
+    assert!(svc.render_prometheus_metrics().contains(&format!(
+        "keywarden_db_gate_sweep_errors_total {}",
+        snap.sweep_errors_total
+    )));
+
+    drop(client);
+    shutdown_tx.send(true).unwrap();
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn postgres_backend_live_query_limits_and_cancellation_when_env_configured() {
+    let dsn = match std::env::var("KEYWARDEN_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        }) {
+        Some(url) => url,
+        None => return,
+    };
+
+    let parsed: tokio_postgres::Config = dsn.parse().expect("parse test DATABASE_URL");
+    let host = match parsed.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(h)) => h.clone(),
+        _ => "localhost".to_owned(),
+    };
+    let port = parsed.get_ports().first().copied().unwrap_or(5432);
+    let tenant = parsed.get_dbname().unwrap_or("postgres").to_owned();
+    let ro_addr = format!("{host}:{port}");
+
+    // Bootstrap read-only group role and fixture table via admin connection.
+    let (admin, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("connect admin postgres");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let group = group_name(&tenant).expect("valid group name");
+    admin
+        .batch_execute(&format!(
+            "DO $$ BEGIN \
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{group}') THEN \
+                     CREATE ROLE \"{group}\" NOLOGIN; \
+                 END IF; \
+             END $$; \
+             GRANT CONNECT ON DATABASE \"{tenant}\" TO \"{group}\"; \
+             GRANT USAGE ON SCHEMA public TO \"{group}\"; \
+             DROP TABLE IF EXISTS kw_db_gate_test; \
+             CREATE TABLE kw_db_gate_test (id INT PRIMARY KEY, payload TEXT NOT NULL); \
+             INSERT INTO kw_db_gate_test (id, payload) \
+             SELECT g, 'row-' || g::text FROM generate_series(1, 200) AS g; \
+             GRANT SELECT ON TABLE kw_db_gate_test TO \"{group}\";"
+        ))
+        .await
+        .expect("bootstrap fixture schema");
+
+    let backend = PgDbBackend::new(PgDbConfig::without_tls(dsn.clone(), ro_addr.clone()))
+        .expect("construct PgDbBackend");
+    backend.ping().await.expect("pg ping");
+
+    let role = role_name("a1b2c3d4e5", &tenant).expect("valid role name");
+    let password = "ephemeral-live-test-password-0123456789";
+    let not_after = OffsetDateTime::now_utc() + Duration::minutes(10);
+
+    backend
+        .mint(&role, &group, password, not_after)
+        .await
+        .expect("mint ephemeral role");
+
+    let listed = backend.list_roles().await.expect("list roles");
+    assert!(
+        listed.contains_key(&role),
+        "minted role must appear in list_roles"
+    );
+
+    // 1. Bounded normal query (with trailing semicolon).
+    let res = backend
+        .query(
+            &role,
+            password,
+            &tenant,
+            "SELECT id, payload FROM kw_db_gate_test ORDER BY id LIMIT 3;",
+            100,
+            64 * 1024,
+        )
+        .await
+        .expect("normal query");
+    assert_eq!(res.columns, vec!["id", "payload"]);
+    assert_eq!(res.row_count, 3);
+    assert!(!res.truncated);
+    assert_eq!(res.rows[0]["id"], 1);
+    assert_eq!(res.rows[2]["payload"], "row-3");
+
+    // 2. Row-limit truncation via server-side portal.
+    let row_trunc = backend
+        .query(
+            &role,
+            password,
+            &tenant,
+            "SELECT id, payload FROM kw_db_gate_test ORDER BY id",
+            5,
+            64 * 1024,
+        )
+        .await
+        .expect("row-truncated query");
+    assert_eq!(row_trunc.row_count, 5);
+    assert!(row_trunc.truncated);
+
+    // 3. Oversized single-row byte cap enforced server-side (F-13).
+    let big_row = backend
+        .query(
+            &role,
+            password,
+            &tenant,
+            "SELECT repeat('x', 200000) AS big",
+            10,
+            4096,
+        )
+        .await
+        .expect("oversized single-row query must truncate cleanly");
+    assert_eq!(big_row.columns, vec!["big"]);
+    assert_eq!(big_row.row_count, 0);
+    assert!(big_row.truncated);
+
+    // 4. Cumulative byte-limit truncation across multiple rows.
+    let byte_trunc = backend
+        .query(
+            &role,
+            password,
+            &tenant,
+            "SELECT id, repeat('a', 300) AS pad FROM kw_db_gate_test ORDER BY id",
+            100,
+            1000,
+        )
+        .await
+        .expect("byte-truncated query");
+    assert!(byte_trunc.truncated);
+    assert!(byte_trunc.row_count >= 1 && byte_trunc.row_count <= 3);
+
+    // 5. Outer timeout triggers query cancellation (F-13).
+    let mut fast_timeout_cfg = PgDbConfig::without_tls(dsn, ro_addr);
+    fast_timeout_cfg.query_timeout = std::time::Duration::from_millis(250);
+    fast_timeout_cfg.statement_timeout = std::time::Duration::from_secs(10);
+    let timeout_backend = PgDbBackend::new(fast_timeout_cfg).expect("construct timeout backend");
+    let started = std::time::Instant::now();
+    let err = timeout_backend
+        .query(&role, password, &tenant, "SELECT pg_sleep(5)", 10, 4096)
+        .await
+        .expect_err("slow query must time out");
+    assert!(matches!(err, DbGateError::BackendUnavailable(_)));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "timed-out query must return promptly after cancellation"
+    );
+
+    // 6. Drop ephemeral role and clean up fixture table.
+    backend.drop_role(&role).await.expect("drop role");
+    let after_drop = backend.list_roles().await.expect("list roles after drop");
+    assert!(!after_drop.contains_key(&role));
+
+    admin
+        .batch_execute("DROP TABLE IF EXISTS kw_db_gate_test")
+        .await
+        .expect("cleanup fixture table");
 }
