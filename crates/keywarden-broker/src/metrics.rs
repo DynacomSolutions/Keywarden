@@ -57,6 +57,10 @@ struct Inner {
     shadow_compare_timeouts: u64,
     /// Shadow compares that returned an error.
     shadow_compare_errors: u64,
+    /// Latest broker self-canary outcome (`1` on success, `0` on failure).
+    canary_success: Option<u64>,
+    /// Unix timestamp in seconds of the last successful broker self-canary probe.
+    canary_last_success_timestamp_seconds: Option<i64>,
 }
 
 /// Thread-safe Prometheus metrics registry for the broker.
@@ -259,6 +263,19 @@ impl BrokerMetrics {
             .get(field)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Records the outcome of a broker self-canary probe.
+    ///
+    /// Always updates `keywarden_canary_success`. Updates
+    /// `keywarden_canary_last_success_timestamp_seconds` only when `success` is
+    /// `true`, preserving the previous timestamp (or leaving it unset) on failure.
+    pub fn record_canary(&self, success: bool, now_unix_secs: i64) {
+        let mut g = self.lock();
+        g.canary_success = Some(u64::from(success));
+        if success {
+            g.canary_last_success_timestamp_seconds = Some(now_unix_secs);
+        }
     }
 
     /// Renders broker metrics and optional scraped signer metrics in Prometheus text format.
@@ -470,6 +487,21 @@ impl BrokerMetrics {
             "# HELP {m} Resident memory size of the broker process in bytes.\n# TYPE {m} gauge\n{m} {rss}"
         );
 
+        if let Some(success) = g.canary_success {
+            let m = "keywarden_canary_success";
+            let _ = writeln!(
+                o,
+                "# HELP {m} Outcome of the latest broker self-canary probe over the agent socket (1=ok, 0=fail).\n# TYPE {m} gauge\n{m} {success}"
+            );
+        }
+        if let Some(ts) = g.canary_last_success_timestamp_seconds {
+            let m = "keywarden_canary_last_success_timestamp_seconds";
+            let _ = writeln!(
+                o,
+                "# HELP {m} Unix timestamp in seconds of the last successful broker self-canary probe.\n# TYPE {m} gauge\n{m} {ts}"
+            );
+        }
+
         drop(g);
 
         if let Some(raw_signer) = signer_metrics {
@@ -523,4 +555,50 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canary_metrics_lifecycle() {
+        let metrics = BrokerMetrics::new();
+
+        // Before first tick, both gauges are omitted.
+        let initial = metrics.render_prometheus(None);
+        assert!(!initial.contains("keywarden_canary_success"));
+        assert!(!initial.contains("keywarden_canary_last_success_timestamp_seconds"));
+
+        // After success, both gauges are emitted without a node label.
+        metrics.record_canary(true, 1_700_000_123);
+        let after_ok = metrics.render_prometheus(None);
+        assert!(after_ok
+            .contains("# TYPE keywarden_canary_success gauge\nkeywarden_canary_success 1\n"));
+        assert!(after_ok.contains(
+            "# TYPE keywarden_canary_last_success_timestamp_seconds gauge\nkeywarden_canary_last_success_timestamp_seconds 1700000123\n"
+        ));
+        assert!(!after_ok.contains("keywarden_canary_success{"));
+        assert!(!after_ok.contains("keywarden_canary_last_success_timestamp_seconds{"));
+
+        // After subsequent failure, success becomes 0 and previous timestamp is preserved.
+        metrics.record_canary(false, 1_700_000_183);
+        let after_fail = metrics.render_prometheus(None);
+        assert!(after_fail
+            .contains("# TYPE keywarden_canary_success gauge\nkeywarden_canary_success 0\n"));
+        assert!(after_fail.contains(
+            "# TYPE keywarden_canary_last_success_timestamp_seconds gauge\nkeywarden_canary_last_success_timestamp_seconds 1700000123\n"
+        ));
+        assert!(!after_fail.contains("1700000183"));
+    }
+
+    #[test]
+    fn canary_initial_failure_omits_last_success_timestamp() {
+        let metrics = BrokerMetrics::new();
+        metrics.record_canary(false, 1_700_000_000);
+        let rendered = metrics.render_prometheus(None);
+        assert!(rendered
+            .contains("# TYPE keywarden_canary_success gauge\nkeywarden_canary_success 0\n"));
+        assert!(!rendered.contains("keywarden_canary_last_success_timestamp_seconds"));
+    }
 }

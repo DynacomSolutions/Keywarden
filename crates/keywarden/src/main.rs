@@ -418,6 +418,7 @@ const DEFAULT_NODE_SOCKET: &str = "/run/keywarden-node/node.sock";
 struct BrokerCli {
     socket_dir: PathBuf,
     pod_uid: String,
+    self_pod_uid: Option<String>,
     node_socket: PathBuf,
     signer_socket: PathBuf,
     signer_uid: u32,
@@ -844,9 +845,11 @@ where
         }
     };
 
+    let self_pod_uid = pod_uid.clone().filter(|s| !s.is_empty());
     Ok(BrokerParse::Run(Box::new(BrokerCli {
         socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
         pod_uid: pod_uid.unwrap_or_else(|| format!("pid-{}", std::process::id())),
+        self_pod_uid,
         node_socket: node_socket.unwrap_or_else(|| PathBuf::from(DEFAULT_NODE_SOCKET)),
         signer_socket: signer_socket.ok_or_else(|| "missing --signer-socket".to_owned())?,
         signer_uid: signer_uid.ok_or_else(|| "missing --signer-uid".to_owned())?,
@@ -944,6 +947,7 @@ where
     let BrokerCli {
         socket_dir,
         pod_uid,
+        self_pod_uid,
         node_socket,
         signer_socket,
         signer_uid,
@@ -1061,6 +1065,7 @@ where
     broker_cfg.metrics_targets = metrics_targets;
     broker_cfg.access_label_prefix = access_label_prefix;
     broker_cfg.ssh_labels = ssh_labels;
+    broker_cfg.self_pod_uid = self_pod_uid;
     if kube_pod_labeler {
         let labeler = KubePodLabeler::in_cluster().map_err(|e| e.to_string())?;
         broker_cfg.pod_labeler = Arc::new(labeler);
@@ -1214,6 +1219,42 @@ where
             }
         });
 
+        // Background self-canary probe over this broker's real agent Unix socket.
+        const CANARY_INTERVAL: Duration = Duration::from_secs(60);
+        const CANARY_TIMEOUT: Duration = Duration::from_secs(10);
+        const CANARY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+        let canary_socket = agent_server.pod_socket_path().to_path_buf();
+        let canary_svc = Arc::clone(&service);
+        let mut canary_rx = shutdown_rx.clone();
+        let mut canary_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(CANARY_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = canary_rx.changed() => {
+                        if *canary_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *canary_rx.borrow() {
+                            break;
+                        }
+                        let ok = keywarden_broker::probe_agent_status_canary(
+                            &canary_socket,
+                            CANARY_TIMEOUT,
+                        )
+                        .await;
+                        let now_unix_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        canary_svc.metrics().record_canary(ok, now_unix_secs);
+                    }
+                }
+            }
+        });
+
         // Background stale pod label sweep and periodic expired revocation pruning. Delay the
         // first tick so startup is never slowed down, and pass shutdown so the sweep stops cleanly
         // between grants.
@@ -1297,6 +1338,13 @@ where
         .await;
         let _ = shutdown_tx.send(true);
         let _ = flush_handle.await;
+        if tokio::time::timeout(CANARY_SHUTDOWN_GRACE, &mut canary_handle)
+            .await
+            .is_err()
+        {
+            eprintln!("warning: canary probe did not stop within shutdown grace; aborting");
+            canary_handle.abort();
+        }
         if tokio::time::timeout(LABEL_SWEEP_SHUTDOWN_GRACE, &mut sweep_handle)
             .await
             .is_err()
