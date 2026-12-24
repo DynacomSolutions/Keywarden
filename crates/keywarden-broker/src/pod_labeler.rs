@@ -33,6 +33,8 @@ pub(crate) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 #[async_trait]
 pub trait PodLabeler: Send + Sync + fmt::Debug {
     /// Applies `label_key = label_value` to the pod identified by `(namespace, pod_uid, pod_name)`.
+    ///
+    /// Fails with [`BrokerError::ClaimMismatch`] when that pod ended.
     async fn apply_access_label(
         &self,
         namespace: &str,
@@ -41,6 +43,24 @@ pub trait PodLabeler: Send + Sync + fmt::Debug {
         label_key: &str,
         label_value: &str,
     ) -> Result<(), BrokerError>;
+
+    /// Applies every label of `labels` to the pod identified by `(namespace, pod_uid, pod_name)`.
+    ///
+    /// The default sets one label after the other. [`KubePodLabeler`] sets all of them in one
+    /// patch, so no reader sees only a part of them.
+    async fn apply_access_labels(
+        &self,
+        namespace: &str,
+        pod_uid: &str,
+        pod_name: Option<&str>,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<(), BrokerError> {
+        for (key, value) in labels {
+            self.apply_access_label(namespace, pod_uid, pod_name, key, value)
+                .await?;
+        }
+        Ok(())
+    }
 
     /// Removes only `label_key` from the pod identified by `(namespace, pod_uid, pod_name)`.
     async fn remove_access_label(
@@ -381,13 +401,13 @@ impl KubePodLabeler {
         }
     }
 
-    async fn patch_pod_label(
+    /// Patches `labels` in one request. A label without a value is removed.
+    async fn patch_pod_labels(
         &self,
         namespace: &str,
         pod_uid: &str,
         pod_name: Option<&str>,
-        label_key: &str,
-        label_value: Option<&str>,
+        labels: &[(&str, Option<&str>)],
     ) -> Result<(), BrokerError> {
         validate_dns1123_label(namespace, "namespace")?;
         let pod_name = pod_name.filter(|name| !name.is_empty()).ok_or_else(|| {
@@ -401,17 +421,14 @@ impl KubePodLabeler {
                 "pod_uid must be non-empty and trimmed".to_owned(),
             ));
         }
-        validate_label_key(label_key)?;
-        if let Some(val) = label_value {
-            validate_label_value(val)?;
+        let mut labels_map = serde_json::Map::with_capacity(labels.len());
+        for (key, value) in labels {
+            validate_label_key(key)?;
+            if let Some(val) = value {
+                validate_label_value(val)?;
+            }
+            labels_map.insert((*key).to_owned(), json!(value));
         }
-
-        let patch_value = match label_value {
-            Some(val) => Value::String(val.to_owned()),
-            None => Value::Null,
-        };
-        let mut labels_map = serde_json::Map::with_capacity(1);
-        labels_map.insert(label_key.to_owned(), patch_value);
         let body = serde_json::to_vec(&json!({
             "metadata": {
                 "uid": pod_uid,
@@ -469,9 +486,14 @@ impl KubePodLabeler {
                     BrokerError::Io("Kubernetes API pod label patch timed out".to_owned())
                 })??;
 
-        // Removing a label from a pod that no longer exists is a no-op.
-        if label_value.is_none() && status == 404 {
-            return Ok(());
+        if status == 404 {
+            // Removing a label from a pod that no longer exists is a no-op.
+            if labels.iter().all(|(_, value)| value.is_none()) {
+                return Ok(());
+            }
+            return Err(BrokerError::ClaimMismatch(format!(
+                "Kubernetes pod '{namespace}/{pod_name}' does not exist (HTTP 404)"
+            )));
         }
 
         // Kubernetes rejects a merge patch whose immutable metadata.uid disagrees with the
@@ -521,7 +543,27 @@ impl PodLabeler for KubePodLabeler {
         label_key: &str,
         label_value: &str,
     ) -> Result<(), BrokerError> {
-        self.patch_pod_label(namespace, pod_uid, pod_name, label_key, Some(label_value))
+        self.patch_pod_labels(
+            namespace,
+            pod_uid,
+            pod_name,
+            &[(label_key, Some(label_value))],
+        )
+        .await
+    }
+
+    async fn apply_access_labels(
+        &self,
+        namespace: &str,
+        pod_uid: &str,
+        pod_name: Option<&str>,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<(), BrokerError> {
+        let labels: Vec<(&str, Option<&str>)> = labels
+            .iter()
+            .map(|(key, value)| (key.as_str(), Some(value.as_str())))
+            .collect();
+        self.patch_pod_labels(namespace, pod_uid, pod_name, &labels)
             .await
     }
 
@@ -532,7 +574,7 @@ impl PodLabeler for KubePodLabeler {
         pod_name: Option<&str>,
         label_key: &str,
     ) -> Result<(), BrokerError> {
-        self.patch_pod_label(namespace, pod_uid, pod_name, label_key, None)
+        self.patch_pod_labels(namespace, pod_uid, pod_name, &[(label_key, None)])
             .await
     }
 }
@@ -718,7 +760,7 @@ pub(crate) fn validate_dns1123_subdomain(value: &str, field: &str) -> Result<(),
 }
 
 /// Validates a Kubernetes label key (`[prefix/]name`).
-fn validate_label_key(key: &str) -> Result<(), BrokerError> {
+pub(crate) fn validate_label_key(key: &str) -> Result<(), BrokerError> {
     let name = if let Some((prefix, rest)) = key.split_once('/') {
         if rest.contains('/') {
             return Err(BrokerError::InvalidRequest(
@@ -734,7 +776,7 @@ fn validate_label_key(key: &str) -> Result<(), BrokerError> {
 }
 
 /// Validates a Kubernetes label value (`0..=63` chars).
-fn validate_label_value(value: &str) -> Result<(), BrokerError> {
+pub(crate) fn validate_label_value(value: &str) -> Result<(), BrokerError> {
     validate_label_segment(value, "label value", true)
 }
 
@@ -1228,6 +1270,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kube_labeler_sets_several_labels_in_one_patch() {
+        let dir = TempDir::new().expect("tempdir");
+        let uid = "12345678-90ab-cdef-1234-567890abcdef";
+        let (api_base_url, captured, hits, handle) =
+            spawn_mock_kube_api("200 OK", json!({"metadata": {"uid": uid}}).to_string()).await;
+        let labeler = KubePodLabeler::new(KubePodLabelerConfig {
+            api_base_url,
+            token_path: write_token(&dir, "sa-token"),
+            ca_cert_path: None,
+            timeout: Duration::from_secs(5),
+        })
+        .expect("construct KubePodLabeler");
+
+        let labels = BTreeMap::from([
+            ("example.io/ssh-node-a".to_owned(), "granted".to_owned()),
+            ("example.io/ssh-owner".to_owned(), "keywarden".to_owned()),
+        ]);
+        labeler
+            .apply_access_labels("agents", uid, Some("worker-0"), &labels)
+            .await
+            .expect("apply labels");
+        let mut bad = labels.clone();
+        bad.insert("not a label".to_owned(), "granted".to_owned());
+        labeler
+            .apply_access_labels("agents", uid, Some("worker-0"), &bad)
+            .await
+            .expect_err("one bad label stops the whole write");
+        handle.abort();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let requests = captured.lock().unwrap_or_else(|e| e.into_inner());
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("json");
+        assert_eq!(body, json!({"metadata": {"uid": uid, "labels": labels}}));
+    }
+
+    #[tokio::test]
     async fn kube_labeler_fails_closed_on_uid_mismatch() {
         let dir = TempDir::new().expect("tempdir");
         let token_path = write_token(&dir, "secret-token");
@@ -1336,10 +1414,10 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let token_path = write_token(&dir, "secret-token-never-leak");
 
-        for status in [
-            "403 Forbidden",
-            "404 Not Found",
-            "500 Internal Server Error",
+        for (status, code) in [
+            ("403 Forbidden", "io_error"),
+            ("404 Not Found", "claim_mismatch"),
+            ("500 Internal Server Error", "io_error"),
         ] {
             let (base_url, _captured, _hits, handle) =
                 spawn_mock_kube_api(status, r#"{"kind":"Status","status":"Failure"}"#.to_owned())
@@ -1364,7 +1442,7 @@ mod tests {
                 .expect_err("non-2xx must return BrokerError");
             handle.abort();
 
-            assert_eq!(err.code(), "io_error");
+            assert_eq!(err.code(), code);
             let code_prefix = &status[..3];
             assert!(
                 err.to_string().contains(code_prefix),
@@ -1671,7 +1749,7 @@ mod tests {
             .await
             .expect_err("404 on apply must fail");
         handle.abort();
-        assert_eq!(err.code(), "io_error");
+        assert_eq!(err.code(), "claim_mismatch");
         assert!(err.to_string().contains("404"));
     }
 }
