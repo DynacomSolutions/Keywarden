@@ -1,5 +1,6 @@
 //! Reusable [`Store`] contract test suite runnable against any driver.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use keywarden_token::SpendOutcome;
@@ -997,12 +998,14 @@ where
     let mut upd_a = s_active_ssh.clone();
     upd_a.serials.push(301);
     upd_a.metadata["child_pods"] = json!([{"pod": "child-pod-1", "principal": "agent-c1"}]);
+    upd_a.metadata["label_key"] = json!(["ssh-node-a", "ssh-node-b"]);
     upd_a.updated_at = scope_now;
     store.update_grant(&upd_a).await.expect("update child 1");
 
     let mut upd_b = s_active_ssh.clone();
     upd_b.serials.push(302);
     upd_b.metadata["child_pods"] = json!([{"pod": "child-pod-2", "principal": "agent-c2"}]);
+    upd_b.metadata["label_key"] = json!(["ssh-node-a", "ssh-node-c"]);
     upd_b.updated_at = scope_now + Duration::seconds(1);
     store.update_grant(&upd_b).await.expect("update child 2");
 
@@ -1024,6 +1027,52 @@ where
         2,
         "both child pods preserved: {child_pods:?}"
     );
+    // The clean-up finds the labels of the pod through this list, so no copy may drop a key.
+    let all_labels = json!(["ssh-node-a", "ssh-node-b", "ssh-node-c"]);
+    assert_eq!(merged.metadata["label_key"], all_labels);
+    let mut without_labels = s_active_ssh.clone();
+    without_labels.updated_at = scope_now + Duration::seconds(2);
+    store
+        .write_grant_change(&GrantChange {
+            write: GrantWrite::Update,
+            grant: without_labels,
+            event: None,
+            audit: None,
+        })
+        .await
+        .expect("update from a copy without labels");
+
+    // `list_active_label_grants` lists the active grants of a kind that name labels, and no others.
+    for (rec, serial) in [(&s_unscoped_ssh, 401), (&s_active_db, 402)] {
+        let mut labelled = rec.clone();
+        labelled.serials.push(serial);
+        labelled.metadata["label_key"] = json!(["ssh-node-a"]);
+        store.update_grant(&labelled).await.expect("add labels");
+    }
+    let labelled = store
+        .list_active_label_grants(GrantKind::Ssh, scope_now)
+        .await
+        .expect("list_active_label_grants");
+    let own_labelled: Vec<(&str, &serde_json::Value)> = labelled
+        .iter()
+        .filter(|g| g.id.starts_with(&format!("{prefix}-scoped-")))
+        .map(|g| (g.id.as_str(), &g.metadata["label_key"]))
+        .collect();
+    assert_eq!(
+        own_labelled.into_iter().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            (s_active_ssh.id.as_str(), &all_labels),
+            (s_unscoped_ssh.id.as_str(), &json!(["ssh-node-a"])),
+        ])
+    );
+    let later = scope_now + Duration::minutes(31);
+    let expired = store
+        .list_active_label_grants(GrantKind::Ssh, later)
+        .await
+        .expect("list_active_label_grants after the end");
+    assert!(!expired
+        .iter()
+        .any(|g| g.id.starts_with(&format!("{prefix}-scoped-"))));
 
     // Revoking via `revoke_grant` atomically emits child-pod tombstones from `metadata->child_pods`.
     let revoked_scoped = store

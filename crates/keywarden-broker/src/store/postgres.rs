@@ -37,8 +37,8 @@ macro_rules! revocation_order_lock_cte {
     };
 }
 
-/// Preserves stored `child_pods`, `child_serials` and `approval_tokens` JSONB arrays on
-/// concurrent grant updates (`$8::jsonb` is the incoming metadata).
+/// Preserves stored `child_pods`, `child_serials`, `approval_tokens` and `label_key` JSONB arrays
+/// on concurrent grant updates (`$8::jsonb` is the incoming metadata).
 macro_rules! merge_grant_metadata_sql {
     () => {
         merge_grant_metadata_sql!("$8")
@@ -92,6 +92,21 @@ macro_rules! merge_grant_metadata_sql {
             "     WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' ",
             "       AND NOT jsonb_exists(", $param, "::jsonb, 'approval_tokens') ",
             "     THEN jsonb_build_object('approval_tokens', metadata->'approval_tokens') ",
+            "     ELSE '{}'::jsonb END ",
+            " || CASE ",
+            "     WHEN jsonb_typeof(metadata->'label_key') = 'array' ",
+            "       AND jsonb_typeof(", $param, "::jsonb->'label_key') = 'array' ",
+            "     THEN jsonb_build_object('label_key', COALESCE( ",
+            "       (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( ",
+            "         SELECT elem, min(ord) AS first_ord FROM ( ",
+            "           SELECT elem, ord FROM jsonb_array_elements(metadata->'label_key') WITH ORDINALITY AS a(elem, ord) ",
+            "           UNION ALL ",
+            "           SELECT elem, ord + 1000000 FROM jsonb_array_elements(", $param, "::jsonb->'label_key') WITH ORDINALITY AS b(elem, ord) ",
+            "         ) u GROUP BY elem ",
+            "       ) d), '[]'::jsonb)) ",
+            "     WHEN jsonb_typeof(metadata->'label_key') = 'array' ",
+            "       AND NOT jsonb_exists(", $param, "::jsonb, 'label_key') ",
+            "     THEN jsonb_build_object('label_key', metadata->'label_key') ",
             "     ELSE '{}'::jsonb END ",
             " || CASE ",
             "     WHEN jsonb_typeof(metadata->'cert_expires_at') = 'number' ",
@@ -713,6 +728,32 @@ fn row_to_attestation(row: &Row) -> NodeAttestationRecord {
     }
 }
 
+impl PostgresStore {
+    /// The active grants of `kind` with `key` in their metadata, oldest first.
+    async fn active_grants_with(
+        &self,
+        key: &str,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        let kind_str = kind.as_str();
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM \"grant\" \
+                     WHERE kind = $1 AND state = 'active' AND expires_at > $2 \
+                       AND jsonb_exists(metadata, $3) \
+                     ORDER BY created_at ASC",
+                    &[&kind_str, &now, &key],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl Store for PostgresStore {
     async fn ping(&self) -> Result<(), BrokerError> {
@@ -1013,21 +1054,15 @@ impl Store for PostgresStore {
         kind: GrantKind,
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
-        let kind_str = kind.as_str();
-        self.run_with_retry(|client| async move {
-            let rows = client
-                .query(
-                    "SELECT * FROM \"grant\" \
-                     WHERE kind = $1 AND state = 'active' AND expires_at > $2 \
-                       AND jsonb_exists(metadata, 'grant_scope') \
-                     ORDER BY created_at ASC",
-                    &[&kind_str, &now],
-                )
-                .await
-                .map_err(|e| self.classify_pg_error(e))?;
-            rows.iter().map(row_to_grant).collect()
-        })
-        .await
+        self.active_grants_with("grant_scope", kind, now).await
+    }
+
+    async fn list_active_label_grants(
+        &self,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.active_grants_with("label_key", kind, now).await
     }
 
     async fn list_ended_label_grants(

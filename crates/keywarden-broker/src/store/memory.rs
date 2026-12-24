@@ -80,6 +80,30 @@ impl InMemoryStore {
         self.transient_failures.store(count, Ordering::Release);
     }
 
+    /// The active grants of `kind` with `key` in their metadata, oldest first.
+    fn active_grants_with(
+        &self,
+        key: &str,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let mut out: Vec<GrantRecord> = self
+            .lock()
+            .grants
+            .values()
+            .filter(|rec| {
+                rec.kind == kind
+                    && rec.state == GrantState::Active
+                    && rec.expires_at > now
+                    && rec.metadata.get(key).is_some()
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|rec| rec.created_at);
+        Ok(out)
+    }
+
     fn check_available(&self) -> Result<(), BrokerError> {
         if self.offline.load(Ordering::Acquire) {
             return Err(BrokerError::StoreUnavailable(
@@ -148,7 +172,12 @@ fn merge_grant_metadata(
     for (k, v) in incoming_obj {
         merged.insert(k.clone(), v.clone());
     }
-    for array_key in ["child_pods", "child_serials", "approval_tokens"] {
+    for array_key in [
+        "child_pods",
+        "child_serials",
+        "approval_tokens",
+        "label_key",
+    ] {
         if let Some(stored_items) = stored.get(array_key).and_then(serde_json::Value::as_array) {
             let mut combined = stored_items.clone();
             if let Some(new_items) = incoming_obj
@@ -601,21 +630,15 @@ impl Store for InMemoryStore {
         kind: GrantKind,
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
-        self.check_available()?;
-        let g = self.lock();
-        let mut out: Vec<GrantRecord> = g
-            .grants
-            .values()
-            .filter(|rec| {
-                rec.kind == kind
-                    && rec.state == GrantState::Active
-                    && rec.expires_at > now
-                    && rec.metadata.get("grant_scope").is_some()
-            })
-            .cloned()
-            .collect();
-        out.sort_by_key(|rec| rec.created_at);
-        Ok(out)
+        self.active_grants_with("grant_scope", kind, now)
+    }
+
+    async fn list_active_label_grants(
+        &self,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.active_grants_with("label_key", kind, now)
     }
 
     async fn list_ended_label_grants(

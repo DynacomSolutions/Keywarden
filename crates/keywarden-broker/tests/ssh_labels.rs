@@ -1,7 +1,9 @@
 //! Network labels of SSH grants. A network policy reads them and opens SSH from the pod to exactly
 //! the nodes of the grant, so a certificate without its labels reaches no node.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -9,7 +11,7 @@ use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use keywarden_broker::{
     BrokerConfig, BrokerError, BrokerService, GrantKind, GrantRecord, InMemoryStore, PeerIdentity,
-    PodLabeler, RecordingPodLabeler, RevokeAccessRequest, RevokeSpool, SignerClient,
+    PodLabeler, RecordingPodLabeler, RevokeAccessRequest, RevokeRequest, RevokeSpool, SignerClient,
     SshAccessRequest, SshAccessResponse, SshLabels, StaticThreadLineageResolver, Store,
     ThreadLineage,
 };
@@ -64,6 +66,21 @@ fn open(nodes: &[&str]) -> Labels {
     labels
 }
 
+/// Something that happens at a chosen moment of a test.
+struct Action(Pin<Box<dyn Future<Output = ()> + Send>>);
+
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Action")
+    }
+}
+
+/// Never ends. Nothing else runs then, so the paused clock jumps to the end of the time limit.
+async fn hang() {
+    tokio::time::pause();
+    std::future::pending::<()>().await;
+}
+
 /// Stands in for the Kubernetes API.
 #[derive(Debug, Default)]
 struct TestLabeler {
@@ -72,8 +89,12 @@ struct TestLabeler {
     /// Errors for the next writes.
     errors: Mutex<VecDeque<BrokerError>>,
     hang: AtomicBool,
-    /// Revokes all grants of this pod right before the next write lands.
-    revoke_first: Mutex<Option<(Arc<InMemoryStore>, String, OffsetDateTime)>>,
+    removals_fail: AtomicBool,
+    removals_hang: AtomicBool,
+    /// Pods that ended. The API refuses each write to them.
+    gone: Mutex<BTreeSet<String>>,
+    /// Happens once, right before the next write lands.
+    before_write: Mutex<Option<Action>>,
 }
 
 impl TestLabeler {
@@ -107,16 +128,17 @@ impl PodLabeler for TestLabeler {
         labels: &Labels,
     ) -> Result<(), BrokerError> {
         if self.hang.load(Ordering::Acquire) {
-            // Nothing else runs now, so the paused clock jumps to the end of the time limit.
-            tokio::time::pause();
-            std::future::pending::<()>().await;
+            hang().await;
         }
         if let Some(err) = lock(&self.errors).pop_front() {
             return Err(err);
         }
-        let revoke = lock(&self.revoke_first).take();
-        if let Some((store, pod, at)) = revoke {
-            store.mark_grants_revoked(&pod, None, at).await?;
+        if lock(&self.gone).contains(pod_uid) {
+            return Err(BrokerError::ClaimMismatch("the pod ended".to_owned()));
+        }
+        let before = lock(&self.before_write).take();
+        if let Some(Action(run)) = before {
+            run.await;
         }
         self.writes.fetch_add(1, Ordering::AcqRel);
         for (key, value) in labels {
@@ -133,6 +155,12 @@ impl PodLabeler for TestLabeler {
         pod_name: Option<&str>,
         label_key: &str,
     ) -> Result<(), BrokerError> {
+        if self.removals_hang.load(Ordering::Acquire) {
+            hang().await;
+        }
+        if self.removals_fail.load(Ordering::Acquire) {
+            return Err(BrokerError::Io("no API".to_owned()));
+        }
         self.pods
             .remove_access_label(namespace, pod_uid, pod_name, label_key)
             .await
@@ -141,7 +169,7 @@ impl PodLabeler for TestLabeler {
 
 struct Env {
     dir: TempDir,
-    service: BrokerService,
+    service: Arc<BrokerService>,
     store: Arc<InMemoryStore>,
     labeler: Arc<TestLabeler>,
     clock: Arc<Mutex<OffsetDateTime>>,
@@ -263,7 +291,7 @@ impl Env {
         let user_key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).expect("key");
         Self {
             dir,
-            service,
+            service: Arc::new(service),
             store,
             labeler,
             clock,
@@ -277,8 +305,8 @@ impl Env {
         }
     }
 
-    /// Another broker on the same store that sets no SSH labels, like one from before the option.
-    fn broker_without_labels(&self) -> BrokerService {
+    /// Another broker on the same store. Without `labels` it is like one from before the option.
+    fn another_broker(&self, labels: Option<SshLabels>) -> BrokerService {
         broker(
             &self.dir,
             &self.issuers,
@@ -286,8 +314,29 @@ impl Env {
             &self.store,
             &self.labeler,
             &self.clock,
-            None,
+            labels,
         )
+    }
+
+    /// `action` happens once, right before the next label write lands.
+    fn before_next_write(&self, action: impl Future<Output = ()> + Send + 'static) {
+        *lock(&self.labeler.before_write) = Some(Action(Box::pin(action)));
+    }
+
+    /// Every grant of `pod` ends in the store.
+    fn end_grants(&self, pod: &'static str) -> impl Future<Output = ()> + Send + 'static {
+        let (store, at) = (Arc::clone(&self.store), self.now());
+        async move {
+            store
+                .mark_grants_revoked(pod, None, at)
+                .await
+                .expect("revoke");
+        }
+    }
+
+    /// Lets the time of a grant run out.
+    fn let_grants_expire(&self) {
+        *lock(&self.clock) += Duration::minutes(i64::from(MINUTES) + 1);
     }
 
     fn now(&self) -> OffsetDateTime {
@@ -407,6 +456,8 @@ impl Env {
     }
 }
 
+static SPOOLS: AtomicUsize = AtomicUsize::new(0);
+
 fn broker(
     dir: &TempDir,
     issuers: &TrustedKeyRing,
@@ -433,7 +484,8 @@ fn broker(
     cfg.static_targets = static_targets();
     cfg.lineage_resolver = Some(Arc::new(lineage));
     cfg.pod_labeler = Arc::clone(labeler) as Arc<dyn PodLabeler>;
-    let spool = dir.path().join(format!("spool-{}", labels.is_some()));
+    let spool = SPOOLS.fetch_add(1, Ordering::AcqRel);
+    let spool = dir.path().join(format!("spool-{spool}"));
     cfg.ssh_labels = labels;
     let clock = Arc::clone(clock);
     BrokerService::with_clock(
@@ -541,8 +593,86 @@ async fn the_sweep_sets_the_labels_that_failed_with_their_grant() {
     assert_eq!(env.labels("pod-1"), Labels::new(), "the API is still down");
     env.sweep().await;
     assert_eq!(env.labels("pod-1"), open(&["node-a"]));
+}
+
+#[tokio::test]
+async fn a_restarted_broker_sets_the_labels_that_failed_before() {
+    let env = Env::start().await;
+    env.labeler.fail(2);
+    env.approve("pod-1", &["node-a"]).await.expect("grant");
+    assert_eq!(env.labels("pod-1"), Labels::new());
+
+    let restarted = env.another_broker(Some(ssh_labels()));
+    restarted.sweep_stale_labels().await.expect("sweep");
+    assert_eq!(env.labels("pod-1"), open(&["node-a"]));
+}
+
+#[tokio::test]
+async fn labels_that_somebody_else_removed_come_back() {
+    let env = Env::start().await;
+    let nodes = &["node-a"];
+    let token = env.approval(TokenKind::Ssh, "parent", nodes, 30, Some("thread-parent"));
+    let request = env.request("parent", nodes, Some(MINUTES), Some(token));
+    let grant = env.service.request_ssh(peer("parent"), request).await;
+    grant.expect("grant of the parent");
+    let request = env.request("child", nodes, None, None);
+    let shared = env.service.request_ssh(peer("child"), request).await;
+    shared.expect("the child uses it");
+
+    for pod in ["parent", "child"] {
+        for key in open(nodes).keys() {
+            env.labeler
+                .pods
+                .remove_access_label("agents", pod, None, key)
+                .await
+                .expect("remove");
+        }
+        assert_eq!(env.labels(pod), Labels::new());
+    }
     env.sweep().await;
-    assert_eq!(env.writes(), 1, "nothing is left to do");
+    assert_eq!(env.labels("parent"), open(nodes));
+    assert_eq!(env.labels("child"), open(nodes));
+}
+
+#[tokio::test]
+async fn a_pod_that_ended_does_not_stop_the_others() {
+    let env = Env::start().await;
+    for pod in ["pod-1", "pod-2"] {
+        env.labeler.fail(2);
+        env.approve(pod, &["node-a"]).await.expect("grant");
+        // The sweep goes through the grants by age.
+        *lock(&env.clock) += Duration::seconds(1);
+    }
+    lock(&env.labeler.gone).insert("pod-1".to_owned());
+    env.sweep().await;
+    assert_eq!(env.labels("pod-2"), open(&["node-a"]));
+    let metrics = env.service.metrics().render_prometheus(None);
+    assert!(
+        !metrics.contains("keywarden_label_sweep_errors_total{"),
+        "a pod that ended is no error"
+    );
+}
+
+#[tokio::test]
+async fn a_revoke_that_waits_for_the_store_keeps_the_network_closed() {
+    let env = Env::start().await;
+    env.labeler.fail(2);
+    env.approve("pod-1", &["node-a"]).await.expect("grant");
+    env.store.set_offline(true);
+    let everything = RevokeRequest {
+        session: None,
+        grant_id: None,
+        serial: None,
+        nodes: Vec::new(),
+        reason: None,
+        sa_token: None,
+    };
+    let answer = env.service.revoke(peer("pod-1"), everything).await;
+    answer.expect("a revoke needs no store");
+    env.store.set_offline(false);
+    env.grant("pod-1").await;
+    env.sweep().await;
+    assert_eq!(env.labels("pod-1"), Labels::new());
 }
 
 #[tokio::test]
@@ -562,20 +692,11 @@ async fn a_label_write_that_hangs_does_not_hold_the_certificate() {
 }
 
 #[tokio::test]
-async fn a_label_that_failed_is_not_set_for_an_ended_grant_or_another_pod() {
+async fn a_label_that_failed_is_not_set_after_the_grant_ended() {
     let env = Env::start().await;
     env.labeler.fail(2);
     env.approve("pod-1", &["node-a"]).await.expect("grant");
-    env.store
-        .mark_grants_revoked("pod-1", None, env.now())
-        .await
-        .expect("revoke");
-    env.sweep().await;
-
-    env.labeler.fail(2);
-    env.approve("pod-2", &["node-a"]).await.expect("grant");
-    lock(&env.labeler.errors).push_back(BrokerError::ClaimMismatch("a new pod".to_owned()));
-    env.sweep().await;
+    env.end_grants("pod-1").await;
     env.sweep().await;
     assert_eq!(env.writes(), 0);
 }
@@ -597,7 +718,7 @@ async fn the_sweep_closes_the_network_of_an_expired_grant() {
     let env = Env::start().await;
     env.approve("pod-1", &NODES).await.expect("grant");
     assert_eq!(env.sweep().await, 0, "the grant is active");
-    *lock(&env.clock) += Duration::minutes(i64::from(MINUTES) + 1);
+    env.let_grants_expire();
     assert_eq!(env.sweep().await, 3);
     assert_eq!(env.labels("pod-1"), Labels::new());
 }
@@ -605,8 +726,7 @@ async fn the_sweep_closes_the_network_of_an_expired_grant() {
 #[tokio::test]
 async fn a_revoke_during_the_label_write_wins() {
     let env = Env::start().await;
-    *lock(&env.labeler.revoke_first) =
-        Some((Arc::clone(&env.store), "pod-1".to_owned(), env.now()));
+    env.before_next_write(env.end_grants("pod-1"));
     let refused = env
         .approve("pod-1", &["node-a"])
         .await
@@ -616,11 +736,109 @@ async fn a_revoke_during_the_label_write_wins() {
     assert!(env.counted("withdrawn"));
 }
 
+/// The sweep that ends the grant comes before its labels, and their own removal fails.
+#[tokio::test]
+async fn labels_that_land_after_the_sweep_do_not_stay() {
+    let env = Env::start().await;
+    let (end, service) = (env.end_grants("pod-1"), Arc::clone(&env.service));
+    let labeler = Arc::clone(&env.labeler);
+    env.before_next_write(async move {
+        end.await;
+        service.sweep_stale_labels().await.expect("sweep");
+        labeler.removals_fail.store(true, Ordering::Release);
+    });
+    env.approve("pod-1", &["node-a"])
+        .await
+        .expect_err("the grant ended");
+    assert_eq!(env.labels("pod-1"), open(&["node-a"]));
+
+    env.labeler.removals_fail.store(false, Ordering::Release);
+    env.sweep().await;
+    assert_eq!(env.labels("pod-1"), Labels::new());
+}
+
+#[tokio::test]
+async fn a_revoke_during_the_sweep_wins_at_once() {
+    let env = Env::start().await;
+    env.approve("pod-1", &["node-a"]).await.expect("grant");
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let end = env.end_grants("pod-1");
+    env.before_next_write(async move {
+        end.await;
+        // The broker stops now, so the part of the sweep that removes old labels does not run.
+        stop.send(true).expect("stop");
+    });
+    env.service
+        .sweep_stale_labels_with_shutdown(stopped)
+        .await
+        .expect("sweep");
+    assert_eq!(env.writes(), 2, "the sweep sets the labels again");
+    assert_eq!(env.labels("pod-1"), Labels::new());
+}
+
+#[tokio::test]
+async fn a_check_that_hangs_does_not_hold_the_certificate() {
+    let env = Env::start().await;
+    env.before_next_write(env.end_grants("pod-1"));
+    env.labeler.removals_hang.store(true, Ordering::Release);
+    let start = tokio::time::Instant::now();
+    let answer = env.approve("pod-1", &["node-a"]).await;
+    let waited = start.elapsed();
+    tokio::time::resume();
+    assert!(waited.as_secs() < 20, "the client waits 30 s: {waited:?}");
+    answer.expect("the certificate goes out");
+
+    env.labeler.removals_hang.store(false, Ordering::Release);
+    env.sweep().await;
+    assert_eq!(env.labels("pod-1"), Labels::new());
+}
+
+#[tokio::test]
+async fn labels_go_after_an_outage_that_is_longer_than_the_retries() {
+    let env = Env::start().await;
+    env.approve("pod-1", &["node-a"]).await.expect("grant");
+    env.let_grants_expire();
+    env.labeler.removals_fail.store(true, Ordering::Release);
+    for _ in 0..60 {
+        env.sweep().await;
+        *lock(&env.clock) += Duration::minutes(1);
+    }
+    assert_eq!(env.labels("pod-1"), open(&["node-a"]));
+
+    env.labeler.removals_fail.store(false, Ordering::Release);
+    env.sweep().await;
+    assert_eq!(env.labels("pod-1"), Labels::new());
+}
+
+/// Another request read the row before the amendment and writes its old copy after it.
+#[tokio::test]
+async fn an_old_copy_of_the_row_does_not_lose_a_label() {
+    let env = Env::start().await;
+    env.approve("pod-1", &["node-a"]).await.expect("grant");
+    let (store, old) = (Arc::clone(&env.store), env.grant("pod-1").await);
+    env.before_next_write(async move {
+        store.update_grant(&old).await.expect("old copy");
+    });
+    let token = env.approval(TokenKind::SshAmend, "pod-1", &["node-b"], 0, None);
+    env.service
+        .request_ssh(
+            peer("pod-1"),
+            env.request("pod-1", &NODES, Some(0), Some(token)),
+        )
+        .await
+        .expect("the approval is spent, so the amendment has to work");
+    assert_eq!(env.labels("pod-1"), open(&NODES));
+
+    env.let_grants_expire();
+    env.sweep().await;
+    assert_eq!(env.labels("pod-1"), Labels::new());
+}
+
 #[tokio::test]
 async fn a_resign_opens_the_network_of_a_grant_from_before_the_option() {
     let env = Env::start().await;
     let token = env.approval(TokenKind::Ssh, "pod-1", &NODES, MINUTES, None);
-    env.broker_without_labels()
+    env.another_broker(None)
         .request_ssh(
             peer("pod-1"),
             env.request("pod-1", &NODES, Some(MINUTES), Some(token)),
@@ -640,7 +858,7 @@ async fn a_resign_opens_the_network_of_a_grant_from_before_the_option() {
         .await
         .expect("re-sign");
     assert_eq!(env.labels("pod-1"), open(&NODES), "the grant covers both");
-    *lock(&env.clock) += Duration::minutes(i64::from(MINUTES) + 1);
+    env.let_grants_expire();
     env.sweep().await;
     assert_eq!(env.labels("pod-1"), Labels::new());
 }
@@ -682,7 +900,7 @@ async fn a_child_agent_has_the_labels_of_its_nodes_for_as_long_as_the_grant() {
 }
 
 #[tokio::test]
-async fn a_child_agent_can_use_a_grant_from_before_the_option() {
+async fn a_child_agent_reaches_every_node_of_a_grant_from_before_the_option() {
     let env = Env::start().await;
     let token = env.approval(
         TokenKind::Ssh,
@@ -691,7 +909,7 @@ async fn a_child_agent_can_use_a_grant_from_before_the_option() {
         MINUTES,
         Some("thread-parent"),
     );
-    env.broker_without_labels()
+    env.another_broker(None)
         .request_ssh(
             peer("parent"),
             env.request("parent", &NODES, Some(MINUTES), Some(token)),
@@ -702,10 +920,10 @@ async fn a_child_agent_can_use_a_grant_from_before_the_option() {
         .request_ssh(peer("child"), env.request("child", &["node-a"], None, None))
         .await
         .expect("the child uses it");
-    assert_eq!(env.labels("child"), open(&["node-a"]));
+    assert_eq!(env.labels("child"), open(&NODES));
     assert_eq!(env.labels("parent"), Labels::new());
 
-    *lock(&env.clock) += Duration::minutes(i64::from(MINUTES) + 1);
+    env.let_grants_expire();
     env.sweep().await;
     assert_eq!(env.labels("child"), Labels::new());
 }
