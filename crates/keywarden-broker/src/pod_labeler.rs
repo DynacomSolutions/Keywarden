@@ -33,6 +33,8 @@ pub(crate) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 #[async_trait]
 pub trait PodLabeler: Send + Sync + fmt::Debug {
     /// Applies `label_key = label_value` to the pod identified by `(namespace, pod_uid, pod_name)`.
+    ///
+    /// Fails with [`BrokerError::ClaimMismatch`] when that pod ended.
     async fn apply_access_label(
         &self,
         namespace: &str,
@@ -484,9 +486,14 @@ impl KubePodLabeler {
                     BrokerError::Io("Kubernetes API pod label patch timed out".to_owned())
                 })??;
 
-        // Removing a label from a pod that no longer exists is a no-op.
-        if status == 404 && labels.iter().all(|(_, value)| value.is_none()) {
-            return Ok(());
+        if status == 404 {
+            // Removing a label from a pod that no longer exists is a no-op.
+            if labels.iter().all(|(_, value)| value.is_none()) {
+                return Ok(());
+            }
+            return Err(BrokerError::ClaimMismatch(format!(
+                "Kubernetes pod '{namespace}/{pod_name}' does not exist (HTTP 404)"
+            )));
         }
 
         // Kubernetes rejects a merge patch whose immutable metadata.uid disagrees with the
@@ -1407,10 +1414,10 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let token_path = write_token(&dir, "secret-token-never-leak");
 
-        for status in [
-            "403 Forbidden",
-            "404 Not Found",
-            "500 Internal Server Error",
+        for (status, code) in [
+            ("403 Forbidden", "io_error"),
+            ("404 Not Found", "claim_mismatch"),
+            ("500 Internal Server Error", "io_error"),
         ] {
             let (base_url, _captured, _hits, handle) =
                 spawn_mock_kube_api(status, r#"{"kind":"Status","status":"Failure"}"#.to_owned())
@@ -1435,7 +1442,7 @@ mod tests {
                 .expect_err("non-2xx must return BrokerError");
             handle.abort();
 
-            assert_eq!(err.code(), "io_error");
+            assert_eq!(err.code(), code);
             let code_prefix = &status[..3];
             assert!(
                 err.to_string().contains(code_prefix),
@@ -1742,7 +1749,7 @@ mod tests {
             .await
             .expect_err("404 on apply must fail");
         handle.abort();
-        assert_eq!(err.code(), "io_error");
+        assert_eq!(err.code(), "claim_mismatch");
         assert!(err.to_string().contains("404"));
     }
 }

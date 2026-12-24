@@ -80,6 +80,30 @@ impl InMemoryStore {
         self.transient_failures.store(count, Ordering::Release);
     }
 
+    /// The active grants of `kind` with `key` in their metadata, oldest first.
+    fn active_grants_with(
+        &self,
+        key: &str,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let mut out: Vec<GrantRecord> = self
+            .lock()
+            .grants
+            .values()
+            .filter(|rec| {
+                rec.kind == kind
+                    && rec.state == GrantState::Active
+                    && rec.expires_at > now
+                    && rec.metadata.get(key).is_some()
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|rec| rec.created_at);
+        Ok(out)
+    }
+
     fn check_available(&self) -> Result<(), BrokerError> {
         if self.offline.load(Ordering::Acquire) {
             return Err(BrokerError::StoreUnavailable(
@@ -132,10 +156,10 @@ fn check_update_allowed(g: &Inner, grant: &GrantRecord) -> Result<(), BrokerErro
     }
 }
 
-/// Returns `grant` with the serials, `child_pods`, and `approval_tokens` already stored on
-/// the row preserved first, so an update never drops a serial, child pod, or approval token
-/// that a concurrent re-sign, extend, amend, or delegated grant wrote (the Postgres store does
-/// the same in SQL).
+/// Returns `grant` with the serials, `child_pods`, `approval_tokens` and `label_key` list already
+/// stored on the row preserved first, so an update never drops a serial, child pod, approval token
+/// or pod label that a concurrent re-sign, extend, amend, or delegated grant wrote (the Postgres
+/// store does the same in SQL).
 fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
     let mut merged = grant.clone();
     if let Some(stored) = g.grants.get(&grant.id) {
@@ -147,7 +171,7 @@ fn with_stored_serials(g: &Inner, grant: &GrantRecord) -> GrantRecord {
         }
         merged.serials = serials;
 
-        for array_key in ["child_pods", "approval_tokens"] {
+        for array_key in ["child_pods", "approval_tokens", "label_key"] {
             if let Some(stored_items) = stored
                 .metadata
                 .get(array_key)
@@ -397,21 +421,15 @@ impl Store for InMemoryStore {
         kind: GrantKind,
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
-        self.check_available()?;
-        let g = self.lock();
-        let mut out: Vec<GrantRecord> = g
-            .grants
-            .values()
-            .filter(|rec| {
-                rec.kind == kind
-                    && rec.state == GrantState::Active
-                    && rec.expires_at > now
-                    && rec.metadata.get("grant_scope").is_some()
-            })
-            .cloned()
-            .collect();
-        out.sort_by_key(|rec| rec.created_at);
-        Ok(out)
+        self.active_grants_with("grant_scope", kind, now)
+    }
+
+    async fn list_active_label_grants(
+        &self,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.active_grants_with("label_key", kind, now)
     }
 
     async fn list_ended_label_grants(

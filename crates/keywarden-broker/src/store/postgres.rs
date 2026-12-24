@@ -36,73 +36,57 @@ macro_rules! revocation_order_lock_cte {
     };
 }
 
-/// Preserves stored `child_pods` and `approval_tokens` JSONB arrays on concurrent grant updates
-/// (`$8::jsonb` is the incoming metadata).
+/// SQL that keeps the stored items of one JSONB array of `metadata` (`$8::jsonb` is the incoming
+/// metadata).
+macro_rules! keep_metadata_array_sql {
+    ($key:literal) => {
+        concat!(
+            " || CASE \
+               WHEN jsonb_typeof(metadata->'",
+            $key,
+            "') = 'array' AND jsonb_typeof($8::jsonb->'",
+            $key,
+            "') = 'array' \
+               THEN jsonb_build_object('",
+            $key,
+            "', COALESCE( \
+                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
+                   SELECT elem, min(ord) AS first_ord FROM ( \
+                     SELECT elem, ord FROM jsonb_array_elements(metadata->'",
+            $key,
+            "') WITH ORDINALITY AS a(elem, ord) \
+                     UNION ALL \
+                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'",
+            $key,
+            "') WITH ORDINALITY AS b(elem, ord) \
+                   ) u GROUP BY elem \
+                 ) d), '[]'::jsonb)) \
+               WHEN jsonb_typeof(metadata->'",
+            $key,
+            "') = 'array' AND NOT jsonb_exists($8::jsonb, '",
+            $key,
+            "') \
+               THEN jsonb_build_object('",
+            $key,
+            "', metadata->'",
+            $key,
+            "') \
+               ELSE '{}'::jsonb END"
+        )
+    };
+}
+
+/// Preserves the stored `child_pods`, `approval_tokens` and `label_key` JSONB arrays on concurrent
+/// grant updates (`$8::jsonb` is the incoming metadata).
 macro_rules! merge_grant_metadata_sql {
     () => {
-        "CASE \
-           WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
-             AND jsonb_typeof($8::jsonb->'approval_tokens') = 'array' \
-           THEN jsonb_set( \
-             CASE \
-               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                 AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
-               THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
-                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                   SELECT elem, min(ord) AS first_ord FROM ( \
-                     SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
-                     UNION ALL \
-                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
-                   ) u GROUP BY elem \
-                 ) d), '[]'::jsonb)) \
-               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                 AND NOT jsonb_exists($8::jsonb, 'child_pods') \
-               THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
-               ELSE $8::jsonb END, \
-             '{approval_tokens}', COALESCE( \
-               (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                 SELECT elem, min(ord) AS first_ord FROM ( \
-                   SELECT elem, ord FROM jsonb_array_elements(metadata->'approval_tokens') WITH ORDINALITY AS a(elem, ord) \
-                   UNION ALL \
-                   SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'approval_tokens') WITH ORDINALITY AS b(elem, ord) \
-                 ) u GROUP BY elem \
-               ) d), '[]'::jsonb)) \
-           WHEN jsonb_typeof(metadata->'approval_tokens') = 'array' \
-             AND NOT jsonb_exists($8::jsonb, 'approval_tokens') \
-           THEN jsonb_set( \
-             CASE \
-               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                 AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
-               THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
-                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                   SELECT elem, min(ord) AS first_ord FROM ( \
-                     SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
-                     UNION ALL \
-                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
-                   ) u GROUP BY elem \
-                 ) d), '[]'::jsonb)) \
-               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                 AND NOT jsonb_exists($8::jsonb, 'child_pods') \
-               THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
-               ELSE $8::jsonb END, \
-             '{approval_tokens}', metadata->'approval_tokens') \
-           ELSE \
-             CASE \
-               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                 AND jsonb_typeof($8::jsonb->'child_pods') = 'array' \
-               THEN jsonb_set($8::jsonb, '{child_pods}', COALESCE( \
-                 (SELECT jsonb_agg(elem ORDER BY first_ord) FROM ( \
-                   SELECT elem, min(ord) AS first_ord FROM ( \
-                     SELECT elem, ord FROM jsonb_array_elements(metadata->'child_pods') WITH ORDINALITY AS a(elem, ord) \
-                     UNION ALL \
-                     SELECT elem, ord + 1000000 FROM jsonb_array_elements($8::jsonb->'child_pods') WITH ORDINALITY AS b(elem, ord) \
-                   ) u GROUP BY elem \
-                 ) d), '[]'::jsonb)) \
-               WHEN jsonb_typeof(metadata->'child_pods') = 'array' \
-                 AND NOT jsonb_exists($8::jsonb, 'child_pods') \
-               THEN jsonb_set($8::jsonb, '{child_pods}', metadata->'child_pods') \
-               ELSE $8::jsonb END \
-         END"
+        concat!(
+            "CASE WHEN jsonb_typeof($8::jsonb) = 'object' THEN ($8::jsonb",
+            keep_metadata_array_sql!("child_pods"),
+            keep_metadata_array_sql!("approval_tokens"),
+            keep_metadata_array_sql!("label_key"),
+            ") ELSE $8::jsonb END"
+        )
     };
 }
 use crate::store::{
@@ -552,6 +536,32 @@ fn row_to_attestation(row: &Row) -> NodeAttestationRecord {
     }
 }
 
+impl PostgresStore {
+    /// The active grants of `kind` with `key` in their metadata, oldest first.
+    async fn active_grants_with(
+        &self,
+        key: &str,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        let kind_str = kind.as_str();
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM \"grant\" \
+                     WHERE kind = $1 AND state = 'active' AND expires_at > $2 \
+                       AND jsonb_exists(metadata, $3) \
+                     ORDER BY created_at ASC",
+                    &[&kind_str, &now, &key],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl Store for PostgresStore {
     async fn ping(&self) -> Result<(), BrokerError> {
@@ -812,21 +822,15 @@ impl Store for PostgresStore {
         kind: GrantKind,
         now: OffsetDateTime,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
-        let kind_str = kind.as_str();
-        self.run_with_retry(|client| async move {
-            let rows = client
-                .query(
-                    "SELECT * FROM \"grant\" \
-                     WHERE kind = $1 AND state = 'active' AND expires_at > $2 \
-                       AND jsonb_exists(metadata, 'grant_scope') \
-                     ORDER BY created_at ASC",
-                    &[&kind_str, &now],
-                )
-                .await
-                .map_err(|e| self.classify_pg_error(e))?;
-            rows.iter().map(row_to_grant).collect()
-        })
-        .await
+        self.active_grants_with("grant_scope", kind, now).await
+    }
+
+    async fn list_active_label_grants(
+        &self,
+        kind: GrantKind,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.active_grants_with("label_key", kind, now).await
     }
 
     async fn list_ended_label_grants(

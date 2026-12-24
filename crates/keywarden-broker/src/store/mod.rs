@@ -503,6 +503,17 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// Lists the active grants of `kind` that name pod labels (`label_key` in their metadata),
+    /// so that the label sweep can set them again. The default returns no rows, so a driver that
+    /// does not override it never repairs a label.
+    async fn list_active_label_grants(
+        &self,
+        _kind: GrantKind,
+        _now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        Ok(Vec::new())
+    }
+
     /// Lists grants that carry a pod access label and are no longer active, for the label sweep.
     ///
     /// A grant is listed when it ended at or after `since` and its `id` sorts after `after_id`:
