@@ -41,8 +41,9 @@ pub use pod_lineage::{
     DEFAULT_LINEAGE_ANNOTATION_PREFIX,
 };
 pub use rpc::{
-    publish_symlink_atomically, AgentRequest, AgentResponse, AgentServer, AgentServerConfig,
-    CancellationRequest, CancellationResponse, NodeRequest, NodeResponse, NodeServer,
+    probe_agent_canary, probe_agent_status_canary, publish_symlink_atomically, AgentRequest,
+    AgentResponse, AgentServer, AgentServerConfig, CancellationRequest, CancellationResponse,
+    NodeRequest, NodeResponse, NodeServer,
 };
 pub use sa_verifier::{NamespaceRestrictedVerifier, TokenReviewVerifier, DEFAULT_SA_DIR};
 pub use secrets_gate_client::{SecretsGateClient, SecretsGateTransport};

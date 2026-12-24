@@ -39,6 +39,8 @@ use crate::service::{
 use crate::store::RevocationRecord;
 
 const MAX_REQ_BYTES: u64 = 256 * 1024;
+/// Maximum response line size accepted by the broker self-canary probe.
+const MAX_CANARY_RESPONSE_BYTES: u64 = 64 * 1024;
 const MAX_CONNS: usize = 128;
 /// Maximum concurrent agent connections per pod UID, inside the global limit.
 pub const MAX_CONNS_PER_POD: usize = 8;
@@ -543,6 +545,70 @@ impl AgentServer {
             handle_agent_conn(stream, svc, resolver, limiter).await;
         });
     }
+}
+
+async fn send_canary_request(socket_path: &Path, payload: &[u8]) -> Option<AgentResponse> {
+    let stream = UnixStream::connect(socket_path).await.ok()?;
+    let (read_half, mut write_half) = stream.into_split();
+    write_half.write_all(payload).await.ok()?;
+    write_half.flush().await.ok()?;
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let n = (&mut reader)
+        .take(MAX_CANARY_RESPONSE_BYTES + 1)
+        .read_line(&mut line)
+        .await
+        .ok()?;
+    if n == 0 || (n as u64) > MAX_CANARY_RESPONSE_BYTES {
+        return None;
+    }
+    serde_json::from_str::<AgentResponse>(line.trim()).ok()
+}
+
+/// Probes the broker's real agent Unix socket with `{"op":"status"}\n`.
+///
+/// Verifies the broker accept loop, PostgreSQL `ping`, and signer `healthz`.
+/// Does not cover TokenReview or Kubernetes pod lineage.
+///
+/// Returns `true` only if the broker responds within `timeout` with a bounded JSON
+/// line that parses as `AgentResponse::Status { ok: true, .. }`.
+pub async fn probe_agent_status_canary(socket_path: &Path, timeout: Duration) -> bool {
+    tokio::time::timeout(
+        timeout,
+        send_canary_request(socket_path, b"{\"op\":\"status\"}\n"),
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|resp| matches!(resp, AgentResponse::Status { ok: true, .. }))
+}
+
+/// Probes both this broker's own socket (`pod_socket_path`) and the shared stable
+/// symlink (`stable_link_path`) under a single shared `timeout`.
+///
+/// Checks `{"op":"status"}\n` on `pod_socket_path` (strictly
+/// `AgentResponse::Status { ok: true, .. }`) and `{"op":"healthz"}\n` on
+/// `stable_link_path` (strictly `AgentResponse::Healthz { ok: true, .. }`).
+///
+/// This verifies the stable socket link, broker accept loop, PostgreSQL `ping`,
+/// and signer `healthz`. It does not cover TokenReview or Kubernetes pod lineage.
+pub async fn probe_agent_canary(
+    pod_socket_path: &Path,
+    stable_link_path: &Path,
+    timeout: Duration,
+) -> bool {
+    let probe = async {
+        let status_ok = send_canary_request(pod_socket_path, b"{\"op\":\"status\"}\n")
+            .await
+            .is_some_and(|resp| matches!(resp, AgentResponse::Status { ok: true, .. }));
+        if !status_ok {
+            return false;
+        }
+        send_canary_request(stable_link_path, b"{\"op\":\"healthz\"}\n")
+            .await
+            .is_some_and(|resp| matches!(resp, AgentResponse::Healthz { ok: true, .. }))
+    };
+    tokio::time::timeout(timeout, probe).await.unwrap_or(false)
 }
 
 /// Atomically updates `stable_link_path` to point to `target_socket_path` via

@@ -289,6 +289,9 @@ pub struct BrokerConfig {
     /// Zero disables the cache. Only ready, unexpired records are cached.
     pub attestation_cache_seconds: i64,
     pub sa_verifier: Option<Arc<dyn ServiceAccountVerifier>>,
+    /// This broker pod's own Kubernetes UID (`POD_UID`), used exclusively to allow the
+    /// in-process self-canary `status` probe without a secondary SA token.
+    pub self_pod_uid: Option<String>,
     /// Optional verifier resolving trusted pod thread lineage annotations.
     pub lineage_resolver: Option<Arc<dyn ThreadLineageResolver>>,
     /// Pinned agent-resource key for the private T3 SSH denial listener.
@@ -336,6 +339,7 @@ impl fmt::Debug for BrokerConfig {
             .field("max_grant_minutes", &self.max_grant_minutes)
             .field("max_window_minutes", &self.max_window_minutes)
             .field("has_sa_verifier", &self.sa_verifier.is_some())
+            .field("has_self_pod_uid", &self.self_pod_uid.is_some())
             .field("has_lineage_resolver", &self.lineage_resolver.is_some())
             .field("has_db_gate", &self.db_gate.is_some())
             .field("has_secrets_gate", &self.secrets_gate.is_some())
@@ -376,6 +380,7 @@ impl BrokerConfig {
             attestation_clock_skew_seconds: DEFAULT_ATTESTATION_SKEW_SECONDS,
             attestation_cache_seconds: DEFAULT_ATTESTATION_CACHE_SECONDS,
             sa_verifier: None,
+            self_pod_uid: None,
             lineage_resolver: None,
             t3_ssh_evidence_key: None,
             t3_ssh_check: None,
@@ -1766,6 +1771,22 @@ impl BrokerService {
         rendered
     }
 
+    /// Returns `true` only when the kernel-verified peer credentials match this
+    /// broker process itself (PID, EUID, and configured `self_pod_uid`).
+    fn is_self_canary_peer(&self, peer: &PeerIdentity) -> bool {
+        #[cfg(unix)]
+        let same_euid = peer.uid == rustix::process::geteuid().as_raw();
+        #[cfg(not(unix))]
+        let same_euid = false;
+
+        peer.pid == std::process::id()
+            && same_euid
+            && !peer.pod_uid.is_empty()
+            && self.cfg.self_pod_uid.as_deref().is_some_and(|configured| {
+                !configured.is_empty() && configured.eq_ignore_ascii_case(&peer.pod_uid)
+            })
+    }
+
     /// Handles `status` for a caller pod.
     pub async fn status(
         &self,
@@ -1773,7 +1794,12 @@ impl BrokerService {
         sa_token: Option<&str>,
     ) -> Result<StatusResponse, BrokerError> {
         let t0 = Instant::now();
-        verify_secondary_sa_token(self.cfg.sa_verifier.as_deref(), sa_token, &mut peer)?;
+        // Only `status` may bypass secondary SA token verification, and only for
+        // the broker's own in-process self-canary probe verified by kernel creds.
+        let is_self_canary = sa_token.is_none() && self.is_self_canary_peer(&peer);
+        if !is_self_canary {
+            verify_secondary_sa_token(self.cfg.sa_verifier.as_deref(), sa_token, &mut peer)?;
+        }
         let res = self.status_inner(&peer).await;
         self.metrics
             .observe_request("broker", "status", t0.elapsed().as_secs_f64());
