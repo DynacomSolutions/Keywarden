@@ -845,7 +845,10 @@ where
         }
     };
 
-    let self_pod_uid = pod_uid.clone().filter(|s| !s.is_empty());
+    let self_pod_uid = pod_uid
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     Ok(BrokerParse::Run(Box::new(BrokerCli {
         socket_dir: socket_dir.ok_or_else(|| "missing --socket-dir".to_owned())?,
         pod_uid: pod_uid.unwrap_or_else(|| format!("pid-{}", std::process::id())),
@@ -1223,7 +1226,8 @@ where
         const CANARY_INTERVAL: Duration = Duration::from_secs(60);
         const CANARY_TIMEOUT: Duration = Duration::from_secs(10);
         const CANARY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-        let canary_socket = agent_server.pod_socket_path().to_path_buf();
+        let canary_pod_socket = agent_server.pod_socket_path().to_path_buf();
+        let canary_stable_link = agent_server.stable_link_path().to_path_buf();
         let canary_svc = Arc::clone(&service);
         let mut canary_rx = shutdown_rx.clone();
         let mut canary_handle = tokio::spawn(async move {
@@ -1240,8 +1244,9 @@ where
                         if *canary_rx.borrow() {
                             break;
                         }
-                        let ok = keywarden_broker::probe_agent_status_canary(
-                            &canary_socket,
+                        let ok = keywarden_broker::probe_agent_canary(
+                            &canary_pod_socket,
+                            &canary_stable_link,
                             CANARY_TIMEOUT,
                         )
                         .await;
@@ -2320,6 +2325,31 @@ mod tests {
             BrokerParse::Run(cli) => Ok(cli),
             BrokerParse::Help => Err("help".to_owned()),
         }
+    }
+
+    #[test]
+    fn broker_self_pod_uid_parsing_and_normalization() {
+        let parse_with_env = |extra: &[&'static str], env_uid: Option<&str>| {
+            let mut args = base_broker_args();
+            args.extend_from_slice(extra);
+            match parse_broker_args(args.into_iter(), env_uid.map(str::to_owned))
+                .expect("parse broker args")
+            {
+                BrokerParse::Run(cli) => cli.self_pod_uid,
+                BrokerParse::Help => panic!("unexpected help"),
+            }
+        };
+
+        assert_eq!(parse_with_env(&[], None), None);
+        assert_eq!(parse_with_env(&[], Some("")), None);
+        assert_eq!(
+            parse_with_env(&[], Some("12345678-ABCD-EF01-2345-6789ABCDEF01")),
+            Some("12345678-abcd-ef01-2345-6789abcdef01".to_owned())
+        );
+        assert_eq!(
+            parse_with_env(&["--pod-uid", "OVERRIDE-UID"], Some("env-uid")),
+            Some("override-uid".to_owned())
+        );
     }
 
     #[test]

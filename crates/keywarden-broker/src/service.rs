@@ -1782,7 +1782,9 @@ impl BrokerService {
         peer.pid == std::process::id()
             && same_euid
             && !peer.pod_uid.is_empty()
-            && self.cfg.self_pod_uid.as_deref() == Some(peer.pod_uid.as_str())
+            && self.cfg.self_pod_uid.as_deref().is_some_and(|configured| {
+                !configured.is_empty() && configured.eq_ignore_ascii_case(&peer.pod_uid)
+            })
     }
 
     /// Handles `status` for a caller pod.

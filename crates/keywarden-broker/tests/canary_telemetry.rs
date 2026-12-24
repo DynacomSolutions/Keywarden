@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use keywarden_broker::{
-    probe_agent_status_canary, AgentServer, AgentServerConfig, BrokerConfig, BrokerError,
-    BrokerService, InMemoryStore, PeerIdentity, RevokeAccessRequest, RevokeRequest, RevokeSpool,
-    ServiceAccountClaims, ServiceAccountVerifier, SignerClient, SshAccessRequest,
-    StaticPeerIdentityResolver,
+    probe_agent_canary, probe_agent_status_canary, publish_symlink_atomically, AgentServer,
+    AgentServerConfig, BrokerConfig, BrokerError, BrokerService, InMemoryStore, PeerIdentity,
+    RevokeAccessRequest, RevokeRequest, RevokeSpool, ServiceAccountClaims, ServiceAccountVerifier,
+    SignerClient, SshAccessRequest, StaticPeerIdentityResolver,
 };
 use keywarden_signer::{
     CaSigner, NodeKeyRing, ServerConfig, SignerConfig, SignerServer, SignerService,
@@ -125,6 +125,7 @@ async fn real_socket_self_canary_succeeds_with_sa_verifier_and_tracks_failure() 
     let agent_server = AgentServer::bind(&agent_cfg, Arc::clone(&service), resolver, ready)
         .expect("bind agent server");
     let pod_sock = agent_server.pod_socket_path().to_path_buf();
+    let stable_link = agent_server.stable_link_path().to_path_buf();
     agent_server
         .publish_after_warm_readiness()
         .await
@@ -133,9 +134,9 @@ async fn real_socket_self_canary_succeeds_with_sa_verifier_and_tracks_failure() 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(agent_server.serve(shutdown_rx));
 
-    // Success path over the real Unix socket with sa_verifier enabled.
-    let ok = probe_agent_status_canary(&pod_sock, Duration::from_secs(5)).await;
-    assert!(ok, "self-canary status probe must succeed");
+    // Success path over the real Unix socket + stable symlink with sa_verifier enabled.
+    let ok = probe_agent_canary(&pod_sock, &stable_link, Duration::from_secs(5)).await;
+    assert!(ok, "self-canary status + stable link probe must succeed");
     service.metrics().record_canary(ok, 1_700_000_500);
 
     let metrics_ok = service.render_metrics().await;
@@ -216,6 +217,30 @@ async fn self_canary_rejects_mismatched_pid_uid_pod_uid_and_non_status_ops() {
         .expect_err("missing self_pod_uid must fail closed");
     assert_eq!(err.code(), "unauthorized_peer");
 
+    // Empty self_pod_uid fails closed even when pid and uid match.
+    let service_empty_uid = make_broker_service(&work, &signer_sock, Some(""), true);
+    let err = service_empty_uid
+        .status(self_peer(""), None)
+        .await
+        .expect_err("empty self_pod_uid must fail closed");
+    assert_eq!(err.code(), "unauthorized_peer");
+
+    // Explicit sa_token (empty or non-empty) must NOT use self-canary bypass.
+    for tok in ["", "x"] {
+        let err = service
+            .status(self_peer(SELF_POD_UID), Some(tok))
+            .await
+            .expect_err("explicit sa_token must be verified");
+        assert_eq!(err.code(), "unauthorized_peer");
+    }
+
+    // Uppercase peer pod_uid matches lowercase self_pod_uid.
+    let service_lower = make_broker_service(&work, &signer_sock, Some("abc-123"), true);
+    service_lower
+        .status(self_peer("ABC-123"), None)
+        .await
+        .expect("case-insensitive self_pod_uid match must succeed");
+
     // Non-status ops MUST still reject the self-canary peer without sa_token.
     let err = service
         .revoke(
@@ -265,4 +290,114 @@ async fn self_canary_rejects_mismatched_pid_uid_pod_uid_and_non_status_ops() {
         .await
         .expect_err("request_ssh must still require sa_token");
     assert_eq!(err.code(), "unauthorized_peer");
+}
+
+#[tokio::test]
+async fn probe_agent_canary_detects_dangling_link_and_allows_surge_rollout() {
+    let work = TempDir::new().expect("tempdir");
+    let (signer_sock, _signer_thread) = start_test_signer(&work);
+    let svc_a = make_broker_service(&work, &signer_sock, Some("a1"), true);
+    let ready_a = Arc::new(AtomicBool::new(false));
+    let cfg_a = AgentServerConfig::new(work.path(), "a1");
+    let server_a = AgentServer::bind(
+        &cfg_a,
+        Arc::clone(&svc_a),
+        StaticPeerIdentityResolver::new("a1").into_arc(),
+        ready_a,
+    )
+    .expect("bind server A");
+    let sock_a = server_a.pod_socket_path().to_path_buf();
+    let stable_link = server_a.stable_link_path().to_path_buf();
+    server_a
+        .publish_after_warm_readiness()
+        .await
+        .expect("publish A");
+    let (tx_a, rx_a) = watch::channel(false);
+    let task_a = tokio::spawn(server_a.serve(rx_a));
+
+    // Missing stable link -> canary returns false and records 0.
+    std::fs::remove_file(&stable_link).expect("remove stable link");
+    let ok = probe_agent_canary(&sock_a, &stable_link, Duration::from_secs(2)).await;
+    assert!(!ok, "missing stable link must fail canary");
+    svc_a.metrics().record_canary(ok, 1_700_000_600);
+    assert!(svc_a
+        .render_metrics()
+        .await
+        .contains("keywarden_canary_success 0\n"));
+
+    // Dangling stable link -> canary returns false.
+    publish_symlink_atomically(&work.path().join("dead.sock"), &stable_link)
+        .expect("point stable link at dead socket");
+    assert!(
+        !probe_agent_canary(&sock_a, &stable_link, Duration::from_secs(2)).await,
+        "dangling stable link must fail canary"
+    );
+
+    // Surge rollout: stable link points to live server B (different pod UID) -> canary succeeds
+    // because A sends status to its own socket and tokenless healthz to the stable link.
+    let svc_b = make_broker_service(&work, &signer_sock, Some("b2"), true);
+    let ready_b = Arc::new(AtomicBool::new(false));
+    let cfg_b = AgentServerConfig::new(work.path(), "b2");
+    let server_b = AgentServer::bind(
+        &cfg_b,
+        Arc::clone(&svc_b),
+        StaticPeerIdentityResolver::new("b2").into_arc(),
+        ready_b,
+    )
+    .expect("bind server B");
+    server_b
+        .publish_after_warm_readiness()
+        .await
+        .expect("publish B");
+    let (tx_b, rx_b) = watch::channel(false);
+    let task_b = tokio::spawn(server_b.serve(rx_b));
+
+    let ok_surge = probe_agent_canary(&sock_a, &stable_link, Duration::from_secs(2)).await;
+    assert!(
+        ok_surge,
+        "surge rollout with live server B owning stable link must pass canary"
+    );
+    svc_a.metrics().record_canary(ok_surge, 1_700_000_660);
+    assert!(svc_a
+        .render_metrics()
+        .await
+        .contains("keywarden_canary_success 1\n"));
+
+    let _ = tx_a.send(true);
+    let _ = tx_b.send(true);
+    let _ = task_a.await;
+    let _ = task_b.await;
+}
+
+#[tokio::test]
+async fn probe_agent_status_canary_fails_on_hung_accept_and_oversized_reply() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+
+    let work = TempDir::new().expect("tempdir");
+
+    // Hung listener: binds socket and never accepts/responds.
+    let hung_sock = work.path().join("hung.sock");
+    let _hung_listener = UnixListener::bind(&hung_sock).expect("bind hung listener");
+    assert!(
+        !probe_agent_status_canary(&hung_sock, Duration::from_millis(150)).await,
+        "hung listener must fail at timeout"
+    );
+
+    // Oversized reply (> 64 KiB) fails cleanly without hanging or OOM.
+    let big_sock = work.path().join("big.sock");
+    let big_listener = UnixListener::bind(&big_sock).expect("bind big listener");
+    let responder = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = big_listener.accept().await {
+            let mut payload = vec![b'a'; 70 * 1024];
+            payload.push(b'\n');
+            let _ = stream.write_all(&payload).await;
+            let _ = stream.flush().await;
+        }
+    });
+    assert!(
+        !probe_agent_status_canary(&big_sock, Duration::from_secs(2)).await,
+        "oversized reply must fail cleanly"
+    );
+    let _ = responder.await;
 }
