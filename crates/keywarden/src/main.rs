@@ -20,7 +20,7 @@ use keywarden_broker::{
     GwsGateClient, InMemoryStore, KubePodLabeler, KubePodLineageResolver,
     LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeServer,
     PostgresConfig, PostgresStore, RevokeSpool, SecretsGateClient, ShadowServer, SignerClient,
-    Store, T3SshCheckClient, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX,
+    SshLabels, Store, T3SshCheckClient, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX,
     DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_LINEAGE_ANNOTATION_PREFIX, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
@@ -153,7 +153,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--ssh-label-prefix <prefix> [--ssh-owner-label <key>=<value>]]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -408,6 +408,7 @@ struct BrokerCli {
     metrics_targets: BTreeMap<String, Vec<u16>>,
     access_label_prefix: String,
     kube_pod_labeler: bool,
+    ssh_labels: Option<SshLabels>,
     kube_pod_lineage: bool,
     kube_pod_lineage_prefix: String,
     t3_ssh_cancellation: Option<(PathBuf, u32, PathBuf)>,
@@ -483,6 +484,8 @@ where
     let mut metrics_targets: BTreeMap<String, Vec<u16>> = BTreeMap::new();
     let mut access_label_prefix = DEFAULT_ACCESS_LABEL_PREFIX.to_owned();
     let mut kube_pod_labeler = false;
+    let mut ssh_label_prefix: Option<String> = None;
+    let mut ssh_owner_label: Option<(String, String)> = None;
     let mut kube_pod_lineage = false;
     let mut cancel_socket = None;
     let mut cancel_peer_uid = None;
@@ -624,6 +627,14 @@ where
                 access_label_prefix = val;
             }
             "--kube-pod-labeler" => kube_pod_labeler = true,
+            "--ssh-label-prefix" => ssh_label_prefix = Some(next_val("--ssh-label-prefix")?),
+            "--ssh-owner-label" => {
+                let raw = next_val("--ssh-owner-label")?;
+                let (key, value) = raw.split_once('=').ok_or_else(|| {
+                    format!("invalid --ssh-owner-label '{raw}', expected <key>=<value>")
+                })?;
+                ssh_owner_label = Some((key.to_owned(), value.to_owned()));
+            }
             "--kube-pod-lineage" => kube_pod_lineage = true,
             "--t3-ssh-cancel-socket" => {
                 cancel_socket = Some(PathBuf::from(next_val("--t3-ssh-cancel-socket")?));
@@ -675,6 +686,23 @@ where
             return Err("--require-sa-token needs at least one --allowed-namespace".to_owned());
         }
     }
+
+    let ssh_labels = match (ssh_label_prefix, ssh_owner_label) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err("--ssh-owner-label requires --ssh-label-prefix".to_owned());
+        }
+        // Without them no pod can be labelled, and every SSH grant would open no network.
+        (Some(_), _) if !kube_pod_labeler || !require_sa_token => {
+            return Err(
+                "--ssh-label-prefix requires --kube-pod-labeler and --require-sa-token".to_owned(),
+            );
+        }
+        (Some(prefix), owner) => Some(
+            SshLabels::new(prefix, owner)
+                .map_err(|e| format!("invalid SSH network labels: {e}"))?,
+        ),
+    };
 
     if shadow_socket.is_some() && allowed_shadow_uid.is_none() {
         return Err("--shadow-socket requires --allowed-shadow-uid".to_owned());
@@ -758,6 +786,7 @@ where
         metrics_targets,
         access_label_prefix,
         kube_pod_labeler,
+        ssh_labels,
         kube_pod_lineage,
         kube_pod_lineage_prefix,
         t3_ssh_cancellation,
@@ -852,6 +881,7 @@ where
         metrics_targets,
         access_label_prefix,
         kube_pod_labeler,
+        ssh_labels,
         kube_pod_lineage,
         kube_pod_lineage_prefix,
         t3_ssh_cancellation,
@@ -935,6 +965,7 @@ where
     broker_cfg.attestation_cache_seconds = attestation_cache_seconds;
     broker_cfg.metrics_targets = metrics_targets;
     broker_cfg.access_label_prefix = access_label_prefix;
+    broker_cfg.ssh_labels = ssh_labels;
     if kube_pod_labeler {
         let labeler = KubePodLabeler::in_cluster().map_err(|e| e.to_string())?;
         broker_cfg.pod_labeler = Arc::new(labeler);
@@ -2680,6 +2711,59 @@ mod tests {
         assert!(run(["keywarden", "broker", "--help"].into_iter())
             .expect("broker help succeeds")
             .contains("--kube-pod-labeler"));
+    }
+
+    #[test]
+    fn broker_ssh_label_flags_need_a_labeler_and_a_verified_pod() {
+        let parse = |extra: &str| {
+            let base = "--socket-dir /run/kw --signer-socket /run/signer.sock --signer-uid 1000 \
+                        --spool-dir /var/spool/kw --metrics-addr 127.0.0.1:9100 \
+                        --deployment-id dep-1 --issuer-keys /etc/kw/issuer.json \
+                        --node-keys /etc/kw/nodes.json --in-memory-store ";
+            let args = format!("{base}{extra}");
+            match parse_broker_args(args.split_whitespace(), Some("pod-1".to_owned())) {
+                Ok(BrokerParse::Run(cli)) => Ok(cli.ssh_labels),
+                Ok(BrokerParse::Help) => panic!("expected Run"),
+                Err(err) => Err(err),
+            }
+        };
+        let verified = "--kube-pod-labeler --require-sa-token --sa-audience kw \
+                        --allowed-namespace agents";
+        let prefix = "--ssh-label-prefix example.io/ssh";
+        let owner = "--ssh-owner-label example.io/ssh-owner=keywarden";
+
+        assert_eq!(parse(""), Ok(None));
+        assert_eq!(parse(verified), Ok(None));
+        let expected = |owner| SshLabels::new("example.io/ssh", owner).expect("labels");
+        assert_eq!(
+            parse(&format!("{verified} {prefix}")),
+            Ok(Some(expected(None)))
+        );
+        let marker = ("example.io/ssh-owner".to_owned(), "keywarden".to_owned());
+        assert_eq!(
+            parse(&format!("{verified} {prefix} {owner}")),
+            Ok(Some(expected(Some(marker))))
+        );
+
+        // Each of these would start a broker whose SSH grants reach no node.
+        for bad in [
+            prefix.to_owned(),
+            format!("{prefix} --kube-pod-labeler"),
+            format!(
+                "{prefix} {}",
+                verified.trim_start_matches("--kube-pod-labeler")
+            ),
+            format!("{verified} {owner}"),
+            format!("{verified} {prefix} --ssh-owner-label example.io/ssh-owner"),
+            format!("{verified} {prefix} --ssh-owner-label example.io/ssh-owner=a/b"),
+            format!("{verified} --ssh-label-prefix example.io/a/b"),
+            format!("{verified} --ssh-label-prefix"),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+        assert!(run(["keywarden", "broker", "--help"].into_iter())
+            .expect("broker help succeeds")
+            .contains("--ssh-label-prefix"));
     }
 
     #[test]

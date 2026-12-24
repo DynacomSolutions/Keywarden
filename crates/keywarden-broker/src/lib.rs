@@ -52,7 +52,7 @@ pub use service::{
     DbReadQueryResponse, DbReadRequest, DbReadResponse, GwsTokenRequest, GwsTokenResponse,
     MetricsScrapeRequest, MetricsScrapeResponse, RevokeAccessRequest, RevokeAccessResponse,
     RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
-    SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
+    SshAccessResponse, SshLabels, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
     TeeShadowLimits, TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX,
     DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_METRICS_DEFAULT_MINUTES,
     DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS, DEFAULT_METRICS_PER_HOUR,

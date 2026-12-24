@@ -36,7 +36,7 @@ use crate::identity::{
     ThreadLineageResolver,
 };
 use crate::metrics::BrokerMetrics;
-use crate::pod_labeler::{NoopPodLabeler, PodLabeler};
+use crate::pod_labeler::{validate_label_key, validate_label_value, NoopPodLabeler, PodLabeler};
 use crate::secrets_gate_client::SecretsGateTransport;
 use crate::signer_client::SignerClient;
 use crate::spool::{RevokeSpool, SpooledRevocation};
@@ -70,6 +70,28 @@ struct LabelSweepState {
     /// Label targets `(pod_uid, namespace, pod_name, label_key)` whose post-removal race check
     /// or label restore failed, so the next run restores the label if an active grant needs it.
     pending_restore: BTreeSet<(String, String, String, String)>,
+    /// SSH network labels that could not be set with their grant, by `(grant_id, pod_uid)`.
+    /// Each run tries again for as long as an active grant needs them.
+    pending_ssh: BTreeMap<(String, String), SshLabelWrite>,
+}
+
+/// The network labels of one SSH grant on one pod.
+#[derive(Debug, Clone)]
+struct SshLabelWrite {
+    pod_uid: String,
+    namespace: String,
+    pod_name: String,
+    keys: BTreeSet<String>,
+}
+
+impl SshLabelWrite {
+    /// Writes the pod and its label keys into the metadata of the pod's own grant. The clean-up
+    /// reads them from there.
+    fn record_owner(&self, metadata: &mut serde_json::Value) {
+        metadata["label_key"] = json!(self.keys);
+        metadata["namespace"] = json!(self.namespace);
+        metadata["pod_name"] = json!(self.pod_name);
+    }
 }
 
 /// Default duration in minutes for an auto-approved `metrics-scrape` grant.
@@ -80,6 +102,11 @@ pub const DEFAULT_METRICS_MAX_MINUTES: u32 = 60;
 pub const DEFAULT_METRICS_MAX_TARGETS: usize = 4;
 /// Default maximum `metrics-scrape` grants per hour per pod UID.
 pub const DEFAULT_METRICS_PER_HOUR: usize = 20;
+/// Longest time that `request_ssh` spends on the network labels of a grant. The caller waits with
+/// a spent approval, so the certificate must reach it in time. The label sweep does the rest.
+const SSH_LABEL_BUDGET: StdDuration = StdDuration::from_secs(10);
+/// Pause before the one retry of a failed label write inside [`SSH_LABEL_BUDGET`].
+const SSH_LABEL_RETRY_PAUSE: StdDuration = StdDuration::from_millis(500);
 /// Default Kubernetes label prefix for per-grant access labels.
 pub const DEFAULT_ACCESS_LABEL_PREFIX: &str = "keywarden.io/access";
 /// Default time in seconds that a ready node attestation stays in the broker cache.
@@ -145,6 +172,44 @@ fn cache_fill(
 
 type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
+/// Pod labels that a network policy reads to open SSH to exactly the nodes of a grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshLabels {
+    node_prefix: String,
+    owner: Option<(String, String)>,
+}
+
+impl SshLabels {
+    /// A grant for node `n` sets the label `<node_prefix>-n=granted`. `owner` is an optional label
+    /// (key and value) that marks every pod with such a grant.
+    pub fn new(
+        node_prefix: impl Into<String>,
+        owner: Option<(String, String)>,
+    ) -> Result<Self, BrokerError> {
+        let labels = Self {
+            node_prefix: node_prefix.into(),
+            owner,
+        };
+        labels.node_key("node")?;
+        if let Some((key, value)) = &labels.owner {
+            validate_label_key(key)?;
+            validate_label_value(value)?;
+        }
+        Ok(labels)
+    }
+
+    fn node_key(&self, node: &str) -> Result<String, BrokerError> {
+        let key = format!("{}-{node}", self.node_prefix);
+        validate_label_key(&key)?;
+        if self.owner.as_ref().is_some_and(|(owner, _)| *owner == key) {
+            return Err(BrokerError::TargetPolicy(format!(
+                "the label of node '{node}' is the owner label"
+            )));
+        }
+        Ok(key)
+    }
+}
+
 /// Static configuration for [`BrokerService`].
 #[derive(Clone)]
 pub struct BrokerConfig {
@@ -182,6 +247,8 @@ pub struct BrokerConfig {
     pub access_label_prefix: String,
     /// Pod labeler hook that applies and removes per-grant access labels.
     pub pod_labeler: Arc<dyn PodLabeler>,
+    /// Labels that open the network for an SSH grant. `None` (the default) sets no label.
+    pub ssh_labels: Option<SshLabels>,
     /// Optional client for the isolated `keywarden-db-gate` role.
     pub db_gate: Option<Arc<dyn DbGateTransport>>,
     /// Optional client for the isolated `keywarden-secrets-gate` role.
@@ -210,6 +277,7 @@ impl fmt::Debug for BrokerConfig {
             .field("metrics_max_targets", &self.metrics_max_targets)
             .field("metrics_per_hour", &self.metrics_per_hour)
             .field("access_label_prefix", &self.access_label_prefix)
+            .field("ssh_labels", &self.ssh_labels)
             .finish()
     }
 }
@@ -244,6 +312,7 @@ impl BrokerConfig {
             metrics_per_hour: DEFAULT_METRICS_PER_HOUR,
             access_label_prefix: DEFAULT_ACCESS_LABEL_PREFIX.to_owned(),
             pod_labeler: Arc::new(NoopPodLabeler),
+            ssh_labels: None,
             db_gate: None,
             secrets_gate: None,
             gws_gate: None,
@@ -1445,6 +1514,7 @@ impl BrokerService {
                 .static_targets
                 .check_token(&approved_set, claims)
                 .map_err(|e| BrokerError::TargetPolicy(e.to_string()))?;
+            let labels = self.ssh_label_write(peer, &approved_set)?;
 
             let grant_id = match claims.kind {
                 TokenKind::Ssh => generate_grant_id(),
@@ -1550,7 +1620,7 @@ impl BrokerService {
             );
 
             // The grant row, its lifecycle event and its audit entry commit in one transaction.
-            let (action, write, grant) = match claims.kind {
+            let (action, write, mut grant) = match claims.kind {
                 TokenKind::Ssh => {
                     let mut metadata = json!({
                         "user": req.user,
@@ -1602,6 +1672,9 @@ impl BrokerService {
                 }
                 _ => unreachable!(),
             };
+            if let Some(labels) = &labels {
+                labels.record_owner(&mut grant.metadata);
+            }
             let change = GrantChange {
                 write,
                 grant,
@@ -1646,6 +1719,7 @@ impl BrokerService {
                 })?;
 
             self.metrics.record_grant(GrantKind::Ssh.as_str(), action);
+            self.open_ssh_network(&grant_id, labels).await?;
             Ok(SshAccessResponse {
                 grant_id,
                 sign: sign_resp,
@@ -1660,6 +1734,10 @@ impl BrokerService {
                         "T3 SSH re-sign must match the verified owner thread".into(),
                     ));
                 }
+            }
+            let labels = self.ssh_label_write(peer, &record.nodes)?;
+            if let Some(labels) = &labels {
+                labels.record_owner(&mut record.metadata);
             }
             // Re-sign without a new approval token within the active grant window.
             let sign_req = SignRequest {
@@ -1726,6 +1804,7 @@ impl BrokerService {
                 .await
                 .inspect_err(|e| self.record_grant_write_error(e, "update_grant"))?;
             self.metrics.record_grant(GrantKind::Ssh.as_str(), "resign");
+            self.open_ssh_network(&record.id, labels).await?;
             Ok(SshAccessResponse {
                 grant_id: record.id,
                 sign: sign_resp,
@@ -1797,6 +1876,11 @@ impl BrokerService {
                 pod_name: peer.pod_name.clone(),
             };
             record_child_pod(&mut parent.metadata, &child_entry)?;
+            let labels = self.ssh_label_write(peer, &req_set)?;
+            let parent_keys = self.ssh_label_keys(&parent.nodes)?;
+            if !parent_keys.is_empty() {
+                parent.metadata["label_key"] = json!(parent_keys);
+            }
 
             let approval_tokens = extract_approval_tokens(&parent.metadata);
             let sign_req = SignRequest {
@@ -1910,6 +1994,7 @@ impl BrokerService {
             self.remember_child_pod(&parent.pod, &parent.id, &peer.pod_uid);
             self.metrics
                 .record_grant(GrantKind::Ssh.as_str(), "delegate_sign");
+            self.open_ssh_network(&parent.id, labels).await?;
             Ok(SshAccessResponse {
                 grant_id: parent.id,
                 sign: sign_resp,
@@ -3729,6 +3814,12 @@ impl BrokerService {
             }
         }
 
+        match self.inherited_ssh_label_keys(&peer.pod_uid, now).await {
+            Ok(keys) => still_needed_labels.extend(keys),
+            // Less access is the safe side: the revoke goes on and removes the labels.
+            Err(_) => self.metrics.record_store_error("list_active_scoped_grants"),
+        }
+
         let namespace = peer.namespace.as_deref().unwrap_or("default");
         let mut labels_to_remove = BTreeSet::new();
         let mut child_pods_revoked: Vec<(ChildPodEntry, Vec<String>)> = Vec::new();
@@ -4066,6 +4157,8 @@ impl BrokerService {
             return Ok(0);
         }
 
+        self.retry_ssh_labels(&shutdown).await;
+
         let now = self.now();
         let since = now - LABEL_SWEEP_LOOKBACK;
         let cursor = {
@@ -4235,7 +4328,7 @@ impl BrokerService {
                                     target_pod,
                                     Some(pod_name.as_str()),
                                     key,
-                                    "granted",
+                                    self.label_value(key),
                                 )
                                 .await
                             {
@@ -4297,7 +4390,7 @@ impl BrokerService {
                                                     target_pod,
                                                     Some(pod_name.as_str()),
                                                     key,
-                                                    "granted",
+                                                    self.label_value(key),
                                                 )
                                                 .await
                                             {
@@ -4414,10 +4507,266 @@ impl BrokerService {
         now: OffsetDateTime,
     ) -> Result<BTreeSet<String>, BrokerError> {
         let grants = self.store.list_active_grants_for_pod(pod, now).await?;
+        let mut keys = self.inherited_ssh_label_keys(pod, now).await?;
+        keys.extend(
+            grants
+                .iter()
+                .flat_map(|grant| self.label_keys_for_grant(grant)),
+        );
+        Ok(keys)
+    }
+
+    /// Label keys of the active SSH grants of other pods that `pod` uses through its thread.
+    async fn inherited_ssh_label_keys(
+        &self,
+        pod: &str,
+        now: OffsetDateTime,
+    ) -> Result<BTreeSet<String>, BrokerError> {
+        if self.cfg.ssh_labels.is_none() {
+            return Ok(BTreeSet::new());
+        }
+        let grants = self
+            .store
+            .list_active_scoped_grants(GrantKind::Ssh, now)
+            .await?;
         Ok(grants
             .iter()
+            .filter(|grant| {
+                extract_child_pods(&grant.metadata)
+                    .iter()
+                    .any(|child| child.pod == pod)
+            })
             .flat_map(|grant| self.label_keys_for_grant(grant))
             .collect())
+    }
+
+    /// Keys of the network labels for an SSH grant on `nodes`: one for each node with a node
+    /// daemon, plus the owner label. Empty when SSH labels are off or only static targets are left.
+    fn ssh_label_keys<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a String>,
+    ) -> Result<BTreeSet<String>, BrokerError> {
+        let Some(labels) = &self.cfg.ssh_labels else {
+            return Ok(BTreeSet::new());
+        };
+        let mut keys = nodes
+            .into_iter()
+            .filter(|node| !self.cfg.static_targets.contains(node))
+            .map(|node| labels.node_key(node))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if let (false, Some((owner, _))) = (keys.is_empty(), &labels.owner) {
+            keys.insert(owner.clone());
+        }
+        Ok(keys)
+    }
+
+    /// The labels that open the network from the pod of `peer` to `nodes`, or `None` when there is
+    /// nothing to set. Fails for a pod that cannot be labelled, so call it before an approval is
+    /// spent.
+    fn ssh_label_write<'a>(
+        &self,
+        peer: &PeerIdentity,
+        nodes: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Option<SshLabelWrite>, BrokerError> {
+        let keys = self.ssh_label_keys(nodes)?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let (Some(namespace), Some(pod_name)) = (&peer.namespace, &peer.pod_name) else {
+            return Err(BrokerError::UnauthorizedPeer(
+                "a verified pod name and namespace are required to open the network for SSH"
+                    .to_owned(),
+            ));
+        };
+        Ok(Some(SshLabelWrite {
+            pod_uid: peer.pod_uid.clone(),
+            namespace: namespace.clone(),
+            pod_name: pod_name.clone(),
+            keys,
+        }))
+    }
+
+    /// Opens the network for an SSH grant that is already stored.
+    ///
+    /// The row comes first because the clean-up finds the labels through it. A label that cannot
+    /// be set does not fail the request: the approval is spent and the certificate is good, so the
+    /// caller gets it and the label sweep tries again. Fails only when the grant ended meanwhile.
+    async fn open_ssh_network(
+        &self,
+        grant_id: &str,
+        labels: Option<SshLabelWrite>,
+    ) -> Result<(), BrokerError> {
+        let Some(labels) = labels else {
+            return Ok(());
+        };
+        let write = async {
+            match self.set_ssh_labels(&labels).await {
+                Err(BrokerError::Io(_)) => {
+                    tokio::time::sleep(SSH_LABEL_RETRY_PAUSE).await;
+                    self.set_ssh_labels(&labels).await
+                }
+                other => other,
+            }
+        };
+        let result = tokio::time::timeout(SSH_LABEL_BUDGET, write)
+            .await
+            .unwrap_or_else(|_| Err(BrokerError::Io("the label write timed out".to_owned())));
+        self.note_ssh_labels(grant_id, &labels, &result);
+        if let Err(err) = result {
+            eprintln!(
+                "warning: the network labels of SSH grant {grant_id} are not set yet: {err} \
+                 (the label sweep tries again)"
+            );
+            return Ok(());
+        }
+        if self.take_back_ssh_labels(&labels).await {
+            return Err(BrokerError::GrantError(
+                "the grant ended while its network was opened".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn set_ssh_labels(&self, labels: &SshLabelWrite) -> Result<(), BrokerError> {
+        let values = labels
+            .keys
+            .iter()
+            .map(|key| (key.clone(), self.label_value(key).to_owned()))
+            .collect();
+        self.cfg
+            .pod_labeler
+            .apply_access_labels(
+                &labels.namespace,
+                &labels.pod_uid,
+                Some(&labels.pod_name),
+                &values,
+            )
+            .await
+    }
+
+    /// Counts a label write and keeps a failed one for the label sweep.
+    fn note_ssh_labels(
+        &self,
+        grant_id: &str,
+        labels: &SshLabelWrite,
+        result: &Result<(), BrokerError>,
+    ) {
+        self.metrics
+            .record_ssh_labels(if result.is_ok() { "ok" } else { "error" });
+        let id = (grant_id.to_owned(), labels.pod_uid.clone());
+        let mut state = self.label_sweep.lock().unwrap_or_else(|e| e.into_inner());
+        // A sweep may have finished with this grant before the labels existed. A write that failed
+        // for us can still have reached the pod. Either way the next sweep must look again.
+        state.done.remove(grant_id);
+        if result.is_ok() {
+            state.pending_ssh.remove(&id);
+        } else {
+            state.pending_ssh.insert(id, labels.clone());
+        }
+    }
+
+    /// Removes the labels in `labels` that no active grant of the pod needs.
+    ///
+    /// A revoke can land between the grant write and the label write. Its clean-up then ran before
+    /// the labels existed. Returns `true` when a label had to go.
+    async fn take_back_ssh_labels(&self, labels: &SshLabelWrite) -> bool {
+        let needed = match self.active_label_keys(&labels.pod_uid, self.now()).await {
+            Ok(needed) => needed,
+            Err(err) => {
+                self.metrics.record_store_error("list_active_grants");
+                eprintln!(
+                    "warning: cannot check the SSH grant after its label write: {err} \
+                     (the label sweep checks again)"
+                );
+                return false;
+            }
+        };
+        let mut ended = false;
+        for key in labels.keys.difference(&needed) {
+            ended = true;
+            if let Err(err) = self
+                .cfg
+                .pod_labeler
+                .remove_access_label(
+                    &labels.namespace,
+                    &labels.pod_uid,
+                    Some(&labels.pod_name),
+                    key,
+                )
+                .await
+            {
+                eprintln!(
+                    "warning: removal of label {key} from an ended SSH grant failed: {err} \
+                     (the label sweep tries again)"
+                );
+            }
+        }
+        if ended {
+            self.metrics.record_ssh_labels("withdrawn");
+        }
+        ended
+    }
+
+    /// Sets the SSH network labels that could not be set with their grant.
+    async fn retry_ssh_labels(&self, shutdown: &tokio::sync::watch::Receiver<bool>) {
+        let pending: Vec<((String, String), SshLabelWrite)> = {
+            let state = self.label_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .pending_ssh
+                .iter()
+                .map(|(id, labels)| (id.clone(), labels.clone()))
+                .collect()
+        };
+        for ((grant_id, pod), mut labels) in pending {
+            if *shutdown.borrow() {
+                return;
+            }
+            let needed = match self.active_label_keys(&pod, self.now()).await {
+                Ok(needed) => needed,
+                Err(err) => {
+                    self.metrics.record_label_sweep_error("store");
+                    eprintln!("warning: label sweep could not read the grants of a pod: {err}");
+                    continue;
+                }
+            };
+            labels.keys.retain(|key| needed.contains(key));
+            if labels.keys.is_empty() {
+                // The grant ended. The sweep of ended grants removes what reached the pod.
+                self.forget_pending_ssh(&grant_id, &pod);
+                continue;
+            }
+            match self.set_ssh_labels(&labels).await {
+                Ok(()) => {
+                    self.note_ssh_labels(&grant_id, &labels, &Ok(()));
+                    self.take_back_ssh_labels(&labels).await;
+                }
+                // The pod was replaced. The new pod asks for its own labels.
+                Err(BrokerError::ClaimMismatch(_)) => self.forget_pending_ssh(&grant_id, &pod),
+                Err(err) => {
+                    self.metrics.record_label_sweep_error("labeler");
+                    eprintln!(
+                        "warning: the network labels of SSH grant {grant_id} are still not set: \
+                         {err} (retry on the next run)"
+                    );
+                }
+            }
+        }
+    }
+
+    fn forget_pending_ssh(&self, grant_id: &str, pod: &str) {
+        self.label_sweep
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_ssh
+            .remove(&(grant_id.to_owned(), pod.to_owned()));
+    }
+
+    /// The value of an access label: that of the owner label, or `granted`.
+    fn label_value(&self, key: &str) -> &str {
+        match self.cfg.ssh_labels.as_ref().and_then(|l| l.owner.as_ref()) {
+            Some((owner, value)) if owner == key => value,
+            _ => "granted",
+        }
     }
 
     fn metrics_label_key(&self, target: &str) -> String {
@@ -4425,12 +4774,16 @@ impl BrokerService {
     }
 
     fn label_keys_for_grant(&self, grant: &GrantRecord) -> Vec<String> {
-        if let Some(key) = grant
-            .metadata
-            .get("label_key")
-            .and_then(serde_json::Value::as_str)
-        {
-            return vec![key.to_owned()];
+        // One label for `metrics-scrape`, a list for SSH.
+        match grant.metadata.get("label_key") {
+            Some(serde_json::Value::String(key)) => return vec![key.clone()],
+            Some(serde_json::Value::Array(keys)) => {
+                return keys
+                    .iter()
+                    .filter_map(|key| key.as_str().map(str::to_owned))
+                    .collect();
+            }
+            _ => {}
         }
         if grant.kind == GrantKind::MetricsScrape {
             return grant

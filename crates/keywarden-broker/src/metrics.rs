@@ -41,6 +41,8 @@ struct Inner {
     label_sweep_removed: u64,
     /// Stale label sweep failures keyed by `stage` (`store` or `labeler`).
     label_sweep_errors: BTreeMap<String, u64>,
+    /// Writes of the network labels of SSH grants, by result (`ok`, `error` or `withdrawn`).
+    ssh_labels: BTreeMap<String, u64>,
     /// Audit or event writes that failed after the grant change landed, keyed by `op`.
     audit_write_failures: BTreeMap<String, u64>,
     /// Signer calls keyed by `(op, result)`.
@@ -163,6 +165,11 @@ impl BrokerMetrics {
             .label_sweep_errors
             .entry(stage.to_owned())
             .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_ssh_labels_total{result}`.
+    pub fn record_ssh_labels(&self, result: &str) {
+        *self.lock().ssh_labels.entry(result.to_owned()).or_insert(0) += 1;
     }
 
     /// Increments `keywarden_audit_write_failures_total{op}`.
@@ -384,6 +391,16 @@ impl BrokerMetrics {
         );
         for (stage, c) in &g.label_sweep_errors {
             let _ = writeln!(o, "{m}{{stage=\"{}\"}} {c}", esc(stage));
+        }
+
+        let m = "keywarden_ssh_labels_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Writes of the network labels of SSH grants by result.\n# TYPE {m} counter"
+        );
+        for result in ["ok", "error", "withdrawn"] {
+            let c = g.ssh_labels.get(result).copied().unwrap_or(0);
+            let _ = writeln!(o, "{m}{{result=\"{result}\"}} {c}");
         }
 
         let m = "keywarden_audit_write_failures_total";

@@ -34,6 +34,11 @@ The three roles of `keywarden`:
 - The broker refuses a peer when the kernel has no `SO_PEERPIDFD` (Linux 6.5 or later). It has no PID-based fallback.
 - `--require-sa-token --sa-audience <aud> --allowed-namespace <ns>` makes the broker check the projected service-account token of each caller with the Kubernetes `TokenReview` API. The token must name the same pod UID as the cgroup of the peer, and its namespace must be on the allow list.
 - `--enter-host-cgroup-ns` joins the cgroup namespace of PID 1 at start. Use it when the broker runs in a pod with `hostPID: true` and `CAP_SYS_ADMIN`. A private pod cgroup namespace shows relative cgroup paths, and the pod UID cannot be read from them.
+- `--ssh-label-prefix <prefix>` opens the network for each SSH grant. The broker sets the label `<prefix>-<node>=granted` on the pod for each node of the grant, and a NetworkPolicy that selects the label lets the pod reach SSH on that node. The labels go when the grant ends.
+  - It needs `--kube-pod-labeler` and `--require-sa-token`, because the token gives the verified pod name. A pod without one is refused before its approval is spent.
+  - `--ssh-owner-label <key>=<value>` adds one label that marks every pod with such a grant.
+  - A label that cannot be set does not cost the approval. The pod gets its certificate, and the broker tries the label again every minute. `keywarden_ssh_labels_total{result="error"}` counts these failures.
+  - [Static targets](docs/static-targets.md) get no label.
 - The default `--node-socket` is `/run/keywarden-node/node.sock`. Keep it outside the socket folder that agent pods can read.
 
 ## Licence
