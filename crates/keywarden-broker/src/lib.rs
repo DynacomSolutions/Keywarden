@@ -53,7 +53,7 @@ pub use service::{
     MetricsScrapeRequest, MetricsScrapeResponse, NodeGrantExpiry, OwnerRevokeRequest,
     OwnerRevokeResponse, RevocationFeedPage, RevokeAccessRequest, RevokeAccessResponse,
     RevokeRequest, RevokeResponse, ShadowCompareRequest, ShadowCompareResponse, SshAccessRequest,
-    SshAccessResponse, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
+    SshAccessResponse, SshLabels, StatusResponse, SubmitAttestationResponse, TeeShadowDecision,
     TeeShadowLimits, TeeShadowPayload, TeeShadowPod, DEFAULT_ACCESS_LABEL_PREFIX,
     DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_LINEAGE_LOOKUP_TIMEOUT_MS,
     DEFAULT_METRICS_DEFAULT_MINUTES, DEFAULT_METRICS_MAX_MINUTES, DEFAULT_METRICS_MAX_TARGETS,
