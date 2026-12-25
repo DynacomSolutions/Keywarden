@@ -579,17 +579,18 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
-    /// Lists `db-read` grants that are no longer active, for the stale role sweep.
+    /// Lists revoked (non-active) `db-read` grants whose `expires_at` is at or after
+    /// `min_expires_at`, for the stale role sweep.
     ///
-    /// A grant is listed when it ended at or after `since` and its `id` sorts after `after_id`:
-    /// either its state is not active and `updated_at >= since`, or it is still marked active
-    /// but `expires_at` is in `[since ..= now]`. The result is ordered by `id` and holds at most
-    /// `limit` rows. The read takes no row lock. The default returns no rows, so a driver that
-    /// does not override it never triggers a role drop from the sweep.
+    /// Naturally expired grants are handled safely by `db_gate.sweep(None)` via
+    /// `drop_role_if_expired`, so the broker sweep only needs to retry cleanup for revoked grants
+    /// whose expiry has not yet elapsed (plus a short grace window). The result is ordered by `id`
+    /// after `after_id` and holds at most `limit` rows. The read takes no row lock. The default
+    /// returns no rows, so a driver that does not override it never triggers a role drop from the
+    /// sweep.
     async fn list_ended_db_read_grants(
         &self,
-        _now: OffsetDateTime,
-        _since: OffsetDateTime,
+        _min_expires_at: OffsetDateTime,
         _after_id: &str,
         _limit: usize,
     ) -> Result<Vec<GrantRecord>, BrokerError> {

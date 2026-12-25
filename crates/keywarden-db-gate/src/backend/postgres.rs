@@ -343,6 +343,76 @@ impl PgDbBackend {
         }
         pg
     }
+
+    async fn drop_role_if_valid_until_cmp(
+        &self,
+        role: &str,
+        cutoff: OffsetDateTime,
+        cmp_op: &str,
+        op_name: &str,
+    ) -> Result<bool, DbGateError> {
+        if parse_role_name(role).is_none() {
+            return Err(DbGateError::InvalidRequest(
+                "refusing to drop role outside agro_<pod_hash>_<tenant>".to_owned(),
+            ));
+        }
+        let cutoff_str = format_utc_rfc3339(cutoff)
+            .map_err(|e| DbGateError::InvalidRequest(format!("format cutoff: {e}")))?;
+        let escaped_role = escape_sql_literal(role);
+        let escaped_cutoff = escape_sql_literal(&cutoff_str);
+
+        let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
+            let client = self.get_minter_client().await?;
+            // Re-check `rolvaliduntil` inside the same DO block as the drop so a
+            // concurrent mint from another gate instance cannot be raced and dropped.
+            let sql = format!(
+                "DO $kw$ \
+                 DECLARE \
+                     v_valid timestamptz; \
+                 BEGIN \
+                     SELECT rolvaliduntil INTO v_valid \
+                     FROM pg_roles \
+                     WHERE rolname = '{escaped_role}'; \
+                     IF FOUND AND v_valid IS NOT NULL AND isfinite(v_valid) \
+                        AND v_valid {cmp_op} '{escaped_cutoff}'::timestamptz THEN \
+                         EXECUTE format('DROP ROLE IF EXISTS %I', '{escaped_role}'); \
+                     END IF; \
+                 END \
+                 $kw$;"
+            );
+            client
+                .batch_execute(&sql)
+                .await
+                .map_err(|e| classify_pg_error(e, op_name))?;
+            let dropped: bool = client
+                .query_one(
+                    "SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+                    &[&role],
+                )
+                .await
+                .map_err(|e| classify_pg_error(e, "verify dropped role"))?
+                .try_get(0)
+                .map_err(|e| classify_pg_error(e, "decode drop verification"))?;
+            Ok::<bool, DbGateError>(dropped)
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(dropped)) => Ok(dropped),
+            Ok(Err(err)) => {
+                if err.is_retryable() {
+                    self.reset_minter_client().await;
+                }
+                Err(err)
+            }
+            Err(_) => {
+                self.reset_minter_client().await;
+                Err(DbGateError::BackendUnavailable(format!(
+                    "{op_name} operation timed out"
+                )))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -714,67 +784,17 @@ impl DbBackend for PgDbBackend {
         role: &str,
         expired_cutoff: OffsetDateTime,
     ) -> Result<bool, DbGateError> {
-        if parse_role_name(role).is_none() {
-            return Err(DbGateError::InvalidRequest(
-                "refusing to drop role outside agro_<pod_hash>_<tenant>".to_owned(),
-            ));
-        }
-        let cutoff_str = format_utc_rfc3339(expired_cutoff)
-            .map_err(|e| DbGateError::InvalidRequest(format!("format expired_cutoff: {e}")))?;
-        let escaped_role = escape_sql_literal(role);
-        let escaped_cutoff = escape_sql_literal(&cutoff_str);
+        self.drop_role_if_valid_until_cmp(role, expired_cutoff, "<", "drop_role_if_expired")
+            .await
+    }
 
-        let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
-            let client = self.get_minter_client().await?;
-            // Re-check `rolvaliduntil` inside the same DO block as the drop so a
-            // concurrent mint from another gate instance cannot be raced and dropped.
-            let sql = format!(
-                "DO $kw$ \
-                 DECLARE \
-                     v_valid timestamptz; \
-                 BEGIN \
-                     SELECT rolvaliduntil INTO v_valid \
-                     FROM pg_roles \
-                     WHERE rolname = '{escaped_role}'; \
-                     IF FOUND AND v_valid IS NOT NULL AND isfinite(v_valid) \
-                        AND v_valid < '{escaped_cutoff}'::timestamptz THEN \
-                         EXECUTE format('DROP ROLE IF EXISTS %I', '{escaped_role}'); \
-                     END IF; \
-                 END \
-                 $kw$;"
-            );
-            client
-                .batch_execute(&sql)
-                .await
-                .map_err(|e| classify_pg_error(e, "drop expired role"))?;
-            let dropped: bool = client
-                .query_one(
-                    "SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
-                    &[&role],
-                )
-                .await
-                .map_err(|e| classify_pg_error(e, "verify dropped role"))?
-                .try_get(0)
-                .map_err(|e| classify_pg_error(e, "decode drop verification"))?;
-            Ok::<bool, DbGateError>(dropped)
-        })
-        .await;
-
-        match outcome {
-            Ok(Ok(dropped)) => Ok(dropped),
-            Ok(Err(err)) => {
-                if err.is_retryable() {
-                    self.reset_minter_client().await;
-                }
-                Err(err)
-            }
-            Err(_) => {
-                self.reset_minter_client().await;
-                Err(DbGateError::BackendUnavailable(
-                    "drop_role_if_expired operation timed out".to_owned(),
-                ))
-            }
-        }
+    async fn drop_role_if_valid_until(
+        &self,
+        role: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<bool, DbGateError> {
+        self.drop_role_if_valid_until_cmp(role, max_valid_until, "<=", "drop_role_if_valid_until")
+            .await
     }
 
     async fn ping(&self) -> Result<(), DbGateError> {

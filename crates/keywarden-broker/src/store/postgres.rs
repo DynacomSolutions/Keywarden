@@ -1093,8 +1093,7 @@ impl Store for PostgresStore {
 
     async fn list_ended_db_read_grants(
         &self,
-        now: OffsetDateTime,
-        since: OffsetDateTime,
+        min_expires_at: OffsetDateTime,
         after_id: &str,
         limit: usize,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
@@ -1105,10 +1104,10 @@ impl Store for PostgresStore {
                     "SELECT * FROM \"grant\" \
                      WHERE id > $1 \
                        AND kind = 'db-read' \
-                       AND ((state <> 'active' AND updated_at >= $3) \
-                            OR (state = 'active' AND expires_at <= $2 AND expires_at >= $3)) \
-                     ORDER BY id ASC LIMIT $4",
-                    &[&after_id, &now, &since, &limit],
+                       AND state <> 'active' \
+                       AND expires_at >= $2 \
+                     ORDER BY id ASC LIMIT $3",
+                    &[&after_id, &min_expires_at, &limit],
                 )
                 .await
                 .map_err(|e| self.classify_pg_error(e))?;

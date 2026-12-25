@@ -263,6 +263,28 @@ impl DbBackend for InMemoryDbBackend {
         }
     }
 
+    async fn drop_role_if_valid_until(
+        &self,
+        role: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<bool, DbGateError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref msg) = state.failures.drop_role {
+            return Err(DbGateError::BackendUnavailable(msg.clone()));
+        }
+        let should_drop = state
+            .roles
+            .get(role)
+            .and_then(|stored| stored.not_after)
+            .is_some_and(|exp| exp <= max_valid_until);
+        if should_drop {
+            state.roles.remove(role);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn ping(&self) -> Result<(), DbGateError> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref msg) = state.failures.ping {

@@ -347,6 +347,31 @@ impl DbGateService {
         Ok(DropResponse { dropped })
     }
 
+    /// Drops the managed `agro_<pod_hash>_<tenant>` role only if its `VALID UNTIL` is at or
+    /// before `max_valid_until`, so a concurrent renewal with a later expiry is never dropped.
+    pub async fn drop_tenant_if_valid_until(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<DropResponse, DbGateError> {
+        validate_pod_hash(pod_hash)?;
+        validate_tenant(tenant)?;
+
+        let target = role_name(pod_hash, tenant)?;
+        let roles = self.backend.list_roles().await?;
+        let mut dropped = Vec::new();
+        if roles.contains_key(&target)
+            && self
+                .backend
+                .drop_role_if_valid_until(&target, max_valid_until)
+                .await?
+        {
+            dropped.push(target);
+        }
+        Ok(DropResponse { dropped })
+    }
+
     /// Sweeps stale `agro_*` roles.
     ///
     /// Drops any managed `agro_*` role whose expiry is older than `now - sweep_grace`

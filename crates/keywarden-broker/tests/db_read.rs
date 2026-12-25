@@ -1754,6 +1754,8 @@ mod rereview_races {
         pause_mint: AtomicBool,
         pause_sweep: AtomicBool,
         fail_drop_tenant: AtomicBool,
+        pause_drop: AtomicBool,
+        fail_mint: AtomicBool,
         reached: Notify,
         go: Notify,
     }
@@ -1765,6 +1767,8 @@ mod rereview_races {
                 pause_mint: AtomicBool::new(false),
                 pause_sweep: AtomicBool::new(false),
                 fail_drop_tenant: AtomicBool::new(false),
+                pause_drop: AtomicBool::new(false),
+                fail_mint: AtomicBool::new(false),
                 reached: Notify::new(),
                 go: Notify::new(),
             })
@@ -1788,6 +1792,11 @@ mod rereview_races {
             t: &str,
             e: OffsetDateTime,
         ) -> Result<MintResponse, BrokerError> {
+            if self.fail_mint.swap(false, Ordering::SeqCst) {
+                return Err(BrokerError::DbGateUnavailable(
+                    "injected mint failure".to_owned(),
+                ));
+            }
             let r = self.inner.mint(p, t, e).await;
             self.pause(&self.pause_mint).await;
             r
@@ -1810,7 +1819,24 @@ mod rereview_races {
                     "injected drop_tenant failure".to_owned(),
                 ));
             }
+            self.pause(&self.pause_drop).await;
             self.inner.drop_tenant(p, t).await
+        }
+        async fn drop_tenant_if_valid_until(
+            &self,
+            p: &str,
+            t: &str,
+            max_valid_until: OffsetDateTime,
+        ) -> Result<DropResponse, BrokerError> {
+            if self.fail_drop_tenant.swap(false, Ordering::SeqCst) {
+                return Err(BrokerError::DbGateUnavailable(
+                    "injected drop_tenant failure".to_owned(),
+                ));
+            }
+            self.pause(&self.pause_drop).await;
+            self.inner
+                .drop_tenant_if_valid_until(p, t, max_valid_until)
+                .await
         }
         async fn sweep(&self, a: Option<BTreeSet<String>>) -> Result<SweepResponse, BrokerError> {
             self.pause(&self.pause_sweep).await;
@@ -1980,6 +2006,323 @@ mod rereview_races {
         assert_eq!(dropped, 1);
         assert!(!h.backend.has_role(&billing.role));
         assert!(h.backend.has_role(&analytics.role));
+        h.stop().await;
+    }
+
+    async fn renew_setup(h: &DbReadHarness, svc: &BrokerService, pod: &str) {
+        let peer = test_peer(pod, "agents");
+        let r = DbReadRequest {
+            session: "s".to_owned(),
+            tenant: "billing".to_owned(),
+            token: make_db_read_token(
+                &h.signing_key,
+                h.now(),
+                pod,
+                "s",
+                "billing",
+                15,
+                "jti-old-000000000000001",
+            ),
+            sa_token: None,
+        };
+        svc.request_db_read(peer, r).await.expect("old grant");
+        *h.clock.lock().unwrap() += Duration::minutes(16);
+    }
+
+    // L: renewal after natural expiry; another node sweeps between mint and insert_grant.
+    #[tokio::test]
+    async fn l_cross_node_renewal_in_flight() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate2 = HookGate::new(&h);
+        let node1 = broker(&h, HookGate::new(&h), "sp-l1");
+        let node2 = broker(&h, Arc::clone(&gate2), "sp-l2");
+        renew_setup(&h, &node2, "pod-l").await;
+        gate2.pause_mint.store(true, Ordering::SeqCst);
+        let peer = test_peer("pod-l", "agents");
+        let (n2, r, p) = (
+            Arc::clone(&node2),
+            rq(&h, "pod-l", "jti-new-l-00000000000001"),
+            peer.clone(),
+        );
+        let task = tokio::spawn(async move { n2.request_db_read(p, r).await });
+        gate2.reached.notified().await;
+        node1.sweep_stale_db_roles().await.expect("sweep");
+        gate2.go.notify_one();
+        task.await.unwrap().expect("grant");
+        let first = node2.query_db_read(peer.clone(), sql()).await;
+        node1.sweep_stale_db_roles().await.expect("sweep 2");
+        node2.sweep_stale_db_roles().await.expect("sweep 3");
+        let later = node2.query_db_read(peer, sql()).await;
+        assert!(
+            first.is_ok() && later.is_ok(),
+            "first={first:?} after more sweeps={later:?}"
+        );
+        h.stop().await;
+    }
+
+    // P: delegate mint fails after the child is recorded on the parent; own grant must still work.
+    #[tokio::test]
+    async fn p_failed_delegate_mint_keeps_own_grant_usable() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-p");
+        let peer = test_peer("pod-pc", "agents");
+        svc.request_db_read(peer.clone(), rq(&h, "pod-pc", "jti-own-p-0000000000001"))
+            .await
+            .expect("own 24h");
+        let own = h.store.list_active_grants(h.now()).await.unwrap().remove(0);
+        let mut parent = own.clone();
+        parent.id = "g-parent".to_owned();
+        parent.pod = "pod-pp".to_owned();
+        parent.expires_at = h.now() + Duration::hours(48);
+        parent.metadata = json!({
+            "tenant": "billing", "grant_scope": "thread_and_children", "thread_id": "t-root",
+            "owner_thread_id": "t-root",
+        });
+        h.store.insert_grant(&parent).await.expect("parent");
+        let mut lp = peer.clone();
+        lp.lineage = Some(keywarden_broker::ThreadLineage {
+            thread_id: "t-child".to_owned(),
+            parent_thread_id: Some("t-root".to_owned()),
+            root_thread_id: Some("t-root".to_owned()),
+            ancestor_thread_ids: vec!["t-root".to_owned()],
+        });
+        gate.fail_mint.store(true, Ordering::SeqCst);
+        let err = svc
+            .request_db_read(
+                lp,
+                DbReadRequest {
+                    session: "s".to_owned(),
+                    tenant: "billing".to_owned(),
+                    token: String::new(),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect_err("mint fails");
+        assert_eq!(err.code(), "db_gate_unavailable", "{err}");
+        // Query without lineage so only recorded state matters.
+        let r = svc.query_db_read(peer, sql()).await;
+        assert!(r.is_ok(), "own grant after failed delegate: first={r:?}");
+        h.stop().await;
+    }
+
+    // S: more than DB_SWEEP_BATCH * DB_SWEEP_MAX_PAGES ended grants hide later ids.
+    #[tokio::test]
+    async fn s_page_cap_starves_later_ids() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-s");
+        let g = svc
+            .request_db_read(
+                test_peer("pod-s", "agents"),
+                rq(&h, "pod-s", "jti-s-000000000000000001"),
+            )
+            .await
+            .expect("grant");
+        let mut rec = h.store.get_grant(&g.grant_id).await.unwrap().unwrap();
+        rec.state = GrantState::Revoked;
+        for i in 0..1000 {
+            let mut e = rec.clone();
+            e.id = format!("!{i:06}");
+            e.pod = format!("pod-noise-{i}");
+            h.store.insert_grant(&e).await.expect("noise");
+        }
+        h.store.update_grant(&rec).await.expect("revoke");
+        let t = std::time::Instant::now();
+        for _ in 0..2 {
+            svc.sweep_stale_db_roles().await.expect("sweep");
+        }
+        assert!(
+            !h.backend.has_role(&g.role),
+            "first= revoked role never swept; 2 sweeps {:?}",
+            t.elapsed()
+        );
+        h.stop().await;
+    }
+
+    // M: same broker; whole renewal completes between the sweep's checks and its conditional drop.
+    // Revokes the old grant so the broker sweep reaches `drop_tenant_if_valid_until` and pauses
+    // right before dropping; the conditional `VALID UNTIL` check must preserve the newer renewal.
+    #[tokio::test]
+    async fn m_same_broker_renewal_between_check_and_drop() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-m");
+        let peer = test_peer("pod-m", "agents");
+        let old = svc
+            .request_db_read(peer.clone(), rq(&h, "pod-m", "jti-old-m-00000000000001"))
+            .await
+            .expect("old grant");
+        let mut old_rec = h.store.get_grant(&old.grant_id).await.unwrap().unwrap();
+        old_rec.state = GrantState::Revoked;
+        h.store.update_grant(&old_rec).await.expect("revoke old");
+        gate.pause_drop.store(true, Ordering::SeqCst);
+        let s2 = Arc::clone(&svc);
+        let sweep = tokio::spawn(async move { s2.sweep_stale_db_roles().await });
+        gate.reached.notified().await;
+        *h.clock.lock().unwrap() += Duration::minutes(1);
+        svc.request_db_read(peer.clone(), rq(&h, "pod-m", "jti-new-m-00000000000001"))
+            .await
+            .expect("grant");
+        gate.go.notify_one();
+        sweep.await.unwrap().expect("sweep");
+        let first = svc.query_db_read(peer.clone(), sql()).await;
+        svc.sweep_stale_db_roles().await.expect("sweep 2");
+        let later = svc.query_db_read(peer, sql()).await;
+        assert!(
+            first.is_ok() && later.is_ok(),
+            "first={first:?} after another sweep={later:?}"
+        );
+        h.stop().await;
+    }
+}
+
+mod probe {
+    use super::*;
+    use keywarden_broker::{ThreadLineage, ThreadLineageResolver};
+    use keywarden_token::GrantScope;
+
+    const PARENT: &str = "pod-p-parent";
+    const CHILD: &str = "pod-p-child";
+
+    /// 0 = child of t-root, 1 = unrelated thread, 2 = no lineage, 3 = resolver error.
+    #[derive(Debug, Default)]
+    struct Switch(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl ThreadLineageResolver for Switch {
+        async fn resolve_lineage(
+            &self,
+            peer: &PeerIdentity,
+        ) -> Result<Option<ThreadLineage>, BrokerError> {
+            let l = |t: &str, a: Vec<String>| ThreadLineage {
+                thread_id: t.to_owned(),
+                parent_thread_id: a.first().cloned(),
+                root_thread_id: Some(a.first().cloned().unwrap_or_else(|| t.to_owned())),
+                ancestor_thread_ids: a,
+            };
+            if peer.pod_uid == PARENT {
+                return Ok(Some(l("t-root", vec![])));
+            }
+            match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => Ok(Some(l("t-child", vec!["t-root".to_owned()]))),
+                1 => Ok(Some(l("t-unrelated", vec![]))),
+                2 => Ok(None),
+                _ => Err(BrokerError::Io("kube api down".to_owned())),
+            }
+        }
+    }
+
+    async fn harness() -> (DbReadHarness, Arc<Switch>) {
+        let sw = Arc::new(Switch::default());
+        let s2 = Arc::clone(&sw);
+        (
+            DbReadHarness::start(|cfg| cfg.lineage_resolver = Some(s2)).await,
+            sw,
+        )
+    }
+
+    fn scoped(h: &DbReadHarness, minutes: u32, jti: &str) -> String {
+        let claims = TokenClaims {
+            request_id: None,
+            iss: "approval-service".to_owned(),
+            aud: "keywarden:test-deploy".to_owned(),
+            kind: TokenKind::DbRead,
+            pod: PARENT.to_owned(),
+            session: "s".to_owned(),
+            nodes: None,
+            minutes,
+            jti: jti.to_owned(),
+            iat: format_utc_rfc3339(h.now()).unwrap(),
+            exp: format_utc_rfc3339(h.now() + Duration::seconds(TOKEN_LIFETIME_SECONDS)).unwrap(),
+            approver: "owner".to_owned(),
+            version: SUPPORTED_VERSION,
+            key: None,
+            tenant: Some("billing".to_owned()),
+            secret: None,
+            account: None,
+            scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
+            grant_scope: Some(GrantScope::ThreadAndChildren),
+            thread_id: Some("t-root".to_owned()),
+            target_threads: None,
+        };
+        sign_token(&h.signing_key, "k1", &claims).unwrap()
+    }
+
+    async fn req(h: &DbReadHarness, pod: &str, token: String) {
+        h.service
+            .request_db_read(
+                test_peer(pod, "agents"),
+                DbReadRequest {
+                    session: "s".to_owned(),
+                    tenant: "billing".to_owned(),
+                    token,
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("request");
+    }
+
+    async fn q(h: &DbReadHarness) -> Result<(), String> {
+        h.service
+            .query_db_read(
+                test_peer(CHILD, "agents"),
+                DbReadQueryRequest {
+                    tenant: "billing".to_owned(),
+                    sql: "SELECT id FROM billing".to_owned(),
+                    sa_token: None,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn own(h: &DbReadHarness, m: u32, jti: &str) -> String {
+        make_db_read_token(&h.signing_key, h.now(), CHILD, "s", "billing", m, jti)
+    }
+
+    // K: own 15m works; owner approves a 60m scoped parent; child never delegates.
+    #[tokio::test]
+    async fn k_undelegated_longer_scoped_grant_keeps_own_grant_usable() {
+        let (h, _) = harness().await;
+        req(&h, CHILD, own(&h, 15, "jti-pk-child-000000001")).await;
+        q(&h).await.expect("own grant before parent approval");
+        req(&h, PARENT, scoped(&h, 60, "jti-pk-parent-00000001")).await;
+        q(&h).await.expect("own grant after parent approval");
+        h.stop().await;
+    }
+
+    // N: delegated child moves to an unrelated thread; query must be denied.
+    #[tokio::test]
+    async fn n_delegated_query_is_denied_after_lineage_changes() {
+        for mode in [1usize, 2] {
+            let (h, sw) = harness().await;
+            req(&h, PARENT, scoped(&h, 60, "jti-pn-parent-00000001")).await;
+            req(&h, CHILD, String::new()).await;
+            q(&h).await.expect("delegated query");
+            sw.0.store(mode, std::sync::atomic::Ordering::SeqCst);
+            let r = q(&h).await;
+            assert!(
+                r.is_err(),
+                "mode {mode}: query allowed without authorising lineage"
+            );
+            h.stop().await;
+        }
+    }
+
+    // O: an own unscoped grant must not depend on the lineage resolver.
+    #[tokio::test]
+    async fn o_own_grant_query_survives_lineage_resolver_error() {
+        let (h, sw) = harness().await;
+        req(&h, CHILD, own(&h, 15, "jti-po-child-000000001")).await;
+        sw.0.store(3, std::sync::atomic::Ordering::SeqCst);
+        q(&h).await.expect("own grant with resolver down");
         h.stop().await;
     }
 }

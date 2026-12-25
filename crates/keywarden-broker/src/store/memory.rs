@@ -672,8 +672,7 @@ impl Store for InMemoryStore {
 
     async fn list_ended_db_read_grants(
         &self,
-        now: OffsetDateTime,
-        since: OffsetDateTime,
+        min_expires_at: OffsetDateTime,
         after_id: &str,
         limit: usize,
     ) -> Result<Vec<GrantRecord>, BrokerError> {
@@ -685,11 +684,8 @@ impl Store for InMemoryStore {
             .filter(|rec| {
                 rec.id.as_str() > after_id
                     && rec.kind == GrantKind::DbRead
-                    && if rec.state == GrantState::Active {
-                        rec.expires_at <= now && rec.expires_at >= since
-                    } else {
-                        rec.updated_at >= since
-                    }
+                    && rec.state != GrantState::Active
+                    && rec.expires_at >= min_expires_at
             })
             .cloned()
             .collect();

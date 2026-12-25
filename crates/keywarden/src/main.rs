@@ -1394,7 +1394,9 @@ where
                         if *sweep_rx.borrow() {
                             break;
                         }
-                        let _ = sweep_svc.sweep_stale_db_roles().await;
+                        let _ = sweep_svc
+                            .sweep_stale_db_roles_with_shutdown(sweep_rx.clone())
+                            .await;
                         if *sweep_rx.borrow() {
                             break;
                         }

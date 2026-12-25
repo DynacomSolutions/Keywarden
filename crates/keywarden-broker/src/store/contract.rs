@@ -876,6 +876,101 @@ where
     assert_eq!(page2.len(), 1);
     assert_eq!(page2[0].id, g_at_now.id);
 
+    // 10b. `list_ended_db_read_grants` returns only non-active `db-read` grants whose
+    // `expires_at >= min_expires_at`, ordered by `id` with `after_id` pagination.
+    let db_min_exp = sweep_now - Duration::minutes(5);
+    let db_after_prefix = format!("{prefix}-dbend-");
+    let mk_db_sweep_grant = |suffix: &str,
+                             kind: GrantKind,
+                             state: GrantState,
+                             expires_at: OffsetDateTime| GrantRecord {
+        id: format!("{db_after_prefix}{suffix}"),
+        kind,
+        pod: format!("{prefix}-dbend-pod-{suffix}"),
+        session: format!("{prefix}-dbend-sess-{suffix}"),
+        principal: None,
+        key_fingerprint: None,
+        nodes: vec!["billing".to_owned()],
+        first_grant_at: sweep_now - Duration::minutes(10),
+        expires_at,
+        state,
+        approver: "owner-1".to_owned(),
+        issuer: "approval-service".to_owned(),
+        serials: vec![],
+        metadata: json!({"tenant": "billing"}),
+        created_at: sweep_now - Duration::minutes(10),
+        updated_at: sweep_now - Duration::minutes(1),
+    };
+    let db_too_old = mk_db_sweep_grant(
+        "01-old-revoked",
+        GrantKind::DbRead,
+        GrantState::Revoked,
+        db_min_exp - Duration::seconds(1),
+    );
+    let db_at_boundary = mk_db_sweep_grant(
+        "02-boundary-revoked",
+        GrantKind::DbRead,
+        GrantState::Revoked,
+        db_min_exp,
+    );
+    let db_future_revoked = mk_db_sweep_grant(
+        "03-future-revoked",
+        GrantKind::DbRead,
+        GrantState::Revoked,
+        sweep_now + Duration::hours(1),
+    );
+    let db_active_expired = mk_db_sweep_grant(
+        "04-active-expired",
+        GrantKind::DbRead,
+        GrantState::Active,
+        sweep_now - Duration::minutes(1),
+    );
+    let db_active_future = mk_db_sweep_grant(
+        "05-active-future",
+        GrantKind::DbRead,
+        GrantState::Active,
+        sweep_now + Duration::hours(1),
+    );
+    let db_wrong_kind = mk_db_sweep_grant(
+        "06-ssh-revoked",
+        GrantKind::Ssh,
+        GrantState::Revoked,
+        sweep_now + Duration::hours(1),
+    );
+    for g in [
+        &db_too_old,
+        &db_at_boundary,
+        &db_future_revoked,
+        &db_active_expired,
+        &db_active_future,
+        &db_wrong_kind,
+    ] {
+        store
+            .insert_grant(g)
+            .await
+            .expect("insert db sweep test grant");
+    }
+    let db_listed = store
+        .list_ended_db_read_grants(db_min_exp, &db_after_prefix, 10)
+        .await
+        .expect("list_ended_db_read_grants");
+    let db_ids: Vec<&str> = db_listed
+        .iter()
+        .filter(|g| g.id.starts_with(&db_after_prefix))
+        .map(|g| g.id.as_str())
+        .collect();
+    assert_eq!(
+        db_ids,
+        vec![db_at_boundary.id.as_str(), db_future_revoked.id.as_str()],
+        "must include only revoked db-read grants with expires_at >= min_expires_at"
+    );
+    let db_page2 = store
+        .list_ended_db_read_grants(db_min_exp, &db_at_boundary.id, 1)
+        .await
+        .expect("list_ended_db_read_grants page 2");
+    assert_eq!(db_page2.len(), 1);
+    assert_eq!(db_page2[0].id, db_future_revoked.id);
+
     // 11. `list_active_scoped_grants` returns only active, unexpired grants of the requested kind
     // carrying `grant_scope` metadata, and concurrent updates preserve both `serials` and `child_pods`.
     let scope_now = now + Duration::hours(24);
