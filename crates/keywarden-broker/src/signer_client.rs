@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keywarden_signer::{
-    HealthzResponse, RevokeGrantRequest, RevokeGrantResponse, RpcRequest, RpcResponse, SignRequest,
-    SignResponse,
+    HealthzResponse, RevokeGrantRequest, RevokeGrantResponse, RpcRequest, RpcResponse,
+    SignPeerResponseRequest, SignRequest, SignResponse, SignedPeerResponse,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -105,6 +105,30 @@ impl SignerClient {
             }),
             other => Err(BrokerError::SignerUnavailable(format!(
                 "unexpected signer revoke response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Calls `sign_peer_response` on the signer to wrap a peer-relay response in a
+    /// domain-separated CA-signed PASETO token (`keywarden-peer-relay-resp-v1`).
+    pub async fn sign_peer_response(
+        &self,
+        req: SignPeerResponseRequest,
+    ) -> Result<SignedPeerResponse, BrokerError> {
+        match self
+            .call(&RpcRequest::SignPeerResponse(Box::new(req)))
+            .await?
+        {
+            RpcResponse::SignPeerResponse {
+                ok: true,
+                peer_response,
+            } => Ok(peer_response),
+            RpcResponse::Error { code, error, .. } => Err(BrokerError::SignerFailed {
+                code,
+                message: error,
+            }),
+            other => Err(BrokerError::SignerUnavailable(format!(
+                "unexpected signer sign_peer_response response: {other:?}"
             ))),
         }
     }

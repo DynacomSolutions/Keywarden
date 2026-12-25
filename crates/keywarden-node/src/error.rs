@@ -23,6 +23,9 @@ pub enum NodeError {
     #[error("broker error: {0}")]
     Broker(String),
 
+    #[error("broker refused request: {0}")]
+    BrokerRefused(String),
+
     #[error("KRL error: {0}")]
     Krl(String),
 

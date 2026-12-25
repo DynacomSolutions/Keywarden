@@ -6,9 +6,11 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use ed25519_dalek::{Signer as _, SigningKey, SIGNATURE_LENGTH};
 use keywarden_token::{is_valid_key_id_segment, is_valid_key_id_value};
 use rand_core::{OsRng, RngCore};
 use ssh_key::certificate::{Builder, CertType};
+use ssh_key::private::KeypairData;
 use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
@@ -88,6 +90,16 @@ impl CaSigner {
 
     pub fn fingerprint(&self) -> &str {
         &self.ca_fingerprint
+    }
+
+    /// Signs a domain-separated raw message with the Ed25519 CA key without exposing key bytes.
+    pub fn sign_domain_bytes(&self, message: &[u8]) -> Result<[u8; SIGNATURE_LENGTH], E> {
+        let KeypairData::Ed25519(kp) = self.ca_key.key_data() else {
+            return Err(E::Config("CA key must be Ed25519".into()));
+        };
+        let seed = Zeroizing::new(kp.private.to_bytes());
+        let sk = SigningKey::from_bytes(&seed);
+        Ok(sk.sign(message).to_bytes())
     }
 
     /// Signs an Ed25519 OpenSSH user certificate with `permit-pty` only.
