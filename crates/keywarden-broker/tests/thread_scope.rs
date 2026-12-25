@@ -974,6 +974,16 @@ impl DbGateTransport for StubDbGate {
         })
     }
 
+    async fn drop_tenant(&self, pod_hash: &str, tenant: &str) -> Result<DropResponse, BrokerError> {
+        self.dropped_pods
+            .lock()
+            .unwrap()
+            .push(format!("{pod_hash}:{tenant}"));
+        Ok(DropResponse {
+            dropped: vec![format!("agro_{pod_hash}_{tenant}")],
+        })
+    }
+
     async fn sweep(
         &self,
         _active_pod_hashes: Option<BTreeSet<String>>,
@@ -2057,6 +2067,15 @@ async fn test11_concurrent_revoke_blocks_delegated_secrets_and_db_gates_before_e
             })
         }
         async fn drop_pod(&self, _pod_hash: &str) -> Result<DropResponse, BrokerError> {
+            Ok(DropResponse {
+                dropped: Vec::new(),
+            })
+        }
+        async fn drop_tenant(
+            &self,
+            _pod_hash: &str,
+            _tenant: &str,
+        ) -> Result<DropResponse, BrokerError> {
             Ok(DropResponse {
                 dropped: Vec::new(),
             })

@@ -49,6 +49,7 @@ Rules for the values:
 - `ssh`: a new grant for the listed nodes. The certificate life is at most 60 minutes.
 - `ssh-extend`: more time for an existing grant. The nodes must equal the approved set that the signer state holds for the grant. The set can have grown by an `ssh-amend` token.
 - `ssh-amend`: a node that is not in the approved set. The grant keeps its expiry. The verifier finds the grant by `pod` and `session`. A change inside the approved set and window needs no token. Removing a node never needs a token.
+- `db-read`: no 60-minute cap. Any `minutes >= 1` is accepted as long as the resulting expiry fits in a valid RFC 3339 UTC timestamp. A deployment can set an optional cap with `--max-db-read-minutes` (broker) or `--max-mint-ttl-seconds` (db-gate).
 
 The limits keep the rules of the system that Keywarden replaces:
 

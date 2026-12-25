@@ -694,23 +694,9 @@ async fn db_read_supports_12h_24h_7d_optional_cap_and_rejects_overflow_without_b
 
     // RFC 3339 overflow relative to broker `now` must fail cleanly without spending the nonce.
     let overflow_jti = "jti-db-read-overflow-01";
-    let tok_overflow = make_db_read_token(
-        &h.signing_key,
-        h.now(),
-        &peer.pod_uid,
-        "sess-long",
-        "billing",
-        10_000_000, // ~19 years: valid relative to iat, overflows only if now is near year 9999
-        overflow_jti,
-    );
     let near_max_now =
         OffsetDateTime::from_unix_timestamp(253_402_300_799 - 600).expect("year 9999");
     let orig_now = h.now();
-    // Directly sign a token whose iat is 1000 years earlier so verify_token accepts it, or test
-    // via a broker whose clock is shifted only after token validation? No, verify_token checks
-    // iat against now, so pick minutes such that `iat + minutes` overflows RFC 3339 directly:
-    // here we test a raw token signed with valid iat=near_max_now and check ClaimMismatch/InvalidToken
-    // and assert nonce is NOT spent.
     let raw_claims = TokenClaims {
         iss: "approval-service".to_owned(),
         aud: "keywarden:test-deploy".to_owned(),
@@ -738,7 +724,6 @@ async fn db_read_supports_12h_24h_7d_optional_cap_and_rejects_overflow_without_b
         target_threads: None,
         request_id: None,
     };
-    let _ = tok_overflow;
     let raw_tok = keywarden_token::sign_raw_for_vectors(
         &h.signing_key,
         &serde_json::to_vec(&raw_claims).expect("json"),
@@ -758,10 +743,14 @@ async fn db_read_supports_12h_24h_7d_optional_cap_and_rejects_overflow_without_b
         )
         .await
         .expect_err("overflow db-read rejected");
-    assert!(matches!(
-        err,
-        BrokerError::ClaimMismatch(_) | BrokerError::InvalidToken(_)
-    ));
+    assert!(
+        matches!(
+            err,
+            BrokerError::InvalidToken(keywarden_token::TokenError::InvalidClaim(msg))
+                if msg.contains("overflows")
+        ),
+        "expected overflow rejection, got {err:?}"
+    );
     let spend = h
         .store
         .spend_nonce(overflow_jti, "check-not-spent", orig_now)
@@ -774,5 +763,786 @@ async fn db_read_supports_12h_24h_7d_optional_cap_and_rejects_overflow_without_b
     );
 
     *h.clock.lock().unwrap() = orig_now;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn owner_revoke_and_caller_revoke_drop_db_read_roles_for_parent_and_child() {
+    use keywarden_broker::{
+        OwnerRevokeRequest, RevokeRequest, StaticThreadLineageResolver, ThreadLineage,
+    };
+    use keywarden_token::GrantScope;
+
+    let parent_pod = "pod-db-parent";
+    let child_pod = "pod-db-child";
+    let parent_peer = test_peer(parent_pod, "agents");
+    let child_peer = test_peer(child_pod, "agents");
+
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                parent_pod,
+                ThreadLineage {
+                    thread_id: "thread-db-root".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thread-db-root".to_owned()),
+                    ancestor_thread_ids: Vec::new(),
+                },
+            )
+            .with_pod(
+                child_pod,
+                ThreadLineage {
+                    thread_id: "thread-db-child".to_owned(),
+                    parent_thread_id: Some("thread-db-root".to_owned()),
+                    root_thread_id: Some("thread-db-root".to_owned()),
+                    ancestor_thread_ids: vec!["thread-db-root".to_owned()],
+                },
+            ),
+    );
+
+    let h = DbReadHarness::start(|cfg| {
+        cfg.lineage_resolver = Some(lineage);
+    })
+    .await;
+
+    // Helper to sign a thread-scoped db-read token.
+    let sign_scoped = |pod: &str, tenant: &str, minutes: u32, jti: &str, scope: GrantScope| {
+        let claims = TokenClaims {
+            request_id: None,
+            iss: "approval-service".to_owned(),
+            aud: "keywarden:test-deploy".to_owned(),
+            kind: TokenKind::DbRead,
+            pod: pod.to_owned(),
+            session: "sess-rev".to_owned(),
+            nodes: None,
+            minutes,
+            jti: jti.to_owned(),
+            iat: format_utc_rfc3339(h.now()).expect("iat"),
+            exp: format_utc_rfc3339(h.now() + Duration::seconds(TOKEN_LIFETIME_SECONDS))
+                .expect("exp"),
+            approver: "thomas".to_owned(),
+            version: SUPPORTED_VERSION,
+            key: None,
+            tenant: Some(tenant.to_owned()),
+            secret: None,
+            account: None,
+            scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
+            grant_scope: Some(scope),
+            thread_id: Some("thread-db-root".to_owned()),
+            target_threads: None,
+        };
+        sign_token(&h.signing_key, "k1", &claims).expect("sign scoped")
+    };
+
+    // 1. Owner revoke of a 1-year db-read grant drops the PG role.
+    let one_year_tok = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        parent_pod,
+        "sess-1y",
+        "billing",
+        525_600,
+        "jti-owner-revoke-1y-01",
+    );
+    let g_1y = h
+        .service
+        .request_db_read(
+            parent_peer.clone(),
+            DbReadRequest {
+                session: "sess-1y".to_owned(),
+                tenant: "billing".to_owned(),
+                token: one_year_tok,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint 1y");
+    assert!(h.backend.has_role(&g_1y.role));
+
+    h.service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "thomas".to_owned(),
+            grant_id: Some(g_1y.grant_id),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: Some("owner revoke 1y".to_owned()),
+        })
+        .await
+        .expect("owner_revoke 1y");
+    assert!(
+        !h.backend.has_role(&g_1y.role),
+        "owner_revoke must drop the PG role"
+    );
+
+    // 2. Thread-wide owner_revoke of a 7-day grant drops BOTH parent and child roles.
+    let seven_day_tok = sign_scoped(
+        parent_pod,
+        "analytics",
+        10_080,
+        "jti-owner-revoke-7d-01",
+        GrantScope::ThreadAndChildren,
+    );
+    let g_parent = h
+        .service
+        .request_db_read(
+            parent_peer.clone(),
+            DbReadRequest {
+                session: "sess-rev".to_owned(),
+                tenant: "analytics".to_owned(),
+                token: seven_day_tok,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint parent 7d");
+    let g_child = h
+        .service
+        .request_db_read(
+            child_peer.clone(),
+            DbReadRequest {
+                session: "sess-rev".to_owned(),
+                tenant: "analytics".to_owned(),
+                token: String::new(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("delegate child 7d");
+    assert!(h.backend.has_role(&g_parent.role));
+    assert!(h.backend.has_role(&g_child.role));
+
+    h.service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "thomas".to_owned(),
+            grant_id: None,
+            pod: None,
+            thread_id: Some("thread-db-root".to_owned()),
+            include_descendants: true,
+            reason: Some("thread revoke".to_owned()),
+        })
+        .await
+        .expect("thread-wide owner_revoke");
+    assert!(
+        !h.backend.has_role(&g_parent.role),
+        "thread-wide owner_revoke must drop parent PG role"
+    );
+    assert!(
+        !h.backend.has_role(&g_child.role),
+        "thread-wide owner_revoke must drop child PG role"
+    );
+
+    // 3. Caller revoke drops the PG role.
+    let caller_tok = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        parent_pod,
+        "sess-caller",
+        "billing",
+        60,
+        "jti-caller-revoke-0001",
+    );
+    let g_caller = h
+        .service
+        .request_db_read(
+            parent_peer.clone(),
+            DbReadRequest {
+                session: "sess-caller".to_owned(),
+                tenant: "billing".to_owned(),
+                token: caller_tok,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint caller");
+    assert!(h.backend.has_role(&g_caller.role));
+
+    h.service
+        .revoke(
+            parent_peer,
+            RevokeRequest {
+                session: Some("sess-caller".to_owned()),
+                grant_id: Some(g_caller.grant_id),
+                serial: None,
+                nodes: Vec::new(),
+                reason: Some("done".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("caller revoke");
+    assert!(
+        !h.backend.has_role(&g_caller.role),
+        "caller revoke must drop the PG role"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn revoke_access_only_drops_matching_tenant_role() {
+    let h = DbReadHarness::start(|_| {}).await;
+    let peer = test_peer("pod-two-tenants", "agents");
+
+    let tok_billing = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-billing",
+        "billing",
+        1440,
+        "jti-two-tenants-bill-1",
+    );
+    let tok_analytics = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-analytics",
+        "analytics",
+        60,
+        "jti-two-tenants-anal-1",
+    );
+
+    let g_bill = h
+        .service
+        .request_db_read(
+            peer.clone(),
+            DbReadRequest {
+                session: "sess-billing".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok_billing,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint billing");
+    let g_anal = h
+        .service
+        .request_db_read(
+            peer.clone(),
+            DbReadRequest {
+                session: "sess-analytics".to_owned(),
+                tenant: "analytics".to_owned(),
+                token: tok_analytics,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint analytics");
+
+    assert!(h.backend.has_role(&g_bill.role));
+    assert!(h.backend.has_role(&g_anal.role));
+
+    h.service
+        .revoke_access(
+            peer.clone(),
+            RevokeAccessRequest {
+                kind: "db-read".to_owned(),
+                target: Some("analytics".to_owned()),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("revoke analytics only");
+
+    assert!(
+        !h.backend.has_role(&g_anal.role),
+        "analytics role must be dropped"
+    );
+    assert!(
+        h.backend.has_role(&g_bill.role),
+        "billing role must remain intact"
+    );
+
+    let q = h
+        .service
+        .query_db_read(
+            peer,
+            DbReadQueryRequest {
+                tenant: "billing".to_owned(),
+                sql: "SELECT id FROM billing".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("billing query still works");
+    assert_eq!(q.rows.len(), 2);
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn long_then_short_db_read_grant_preserves_role_and_resyncs_on_revoke() {
+    use keywarden_broker::OwnerRevokeRequest;
+
+    let h = DbReadHarness::start(|_| {}).await;
+    let peer = test_peer("pod-long-short", "agents");
+
+    let tok_long = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-long",
+        "billing",
+        1440,
+        "jti-long-grant-24h-001",
+    );
+    let g_long = h
+        .service
+        .request_db_read(
+            peer.clone(),
+            DbReadRequest {
+                session: "sess-long".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok_long,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint 24h grant");
+
+    let tok_short = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-short",
+        "billing",
+        15,
+        "jti-short-grant-15m-01",
+    );
+    let _g_short = h
+        .service
+        .request_db_read(
+            peer.clone(),
+            DbReadRequest {
+                session: "sess-short".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok_short,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint 15m grant");
+
+    // Immediate query works (password not downgraded).
+    h.service
+        .query_db_read(
+            peer.clone(),
+            DbReadQueryRequest {
+                tenant: "billing".to_owned(),
+                sql: "SELECT id FROM billing".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("immediate query succeeds");
+
+    // Revoking the 24h grant while 15m is still active must re-sync role to 15m.
+    h.service
+        .owner_revoke(OwnerRevokeRequest {
+            actor: "thomas".to_owned(),
+            grant_id: Some(g_long.grant_id),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: Some("revoke long grant".to_owned()),
+        })
+        .await
+        .expect("revoke long grant");
+
+    h.service
+        .query_db_read(
+            peer.clone(),
+            DbReadQueryRequest {
+                tenant: "billing".to_owned(),
+                sql: "SELECT id FROM billing".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("query under surviving 15m grant succeeds after resync");
+
+    // Mint another long grant, then short grant, then advance 2 hours: query still works.
+    let tok_long2 = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-long2",
+        "billing",
+        1440,
+        "jti-long-grant-24h-002",
+    );
+    h.service
+        .request_db_read(
+            peer.clone(),
+            DbReadRequest {
+                session: "sess-long2".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok_long2,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint second 24h grant");
+
+    let tok_short2 = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-short2",
+        "billing",
+        15,
+        "jti-short-grant-15m-02",
+    );
+    h.service
+        .request_db_read(
+            peer.clone(),
+            DbReadRequest {
+                session: "sess-short2".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok_short2,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint second 15m grant");
+
+    *h.clock.lock().unwrap() += Duration::hours(2);
+    h.service
+        .query_db_read(
+            peer,
+            DbReadQueryRequest {
+                tenant: "billing".to_owned(),
+                sql: "SELECT id FROM billing".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("query 2h later still succeeds under 24h grant");
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn insert_grant_failure_rolls_back_minted_db_role() {
+    use keywarden_broker::{
+        AuditRecord, GrantChange, GrantEvent, GrantRecord, NewAuditRecord, NewGrantEvent,
+        NewRevocation, NodeAttestationRecord, RevocationRecord,
+    };
+    use keywarden_token::SpendOutcome;
+
+    #[derive(Debug)]
+    struct FailInsertGrantStore {
+        inner: Arc<InMemoryStore>,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for FailInsertGrantStore {
+        async fn ping(&self) -> Result<(), BrokerError> {
+            self.inner.ping().await
+        }
+        async fn spend_nonce(
+            &self,
+            jti: &str,
+            grant_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<SpendOutcome, BrokerError> {
+            self.inner.spend_nonce(jti, grant_id, at).await
+        }
+        async fn spend_shadow_nonce(
+            &self,
+            jti: &str,
+            grant_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<SpendOutcome, BrokerError> {
+            self.inner.spend_shadow_nonce(jti, grant_id, at).await
+        }
+        async fn cancel_nonce(
+            &self,
+            jti: &str,
+            reason: &str,
+            at: OffsetDateTime,
+        ) -> Result<(), BrokerError> {
+            self.inner.cancel_nonce(jti, reason, at).await
+        }
+        async fn insert_grant(&self, _record: &GrantRecord) -> Result<(), BrokerError> {
+            Err(BrokerError::StoreUnavailable(
+                "injected insert_grant failure".to_owned(),
+            ))
+        }
+        async fn update_grant(&self, grant: &GrantRecord) -> Result<(), BrokerError> {
+            self.inner.update_grant(grant).await
+        }
+        async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
+            self.inner.write_grant_change(change).await
+        }
+        async fn get_active_grant(
+            &self,
+            pod: &str,
+            session: &str,
+            kind: GrantKind,
+            now: OffsetDateTime,
+        ) -> Result<Option<GrantRecord>, BrokerError> {
+            self.inner.get_active_grant(pod, session, kind, now).await
+        }
+        async fn list_active_grants_for_pod(
+            &self,
+            pod: &str,
+            now: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.list_active_grants_for_pod(pod, now).await
+        }
+        async fn list_active_scoped_grants(
+            &self,
+            kind: GrantKind,
+            now: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.list_active_scoped_grants(kind, now).await
+        }
+        async fn count_active_grants_by_kind(
+            &self,
+            now: OffsetDateTime,
+        ) -> Result<Vec<(GrantKind, u64)>, BrokerError> {
+            self.inner.count_active_grants_by_kind(now).await
+        }
+        async fn mark_grants_revoked(
+            &self,
+            pod: &str,
+            session: Option<&str>,
+            at: OffsetDateTime,
+        ) -> Result<Vec<GrantRecord>, BrokerError> {
+            self.inner.mark_grants_revoked(pod, session, at).await
+        }
+        async fn revoke_grant(
+            &self,
+            grant_id: &str,
+            pod: &str,
+            at: OffsetDateTime,
+            reason: &str,
+            event: Option<&NewGrantEvent>,
+            audit: Option<&NewAuditRecord>,
+        ) -> Result<Option<GrantRecord>, BrokerError> {
+            self.inner
+                .revoke_grant(grant_id, pod, at, reason, event, audit)
+                .await
+        }
+        async fn append_grant_event(
+            &self,
+            event: &NewGrantEvent,
+        ) -> Result<GrantEvent, BrokerError> {
+            self.inner.append_grant_event(event).await
+        }
+        async fn list_grant_events(&self, grant_id: &str) -> Result<Vec<GrantEvent>, BrokerError> {
+            self.inner.list_grant_events(grant_id).await
+        }
+        async fn record_revocation(
+            &self,
+            revocation: &NewRevocation,
+        ) -> Result<RevocationRecord, BrokerError> {
+            self.inner.record_revocation(revocation).await
+        }
+        async fn list_revocations_after(
+            &self,
+            last_id: i64,
+        ) -> Result<Vec<RevocationRecord>, BrokerError> {
+            self.inner.list_revocations_after(last_id).await
+        }
+        async fn upsert_node_attestation(
+            &self,
+            attestation: &NodeAttestationRecord,
+        ) -> Result<(), BrokerError> {
+            self.inner.upsert_node_attestation(attestation).await
+        }
+        async fn get_node_attestation(
+            &self,
+            node: &str,
+        ) -> Result<Option<NodeAttestationRecord>, BrokerError> {
+            self.inner.get_node_attestation(node).await
+        }
+        async fn list_node_attestations(&self) -> Result<Vec<NodeAttestationRecord>, BrokerError> {
+            self.inner.list_node_attestations().await
+        }
+        async fn append_audit(&self, audit: &NewAuditRecord) -> Result<AuditRecord, BrokerError> {
+            self.inner.append_audit(audit).await
+        }
+        async fn list_audits(&self) -> Result<Vec<AuditRecord>, BrokerError> {
+            self.inner.list_audits().await
+        }
+    }
+
+    let h = DbReadHarness::start(|_| {}).await;
+    let failing_store = Arc::new(FailInsertGrantStore {
+        inner: Arc::clone(&h.store),
+    });
+    let mut cfg = BrokerConfig::new(
+        "test-deploy",
+        {
+            let mut ring = TrustedKeyRing::new();
+            ring.insert(
+                TrustedKey::from_bytes(
+                    "k1",
+                    "approval-service",
+                    h.signing_key.verifying_key().to_bytes(),
+                )
+                .expect("trusted key"),
+            )
+            .expect("insert");
+            ring
+        },
+        NodeKeyRing::new(),
+    );
+    cfg.db_gate = Some(Arc::new(DbGateClient::new(
+        &h.db_gate_socket,
+        current_uid(),
+    )));
+    let clock = Arc::clone(&h.clock);
+    let svc = BrokerService::with_clock(
+        cfg,
+        failing_store,
+        SignerClient::new(h._dir.path().join("unused.sock"), 0),
+        RevokeSpool::open(h._dir.path().join("spool2")).expect("spool2"),
+        Arc::new(move || *clock.lock().unwrap_or_else(|e| e.into_inner())),
+    )
+    .expect("service");
+
+    let peer = test_peer("pod-fail-insert", "agents");
+    let tok = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-fail",
+        "billing",
+        60,
+        "jti-fail-insert-000001",
+    );
+    let err = svc
+        .request_db_read(
+            peer,
+            DbReadRequest {
+                session: "sess-fail".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("insert_grant failure must propagate");
+    assert!(matches!(err, BrokerError::StoreUnavailable(_)));
+
+    let roles = h.backend.list_roles().await.expect("list_roles");
+    assert!(
+        roles.is_empty(),
+        "orphaned PG role must be rolled back on insert_grant failure: {roles:?}"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn sweep_stale_db_roles_keeps_active_parent_and_child_and_drops_orphans() {
+    use keywarden_broker::{StaticThreadLineageResolver, ThreadLineage};
+    use keywarden_token::GrantScope;
+
+    let parent_pod = "pod-sweep-parent";
+    let child_pod = "pod-sweep-child";
+    let lineage = Arc::new(
+        StaticThreadLineageResolver::new()
+            .with_pod(
+                parent_pod,
+                ThreadLineage {
+                    thread_id: "thread-sweep-root".to_owned(),
+                    parent_thread_id: None,
+                    root_thread_id: Some("thread-sweep-root".to_owned()),
+                    ancestor_thread_ids: Vec::new(),
+                },
+            )
+            .with_pod(
+                child_pod,
+                ThreadLineage {
+                    thread_id: "thread-sweep-child".to_owned(),
+                    parent_thread_id: Some("thread-sweep-root".to_owned()),
+                    root_thread_id: Some("thread-sweep-root".to_owned()),
+                    ancestor_thread_ids: vec!["thread-sweep-root".to_owned()],
+                },
+            ),
+    );
+
+    let h = DbReadHarness::start(|cfg| {
+        cfg.lineage_resolver = Some(lineage);
+    })
+    .await;
+
+    let claims = TokenClaims {
+        request_id: None,
+        iss: "approval-service".to_owned(),
+        aud: "keywarden:test-deploy".to_owned(),
+        kind: TokenKind::DbRead,
+        pod: parent_pod.to_owned(),
+        session: "sess-sweep".to_owned(),
+        nodes: None,
+        minutes: 120,
+        jti: "jti-sweep-parent-00001".to_owned(),
+        iat: format_utc_rfc3339(h.now()).expect("iat"),
+        exp: format_utc_rfc3339(h.now() + Duration::seconds(TOKEN_LIFETIME_SECONDS)).expect("exp"),
+        approver: "thomas".to_owned(),
+        version: SUPPORTED_VERSION,
+        key: None,
+        tenant: Some("billing".to_owned()),
+        secret: None,
+        account: None,
+        scope: None,
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
+        grant_scope: Some(GrantScope::ThreadAndChildren),
+        thread_id: Some("thread-sweep-root".to_owned()),
+        target_threads: None,
+    };
+    let tok = sign_token(&h.signing_key, "k1", &claims).expect("sign");
+
+    let g_parent = h
+        .service
+        .request_db_read(
+            test_peer(parent_pod, "agents"),
+            DbReadRequest {
+                session: "sess-sweep".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("mint parent");
+    let g_child = h
+        .service
+        .request_db_read(
+            test_peer(child_pod, "agents"),
+            DbReadRequest {
+                session: "sess-sweep".to_owned(),
+                tenant: "billing".to_owned(),
+                token: String::new(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("delegate child");
+
+    // Seed an orphan role that has no matching active grant.
+    h.backend.seed_role(
+        "agro_deadbeef00_billing",
+        "agent_ro_billing",
+        "stale",
+        Some(h.now() + Duration::hours(2)),
+    );
+
+    let dropped = h.service.sweep_stale_db_roles().await.expect("sweep");
+    assert_eq!(dropped, 1);
+    assert!(h.backend.has_role(&g_parent.role));
+    assert!(h.backend.has_role(&g_child.role));
+    assert!(!h.backend.has_role("agro_deadbeef00_billing"));
+
     h.stop().await;
 }

@@ -56,6 +56,13 @@ impl DbGateConfig {
             max_mint_ttl: None,
         }
     }
+
+    /// Sets an optional maximum TTL in seconds for `mint` requests.
+    #[must_use]
+    pub fn with_max_mint_ttl_seconds(mut self, seconds: i64) -> Self {
+        self.max_mint_ttl = Some(Duration::seconds(seconds));
+        self
+    }
 }
 
 /// Response payload for `healthz`.
@@ -317,6 +324,25 @@ impl DbGateService {
                     dropped.push(role.clone());
                 }
             }
+        }
+        Ok(DropResponse { dropped })
+    }
+
+    /// Drops the managed `agro_<pod_hash>_<tenant>` role for a single tenant if present.
+    pub async fn drop_tenant(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+    ) -> Result<DropResponse, DbGateError> {
+        validate_pod_hash(pod_hash)?;
+        validate_tenant(tenant)?;
+
+        let target = role_name(pod_hash, tenant)?;
+        let roles = self.backend.list_roles().await?;
+        let mut dropped = Vec::new();
+        if roles.contains_key(&target) {
+            self.backend.drop_role(&target).await?;
+            dropped.push(target);
         }
         Ok(DropResponse { dropped })
     }

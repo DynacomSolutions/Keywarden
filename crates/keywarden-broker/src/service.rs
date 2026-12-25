@@ -929,6 +929,26 @@ pub struct BrokerService {
     revoke_rate: Mutex<BTreeMap<String, Vec<OffsetDateTime>>>,
     attestation_cache: Mutex<BTreeMap<String, CachedAttestation>>,
     label_sweep: Mutex<LabelSweepState>,
+    in_flight_db_mints: Mutex<BTreeMap<String, usize>>,
+}
+
+struct InFlightDbMintGuard<'a> {
+    map: &'a Mutex<BTreeMap<String, usize>>,
+    pod_hash: String,
+}
+
+impl Drop for InFlightDbMintGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(count) = map.get_mut(&self.pod_hash) {
+                if *count <= 1 {
+                    map.remove(&self.pod_hash);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
 }
 
 impl fmt::Debug for BrokerService {
@@ -991,6 +1011,7 @@ impl BrokerService {
             revoke_rate: Mutex::new(BTreeMap::new()),
             attestation_cache: Mutex::new(BTreeMap::new()),
             label_sweep: Mutex::new(LabelSweepState::default()),
+            in_flight_db_mints: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -3128,6 +3149,7 @@ impl BrokerService {
                     self.record_grant_write_error_for(GrantKind::DbRead, e, "update_grant");
                 })?;
             let pod_hash = derive_pod_hash(&peer.pod_uid);
+            let _mint_guard = self.begin_db_mint(&pod_hash);
             let mint = db_gate
                 .mint(&pod_hash, &req.tenant, parent.expires_at)
                 .await?;
@@ -3178,23 +3200,48 @@ impl BrokerService {
                 .await
             {
                 self.record_grant_write_error_for(GrantKind::DbRead, &err, "update_grant");
-                // Roll back the freshly minted role unless the child pod holds its own active
-                // db-read grant.
-                let child_owns_db_grant = self
-                    .store
-                    .list_active_grants_for_pod(&peer.pod_uid, now)
-                    .await
-                    .is_ok_and(|grants| {
-                        grants
-                            .iter()
-                            .any(|g| g.kind == GrantKind::DbRead && g.expires_at > now)
-                    });
-                if !child_owns_db_grant {
-                    if let Err(drop_err) = db_gate.drop_pod(&pod_hash).await {
-                        eprintln!(
-                            "warning: rollback db_gate.drop_pod failed for child pod '{}': {drop_err}",
-                            peer.pod_uid
-                        );
+                // Roll back the freshly minted role for this tenant unless the child pod holds
+                // its own active db-read grant (or another active scoped grant) for that tenant.
+                let remaining_max_exp =
+                    self.store
+                        .list_active_grants(now)
+                        .await
+                        .ok()
+                        .and_then(|grants| {
+                            grants
+                                .into_iter()
+                                .filter(|g| {
+                                    g.kind == GrantKind::DbRead
+                                        && g.state == GrantState::Active
+                                        && g.expires_at > now
+                                        && g.id != parent.id
+                                        && g.nodes.iter().any(|t| t == &req.tenant)
+                                        && (g.pod == peer.pod_uid
+                                            || extract_child_pods(&g.metadata)
+                                                .iter()
+                                                .any(|c| c.pod == peer.pod_uid))
+                                })
+                                .map(|g| g.expires_at)
+                                .max()
+                        });
+                match remaining_max_exp {
+                    Some(prev_exp) => {
+                        if let Err(resync_err) =
+                            db_gate.mint(&pod_hash, &req.tenant, prev_exp).await
+                        {
+                            eprintln!(
+                                "warning: rollback db_gate.mint resync failed for child pod '{}' tenant '{}': {resync_err}",
+                                peer.pod_uid, req.tenant
+                            );
+                        }
+                    }
+                    None => {
+                        if let Err(drop_err) = db_gate.drop_tenant(&pod_hash, &req.tenant).await {
+                            eprintln!(
+                                "warning: rollback db_gate.drop_tenant failed for child pod '{}' tenant '{}': {drop_err}",
+                                peer.pod_uid, req.tenant
+                            );
+                        }
                     }
                 }
                 return Err(err);
@@ -3314,7 +3361,25 @@ impl BrokerService {
         }
 
         let pod_hash = derive_pod_hash(&peer.pod_uid);
-        let mint = db_gate.mint(&pod_hash, &req.tenant, expires_at).await?;
+        let existing_max_exp = self
+            .store
+            .list_active_grants_for_pod(&peer.pod_uid, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics.record_store_error("list_active_grants");
+            })?
+            .into_iter()
+            .filter(|g| {
+                g.kind == GrantKind::DbRead
+                    && g.state == GrantState::Active
+                    && g.expires_at > now
+                    && g.nodes.iter().any(|t| t == &req.tenant)
+            })
+            .map(|g| g.expires_at)
+            .max();
+        let mint_not_after = existing_max_exp.map_or(expires_at, |exp| exp.max(expires_at));
+        let _mint_guard = self.begin_db_mint(&pod_hash);
+        let mint = db_gate.mint(&pod_hash, &req.tenant, mint_not_after).await?;
 
         let mut metadata = json!({
             "tenant": req.tenant,
@@ -3334,7 +3399,7 @@ impl BrokerService {
             key_fingerprint: None,
             nodes: vec![req.tenant.clone()],
             first_grant_at: now,
-            expires_at: mint.not_after,
+            expires_at,
             state: GrantState::Active,
             approver: claims.approver.clone(),
             issuer: claims.iss.clone(),
@@ -3343,9 +3408,29 @@ impl BrokerService {
             created_at: now,
             updated_at: now,
         };
-        self.store.insert_grant(&record).await.inspect_err(|_| {
+        if let Err(err) = self.store.insert_grant(&record).await {
             self.metrics.record_store_error("insert_grant");
-        })?;
+            match existing_max_exp {
+                Some(prev_exp) if mint_not_after > prev_exp => {
+                    if let Err(resync_err) = db_gate.mint(&pod_hash, &req.tenant, prev_exp).await {
+                        eprintln!(
+                            "warning: rollback db_gate.mint resync failed for pod '{}' tenant '{}': {resync_err}",
+                            peer.pod_uid, req.tenant
+                        );
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if let Err(drop_err) = db_gate.drop_tenant(&pod_hash, &req.tenant).await {
+                        eprintln!(
+                            "warning: rollback db_gate.drop_tenant failed for pod '{}' tenant '{}': {drop_err}",
+                            peer.pod_uid, req.tenant
+                        );
+                    }
+                }
+            }
+            return Err(err);
+        }
 
         let _ = self
             .store
@@ -3393,7 +3478,7 @@ impl BrokerService {
             tenant: req.tenant,
             role: mint.role,
             group: mint.group,
-            expires_at: keywarden_token::format_utc_rfc3339(mint.not_after).unwrap_or_default(),
+            expires_at: keywarden_token::format_utc_rfc3339(expires_at).unwrap_or_default(),
         })
     }
 
@@ -4544,6 +4629,8 @@ impl BrokerService {
         let namespace = peer.namespace.as_deref().unwrap_or("default");
         let mut labels_to_remove = BTreeSet::new();
         let mut child_pods_revoked: Vec<(ChildPodEntry, Vec<String>)> = Vec::new();
+        let mut revoked_db_grants: Vec<GrantRecord> = Vec::new();
+        let mut revoked_db_ids: BTreeSet<String> = BTreeSet::new();
         let mut revoked_count = 0usize;
         let mut started = 0usize;
 
@@ -4627,6 +4714,10 @@ impl BrokerService {
                     for child in extract_child_pods(&listed.metadata) {
                         child_pods_revoked.push((child, listed_labels.clone()));
                     }
+                    if kind == GrantKind::DbRead {
+                        revoked_db_ids.insert(listed.id.clone());
+                        revoked_db_grants.push(listed.clone());
+                    }
                     continue;
                 };
                 let grant_labels = self.label_keys_for_grant(&grant);
@@ -4638,6 +4729,10 @@ impl BrokerService {
                 // label removal and DB role drop cleanup.
                 for child in extract_child_pods(&grant.metadata) {
                     child_pods_revoked.push((child, grant_labels.clone()));
+                }
+                if kind == GrantKind::DbRead {
+                    revoked_db_ids.insert(grant.id.clone());
+                    revoked_db_grants.push(grant);
                 }
                 self.metrics.record_grant(kind.as_str(), "revoke");
                 revoked_count += 1;
@@ -4724,52 +4819,15 @@ impl BrokerService {
             }
         }
 
-        if kind == GrantKind::DbRead {
-            if let Some(ref db_gate) = self.cfg.db_gate {
-                let pod_hash = derive_pod_hash(&peer.pod_uid);
-                if let Err(err) = db_gate.drop_pod(&pod_hash).await {
-                    if first_cleanup_err.is_none() {
-                        first_cleanup_err = Some(err);
-                    } else {
-                        eprintln!("warning: additional db_gate.drop_pod failed for parent: {err}");
-                    }
-                }
-                let mut seen_children = BTreeSet::new();
-                for (child, _) in &child_pods_revoked {
-                    if !seen_children.insert(child.pod.clone()) {
-                        continue;
-                    }
-                    match self.store.list_active_grants_for_pod(&child.pod, now).await {
-                        Ok(active) => {
-                            let child_owns_db_grant = active
-                                .iter()
-                                .any(|g| g.kind == GrantKind::DbRead && g.expires_at > now);
-                            if !child_owns_db_grant {
-                                let child_hash = derive_pod_hash(&child.pod);
-                                if let Err(err) = db_gate.drop_pod(&child_hash).await {
-                                    if first_cleanup_err.is_none() {
-                                        first_cleanup_err = Some(err);
-                                    } else {
-                                        eprintln!(
-                                            "warning: additional db_gate.drop_pod failed for child '{}': {err}",
-                                            child.pod
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            self.metrics.record_store_error("list_active_grants");
-                            if first_cleanup_err.is_none() {
-                                first_cleanup_err = Some(err);
-                            } else {
-                                eprintln!(
-                                    "warning: failed to check active grants for child '{}': {err}",
-                                    child.pod
-                                );
-                            }
-                        }
-                    }
+        if kind == GrantKind::DbRead && !revoked_db_grants.is_empty() {
+            if let Some(err) = self
+                .cleanup_db_roles_for_revoked_grants(&revoked_db_grants, &revoked_db_ids, now)
+                .await
+            {
+                if first_cleanup_err.is_none() {
+                    first_cleanup_err = Some(err);
+                } else {
+                    eprintln!("warning: additional db-gate role cleanup failed: {err}");
                 }
             }
         }
@@ -4863,6 +4921,117 @@ impl BrokerService {
     pub async fn sweep_stale_labels(&self) -> Result<usize, BrokerError> {
         let (_tx, rx) = tokio::sync::watch::channel(false);
         self.sweep_stale_labels_with_shutdown(rx).await
+    }
+
+    fn begin_db_mint(&self, pod_hash: &str) -> InFlightDbMintGuard<'_> {
+        if let Ok(mut map) = self.in_flight_db_mints.lock() {
+            *map.entry(pod_hash.to_owned()).or_insert(0) += 1;
+        }
+        InFlightDbMintGuard {
+            map: &self.in_flight_db_mints,
+            pod_hash: pod_hash.to_owned(),
+        }
+    }
+
+    /// Drops or re-syncs PostgreSQL roles for revoked `db-read` grants (both owning and child
+    /// pods) without dropping unrelated tenants on the same pod.
+    async fn cleanup_db_roles_for_revoked_grants(
+        &self,
+        revoked_db_grants: &[GrantRecord],
+        revoked_ids: &BTreeSet<String>,
+        now: OffsetDateTime,
+    ) -> Option<BrokerError> {
+        let db_gate = self.cfg.db_gate.as_ref()?;
+        let mut targets: BTreeSet<(String, String)> = BTreeSet::new();
+        for grant in revoked_db_grants {
+            if grant.kind != GrantKind::DbRead {
+                continue;
+            }
+            for tenant in &grant.nodes {
+                targets.insert((grant.pod.clone(), tenant.clone()));
+                for child in extract_child_pods(&grant.metadata) {
+                    targets.insert((child.pod, tenant.clone()));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+
+        let active_grants = match self.store.list_active_grants(now).await {
+            Ok(grants) => grants,
+            Err(err) => {
+                self.metrics.record_store_error("list_active_grants");
+                return Some(err);
+            }
+        };
+
+        let mut first_err: Option<BrokerError> = None;
+        for (pod_uid, tenant) in targets {
+            let pod_hash = derive_pod_hash(&pod_uid);
+            let remaining_max_exp = active_grants
+                .iter()
+                .filter(|g| {
+                    g.kind == GrantKind::DbRead
+                        && g.state == GrantState::Active
+                        && g.expires_at > now
+                        && !revoked_ids.contains(&g.id)
+                        && g.nodes.iter().any(|t| t == &tenant)
+                        && (g.pod == pod_uid
+                            || extract_child_pods(&g.metadata)
+                                .iter()
+                                .any(|c| c.pod == pod_uid))
+                })
+                .map(|g| g.expires_at)
+                .max();
+            let res = match remaining_max_exp {
+                Some(rem_exp) => db_gate.mint(&pod_hash, &tenant, rem_exp).await.map(|_| ()),
+                None => db_gate.drop_tenant(&pod_hash, &tenant).await.map(|_| ()),
+            };
+            if let Err(err) = res {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                } else {
+                    eprintln!(
+                        "warning: additional db-gate role cleanup failed for pod '{pod_uid}' tenant '{tenant}': {err}"
+                    );
+                }
+            }
+        }
+        first_err
+    }
+
+    /// Sweeps orphaned or inactive PostgreSQL roles managed by `db-gate`.
+    pub async fn sweep_stale_db_roles(&self) -> Result<usize, BrokerError> {
+        let Some(ref db_gate) = self.cfg.db_gate else {
+            return Ok(0);
+        };
+        let now = self.now();
+        let active_grants = self.store.list_active_grants(now).await.inspect_err(|_| {
+            self.metrics.record_store_error("list_active_grants");
+        })?;
+        let mut active_pod_hashes = BTreeSet::new();
+        for grant in active_grants {
+            if grant.kind != GrantKind::DbRead
+                || grant.state != GrantState::Active
+                || grant.expires_at <= now
+            {
+                continue;
+            }
+            active_pod_hashes.insert(derive_pod_hash(&grant.pod));
+            for child in extract_child_pods(&grant.metadata) {
+                active_pod_hashes.insert(derive_pod_hash(&child.pod));
+            }
+        }
+        // Include pods with an in-flight mint so sweep never drops a role minted just before
+        // `insert_grant` or `write_grant_change` commits.
+        if let Ok(in_flight) = self.in_flight_db_mints.lock() {
+            for pod_hash in in_flight.keys() {
+                active_pod_hashes.insert(pod_hash.clone());
+            }
+        }
+        let resp = db_gate.sweep(Some(active_pod_hashes)).await?;
+        Ok(resp.dropped.len())
     }
 
     /// Runs [`Self::sweep_stale_labels`] and stops cleanly between grants when `shutdown`
@@ -5891,6 +6060,30 @@ impl BrokerService {
             .collect();
         self.notify_signer_revocations(&signer_targets).await;
 
+        if self.cfg.db_gate.is_some() {
+            let db_grant_ids: BTreeSet<String> = selected_owned
+                .iter()
+                .filter(|g| g.kind == GrantKind::DbRead)
+                .map(|g| g.grant_id.clone())
+                .collect();
+            if !db_grant_ids.is_empty() {
+                let mut revoked_db_grants = Vec::new();
+                for gid in &db_grant_ids {
+                    if let Ok(Some(record)) = self.store.get_grant(gid).await {
+                        revoked_db_grants.push(record);
+                    }
+                }
+                if !revoked_db_grants.is_empty() {
+                    if let Some(err) = self
+                        .cleanup_db_roles_for_revoked_grants(&revoked_db_grants, &db_grant_ids, now)
+                        .await
+                    {
+                        eprintln!("warning: db-gate role cleanup after revoke failed: {err}");
+                    }
+                }
+            }
+        }
+
         self.metrics
             .observe_request("ssh", "revoke", t0.elapsed().as_secs_f64());
 
@@ -6273,6 +6466,24 @@ impl BrokerService {
             )
             .collect();
         self.notify_signer_revocations(&signer_targets).await;
+
+        if self.cfg.db_gate.is_some() {
+            let revoked_db_grants: Vec<GrantRecord> = matched
+                .values()
+                .filter(|g| g.kind == GrantKind::DbRead)
+                .cloned()
+                .collect();
+            if !revoked_db_grants.is_empty() {
+                let revoked_db_ids: BTreeSet<String> =
+                    revoked_db_grants.iter().map(|g| g.id.clone()).collect();
+                if let Some(err) = self
+                    .cleanup_db_roles_for_revoked_grants(&revoked_db_grants, &revoked_db_ids, now)
+                    .await
+                {
+                    eprintln!("warning: db-gate role cleanup after owner_revoke failed: {err}");
+                }
+            }
+        }
 
         // M4: Always record lifecycle event and audit records for every owner-revoked grant
         // (even when `flushed` is false during a store outage), clearly distinguishing the

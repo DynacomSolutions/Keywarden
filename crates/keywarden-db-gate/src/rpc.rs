@@ -59,6 +59,8 @@ pub enum DbGateRequest {
     },
     Drop {
         pod_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant: Option<String>,
     },
     Sweep {
         #[serde(default)]
@@ -445,10 +447,16 @@ async fn dispatch(line: &str, service: &DbGateService) -> DbGateResponse {
             Ok(query) => DbGateResponse::Query { ok: true, query },
             Err(e) => err_resp(e.code(), e.is_retryable(), e.to_string()),
         },
-        DbGateRequest::Drop { pod_hash } => match service.drop(&pod_hash).await {
-            Ok(drop) => DbGateResponse::Drop { ok: true, drop },
-            Err(e) => err_resp(e.code(), e.is_retryable(), e.to_string()),
-        },
+        DbGateRequest::Drop { pod_hash, tenant } => {
+            let res = match tenant.as_deref() {
+                Some(t) => service.drop_tenant(&pod_hash, t).await,
+                None => service.drop(&pod_hash).await,
+            };
+            match res {
+                Ok(drop) => DbGateResponse::Drop { ok: true, drop },
+                Err(e) => err_resp(e.code(), e.is_retryable(), e.to_string()),
+            }
+        }
         DbGateRequest::Sweep { active_pod_hashes } => {
             match service.sweep(active_pod_hashes.as_ref()).await {
                 Ok(sweep) => DbGateResponse::Sweep { ok: true, sweep },

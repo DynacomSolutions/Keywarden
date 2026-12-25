@@ -124,7 +124,7 @@ fn db_gate_usage() -> &'static str {
     "Usage: keywarden db-gate --socket <path> --allowed-uid <uid> \
      --allowed-tenants <comma-list> [--minter-dsn <dsn>] [--ro-addr <host:port>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--gate-key-file <path>] \
-     [--in-memory-backend]\n     Env fallbacks: KEYWARDEN_DB_MINTER_URL, KEYWARDEN_DB_GATE_KEY"
+     [--max-mint-ttl-seconds <n>] [--in-memory-backend]\n     Env fallbacks: KEYWARDEN_DB_MINTER_URL, KEYWARDEN_DB_GATE_KEY"
 }
 
 fn secrets_gate_usage() -> &'static str {
@@ -161,7 +161,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--revoke-per-minute <n>] [--revocation-retention-hours <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--ssh-label-prefix <prefix> [--ssh-owner-label <key>=<value>]]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     Env fallbacks: KEYWARDEN_DATABASE_URL, KEYWARDEN_REVOKE_PER_MINUTE, KEYWARDEN_REVOCATION_RETENTION_HOURS\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>] [--max-db-read-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--revoke-per-minute <n>] [--revocation-retention-hours <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--ssh-label-prefix <prefix> [--ssh-owner-label <key>=<value>]]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     Env fallbacks: KEYWARDEN_DATABASE_URL, KEYWARDEN_REVOKE_PER_MINUTE, KEYWARDEN_REVOCATION_RETENTION_HOURS\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -454,6 +454,7 @@ struct BrokerCli {
     t3_ssh_check: Option<(PathBuf, u32)>,
     max_grant_minutes: u32,
     max_window_minutes: u32,
+    max_db_read_minutes: Option<u32>,
     attestation_cache_seconds: i64,
     revoke_per_minute: usize,
     revocation_retention_hours: i64,
@@ -553,6 +554,7 @@ where
     let mut check_peer_uid = None;
     let mut kube_pod_lineage_prefix = DEFAULT_LINEAGE_ANNOTATION_PREFIX.to_owned();
     let mut max_grant_minutes = DEFAULT_MAX_GRANT_MINUTES;
+    let mut max_db_read_minutes: Option<u32> = None;
     let mut max_window_minutes = DEFAULT_MAX_WINDOW_MINUTES;
     let mut attestation_cache_seconds = DEFAULT_ATTESTATION_CACHE_SECONDS;
     let mut revoke_per_minute = match env_revoke_per_minute.filter(|v| !v.trim().is_empty()) {
@@ -673,6 +675,16 @@ where
                 max_grant_minutes = raw
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --max-grant-minutes '{raw}'"))?;
+            }
+            "--max-db-read-minutes" => {
+                let raw = next_val("--max-db-read-minutes")?;
+                let val = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-db-read-minutes '{raw}'"))?;
+                if val == 0 {
+                    return Err("--max-db-read-minutes must be at least 1".to_owned());
+                }
+                max_db_read_minutes = Some(val);
             }
             "--max-window-minutes" => {
                 let raw = next_val("--max-window-minutes")?;
@@ -888,6 +900,7 @@ where
         t3_ssh_check,
         max_grant_minutes,
         max_window_minutes,
+        max_db_read_minutes,
         attestation_cache_seconds,
         revoke_per_minute,
         revocation_retention_hours,
@@ -986,6 +999,7 @@ where
         t3_ssh_check,
         max_grant_minutes,
         max_window_minutes,
+        max_db_read_minutes,
         attestation_cache_seconds,
         revoke_per_minute,
         revocation_retention_hours,
@@ -1061,6 +1075,7 @@ where
         None => None,
     };
     broker_cfg.max_grant_minutes = max_grant_minutes;
+    broker_cfg.max_db_read_minutes = max_db_read_minutes;
     broker_cfg.max_window_minutes = max_window_minutes;
     broker_cfg.attestation_cache_seconds = attestation_cache_seconds;
     broker_cfg.revoke_per_minute = revoke_per_minute;
@@ -1298,6 +1313,10 @@ where
                         if *sweep_rx.borrow() {
                             break;
                         }
+                        let _ = sweep_svc.sweep_stale_db_roles().await;
+                        if *sweep_rx.borrow() {
+                            break;
+                        }
                         tick_count = tick_count.wrapping_add(1);
                         if tick_count % REVOCATION_PRUNE_EVERY_TICKS == 0 {
                             let _ = sweep_svc.prune_expired_revocations().await;
@@ -1451,6 +1470,7 @@ struct DbGateCli {
     pg_disable_tls: bool,
     gate_key_file: Option<PathBuf>,
     gate_key_env: Option<String>,
+    max_mint_ttl_seconds: Option<i64>,
     in_memory_backend: bool,
 }
 
@@ -1495,6 +1515,7 @@ where
     let mut pg_disable_tls = false;
     let mut gate_key_file: Option<PathBuf> = None;
     let gate_key_env: Option<String> = env_gate_key.filter(|v| !v.is_empty());
+    let mut max_mint_ttl_seconds: Option<i64> = None;
     let mut in_memory_backend = false;
 
     let mut iter = args;
@@ -1526,6 +1547,16 @@ where
             "--pg-ca-cert" => pg_ca_cert = Some(PathBuf::from(next_val("--pg-ca-cert")?)),
             "--pg-disable-tls" => pg_disable_tls = true,
             "--gate-key-file" => gate_key_file = Some(PathBuf::from(next_val("--gate-key-file")?)),
+            "--max-mint-ttl-seconds" => {
+                let raw = next_val("--max-mint-ttl-seconds")?;
+                let val = raw
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --max-mint-ttl-seconds '{raw}'"))?;
+                if val < 1 {
+                    return Err("--max-mint-ttl-seconds must be at least 1".to_owned());
+                }
+                max_mint_ttl_seconds = Some(val);
+            }
             "--in-memory-backend" => in_memory_backend = true,
             "--help" | "-h" => return Ok(DbGateParse::Help),
             other => {
@@ -1572,6 +1603,7 @@ where
         pg_disable_tls,
         gate_key_file,
         gate_key_env,
+        max_mint_ttl_seconds,
         in_memory_backend,
     })))
 }
@@ -1618,7 +1650,10 @@ where
         Arc::new(PgDbBackend::new(pg_cfg).map_err(|e| e.to_string())?)
     };
 
-    let cfg = DbGateConfig::new(cli.allowed_tenants);
+    let mut cfg = DbGateConfig::new(cli.allowed_tenants);
+    if let Some(secs) = cli.max_mint_ttl_seconds {
+        cfg = cfg.with_max_mint_ttl_seconds(secs);
+    }
     let service = Arc::new(DbGateService::new(cfg, gate_key, backend).map_err(|e| e.to_string())?);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
