@@ -415,7 +415,7 @@ impl DbGateService {
 
             // Re-check recent in-process mints right before dropping so a concurrent
             // mint that refreshed `VALID UNTIL` is not raced and dropped.
-            if !pod_inactive && self.was_recently_minted_active(&role, expired_cutoff) {
+            if self.was_recently_minted_active(&role, expired_cutoff) {
                 continue;
             }
 

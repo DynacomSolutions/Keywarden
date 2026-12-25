@@ -61,7 +61,7 @@ The limits keep the rules of the system that Keywarden replaces:
 
 - Each verifier holds a short list of trusted issuer public keys. The list is indexed by `kid`. Each entry also names the `iss` value that the key may use.
 - To rotate, add the new key to every verifier first. Then make the issuer use the new key.
-- Remove the old key only after the last grant that it approved has ended. A grant can live up to 240 minutes after the first grant, so keep the old `kid` for 240 minutes plus the 30 second skew. The signer needs it to check a re-sign (section 7).
+- Remove the old key only after the last grant that it approved has ended. An `ssh` grant can live up to 240 minutes after the first grant, so keep the old `kid` for 240 minutes plus the 30 second skew (the signer needs it to check a re-sign, section 7). A `db-read` grant has no 240-minute default cap, so keep the old `kid` until all `db-read` grants signed with it have expired (or up to the configured `--max-db-read-minutes` / `--max-mint-ttl-seconds` limit if set).
 - A token with an unknown `kid` is rejected.
 - An owner-only command-line issuer is a second trusted issuer. It is the break-glass path when the approval service is down. Rules for it:
   - It has its own key, its own `kid` and `iss` value `break-glass`.
