@@ -49,6 +49,8 @@ struct Inner {
     signer_calls: BTreeMap<(String, String), u64>,
     /// Peer-relay HTTP requests keyed by `(op, result)`.
     peer_relay_requests: BTreeMap<(String, String), u64>,
+    /// Failures binding the optional peer-relay HTTP listener.
+    peer_relay_bind_failures: u64,
     /// Shadow compare mismatches keyed by `field`.
     shadow_mismatches: BTreeMap<String, u64>,
     /// Shadow tee requests dropped because the server was at capacity.
@@ -203,6 +205,11 @@ impl BrokerMetrics {
             .peer_relay_requests
             .entry((op.to_owned(), result.to_owned()))
             .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_peer_relay_bind_failures_total`.
+    pub fn record_peer_relay_bind_failure(&self) {
+        self.lock().peer_relay_bind_failures += 1;
     }
 
     /// Increments `keywarden_shadow_mismatch_total{field}`.
@@ -467,6 +474,13 @@ impl BrokerMetrics {
                 esc(result)
             );
         }
+
+        let m = "keywarden_peer_relay_bind_failures_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Failures binding the optional peer-relay HTTP listener.\n# TYPE {m} counter\n{m} {}",
+            g.peer_relay_bind_failures
+        );
 
         let m = "keywarden_shadow_mismatch_total";
         let _ = writeln!(

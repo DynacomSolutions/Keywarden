@@ -16,8 +16,16 @@ use crate::error::{ensure, SignerError};
 pub const DEFAULT_ATTESTATION_MAX_AGE_SECONDS: i64 = 120;
 pub const DEFAULT_ATTESTATION_SKEW_SECONDS: i64 = 30;
 pub const PEER_RELAY_IMPLICIT_ASSERTION: &[u8] = b"keywarden-peer-relay-v1";
+pub const PEER_RELAY_RESPONSE_IMPLICIT_ASSERTION: &[u8] = b"keywarden-peer-relay-resp-v1";
 pub const DEFAULT_PEER_REQUEST_MAX_AGE_SECONDS: i64 = 120;
 pub const DEFAULT_PEER_REQUEST_SKEW_SECONDS: i64 = 30;
+
+/// Escapes and truncates an untrusted value so newlines or control characters cannot inject log lines.
+#[must_use]
+pub fn log_safe(value: &str) -> String {
+    let short: String = value.chars().take(64).collect();
+    format!("{short:?}")
+}
 
 /// Payload signed by the `node` role every minute to prove host readiness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,26 +199,29 @@ pub fn verify_attestation(
     })
 }
 
-/// Reason a peer-relay request failed Ed25519 authentication.
+/// Reason a peer-relay request or response failed Ed25519 authentication.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PeerAuthError {
     /// Malformed envelope, missing segments, invalid JSON, or invalid timestamp/nonce.
-    #[error("invalid peer request ({node}): {reason}")]
+    #[error("invalid peer request ({}): {}", log_safe(node), log_safe(reason))]
     BadFormat { node: String, reason: String },
-    /// Signature verification failed or token was not signed by the claimed node key.
-    #[error("invalid peer signature ({node}): {reason}")]
+    /// Signature verification failed or token was not signed by the claimed node/CA key.
+    #[error("invalid peer signature ({}): {}", log_safe(node), log_safe(reason))]
     InvalidSignature { node: String, reason: String },
     /// Request timestamp is outside the accepted freshness window.
-    #[error("expired peer request ({node}): {reason}")]
+    #[error("expired peer request ({}): {}", log_safe(node), log_safe(reason))]
     Expired { node: String, reason: String },
     /// Signed envelope `op` did not match the endpoint's expected operation.
-    #[error("peer op mismatch ({node}): {reason}")]
+    #[error("peer op mismatch ({}): {}", log_safe(node), log_safe(reason))]
     OpMismatch { node: String, reason: String },
+    /// Signed envelope `aud` did not match the target broker's configured audience.
+    #[error("peer audience mismatch ({}): {}", log_safe(node), log_safe(reason))]
+    AudienceMismatch { node: String, reason: String },
     /// Claimed node key is not present in `node-keys.json`.
-    #[error("untrusted node '{node}'")]
+    #[error("untrusted node {}", log_safe(node))]
     UntrustedNode { node: String },
     /// Claimed `node` inside the payload or footer did not match the authenticated node.
-    #[error("node mismatch ({node}): {reason}")]
+    #[error("node mismatch ({}): {}", log_safe(node), log_safe(reason))]
     NodeMismatch { node: String, reason: String },
 }
 
@@ -223,16 +234,19 @@ impl PeerAuthError {
             Self::InvalidSignature { .. } => "invalid_signature",
             Self::Expired { .. } => "expired_request",
             Self::OpMismatch { .. } => "op_mismatch",
+            Self::AudienceMismatch { .. } => "audience_mismatch",
             Self::UntrustedNode { .. } => "untrusted_node",
             Self::NodeMismatch { .. } => "node_mismatch",
         }
     }
 
-    /// Returns the HTTP status code (`401` for auth/sig/freshness, `403` for untrusted/mismatched node).
+    /// Returns the HTTP status code (`401` for auth/sig/freshness, `403` for untrusted/mismatched node or audience).
     #[must_use]
     pub const fn http_status(&self) -> &'static str {
         match self {
-            Self::UntrustedNode { .. } | Self::NodeMismatch { .. } => "403 Forbidden",
+            Self::UntrustedNode { .. }
+            | Self::NodeMismatch { .. }
+            | Self::AudienceMismatch { .. } => "403 Forbidden",
             Self::BadFormat { .. }
             | Self::InvalidSignature { .. }
             | Self::Expired { .. }
@@ -249,6 +263,8 @@ pub struct PeerRelayEnvelope<T> {
     pub timestamp: String,
     pub nonce: String,
     pub op: String,
+    /// Target broker/node audience binding this signed request to one broker.
+    pub aud: String,
     pub payload: T,
 }
 
@@ -259,7 +275,32 @@ pub struct VerifiedPeerRequest<T> {
     pub timestamp: OffsetDateTime,
     pub nonce: String,
     pub op: String,
+    pub aud: String,
     pub payload: T,
+}
+
+/// Domain-separated CA-signed envelope returned by peer-relay endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRelayResponseEnvelope<T> {
+    pub nonce: String,
+    pub op: String,
+    pub node: String,
+    pub payload: T,
+}
+
+/// Wire JSON body returned on successful `POST /v1/peer/*` requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedPeerResponse {
+    pub token: String,
+}
+
+fn validate_peer_nonce(nonce: &str) -> bool {
+    (16..=128).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Signs a [`PeerRelayEnvelope`] into a PASETO v4.public token domain-separated with
@@ -273,22 +314,18 @@ pub fn sign_peer_request<T: Serialize>(
             "empty peer request node".into(),
         ));
     }
-    if env.nonce.len() < 16 || env.nonce.len() > 128 {
+    if !validate_peer_nonce(&env.nonce) {
         return Err(SignerError::InvalidRequest(
-            "peer request nonce must be 16..=128 characters".into(),
-        ));
-    }
-    if !env
-        .nonce
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(SignerError::InvalidRequest(
-            "peer request nonce contains invalid characters".into(),
+            "peer request nonce must be 16..=128 [A-Za-z0-9_-] characters".into(),
         ));
     }
     if env.op.is_empty() || env.op.trim() != env.op {
         return Err(SignerError::InvalidRequest("empty peer request op".into()));
+    }
+    if env.aud.is_empty() || env.aud.trim() != env.aud {
+        return Err(SignerError::InvalidRequest(
+            "empty peer request audience".into(),
+        ));
     }
     let _ = parse_utc_rfc3339(&env.timestamp, "timestamp")?;
     let ie = |e: serde_json::Error| SignerError::InvalidRequest(e.to_string());
@@ -313,10 +350,12 @@ pub fn sign_peer_request<T: Serialize>(
     ))
 }
 
-/// Verifies a domain-separated peer-relay request token against `node_keys` and `now`.
+/// Verifies a domain-separated peer-relay request token against `node_keys`, `expected_audience`,
+/// and `now`.
 pub fn verify_peer_request<T: DeserializeOwned>(
     token: &str,
     expected_op: &str,
+    expected_audience: &str,
     node_keys: &NodeKeyRing,
     now: OffsetDateTime,
     max_age_secs: i64,
@@ -372,22 +411,29 @@ pub fn verify_peer_request<T: DeserializeOwned>(
     if env.node != footer.kid {
         return Err(PeerAuthError::NodeMismatch {
             node: footer.kid,
-            reason: format!("envelope node '{}' != footer kid", env.node),
+            reason: format!("envelope node {} != footer kid", log_safe(&env.node)),
         });
     }
     if env.op != expected_op {
         return Err(PeerAuthError::OpMismatch {
             node: env.node,
-            reason: format!("expected op '{expected_op}', got '{}'", env.op),
+            reason: format!("expected op '{expected_op}', got {}", log_safe(&env.op)),
         });
     }
-    if env.nonce.len() < 16
-        || env.nonce.len() > 128
-        || !env
-            .nonce
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if env.aud.is_empty() || env.aud.trim() != env.aud {
+        return Err(bad(&env.node, "empty or invalid audience"));
+    }
+    if env.aud != expected_audience {
+        return Err(PeerAuthError::AudienceMismatch {
+            node: env.node,
+            reason: format!(
+                "expected audience {}, got {}",
+                log_safe(expected_audience),
+                log_safe(&env.aud)
+            ),
+        });
+    }
+    if !validate_peer_nonce(&env.nonce) {
         return Err(bad(&env.node, "invalid nonce format"));
     }
     let ts = parse_utc_rfc3339(&env.timestamp, "timestamp")
@@ -413,8 +459,174 @@ pub fn verify_peer_request<T: DeserializeOwned>(
         timestamp: ts,
         nonce: env.nonce,
         op: env.op,
+        aud: env.aud,
         payload: env.payload,
     })
+}
+
+/// Serialized payload, footer, and PAE signing input for a CA-signed peer-relay response.
+pub type PeerResponseSigningInput = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Builds the serialized payload, footer, and PAE signing input for a domain-separated
+/// peer-relay response signed by the CA key (`keywarden-peer-relay-resp-v1`).
+pub fn build_peer_response_signing_input(
+    nonce: &str,
+    op: &str,
+    node: &str,
+    payload: &serde_json::Value,
+) -> Result<PeerResponseSigningInput, SignerError> {
+    if node.is_empty() || node.trim() != node {
+        return Err(SignerError::InvalidRequest(
+            "empty peer response node".into(),
+        ));
+    }
+    if op.is_empty() || op.trim() != op {
+        return Err(SignerError::InvalidRequest("empty peer response op".into()));
+    }
+    if !validate_peer_nonce(nonce) {
+        return Err(SignerError::InvalidRequest(
+            "peer response nonce must be 16..=128 [A-Za-z0-9_-] characters".into(),
+        ));
+    }
+    let env = PeerRelayResponseEnvelope {
+        nonce: nonce.to_owned(),
+        op: op.to_owned(),
+        node: node.to_owned(),
+        payload,
+    };
+    let ie = |e: serde_json::Error| SignerError::InvalidRequest(e.to_string());
+    let payload_bytes = serde_json::to_vec(&env).map_err(ie)?;
+    let footer_bytes = serde_json::to_vec(&TokenFooter {
+        kid: "ca".to_owned(),
+    })
+    .map_err(ie)?;
+    let m2 = pae(&[
+        PASETO_V4_PUBLIC_HEADER.as_bytes(),
+        &payload_bytes,
+        &footer_bytes,
+        PEER_RELAY_RESPONSE_IMPLICIT_ASSERTION,
+    ]);
+    Ok((payload_bytes, footer_bytes, m2))
+}
+
+/// Signs a [`PeerRelayResponseEnvelope`] using the CA key inside [`crate::cert::CaSigner`].
+pub fn sign_peer_response_with_ca(
+    ca: &crate::cert::CaSigner,
+    nonce: &str,
+    op: &str,
+    node: &str,
+    payload: &serde_json::Value,
+) -> Result<SignedPeerResponse, SignerError> {
+    let (payload_bytes, footer_bytes, m2) =
+        build_peer_response_signing_input(nonce, op, node, payload)?;
+    let sig = ca.sign_domain_bytes(&m2)?;
+    let mut body = Vec::with_capacity(payload_bytes.len() + SIGNATURE_LENGTH);
+    body.extend_from_slice(&payload_bytes);
+    body.extend_from_slice(&sig);
+    Ok(SignedPeerResponse {
+        token: format!(
+            "{PASETO_V4_PUBLIC_HEADER}{}.{}",
+            URL_SAFE_NO_PAD.encode(body),
+            URL_SAFE_NO_PAD.encode(footer_bytes)
+        ),
+    })
+}
+
+/// Parses an OpenSSH Ed25519 CA public key (`agent_ca.pub`) into an `ed25519_dalek::VerifyingKey`.
+pub fn ed25519_verifying_key_from_openssh(raw: &str) -> Result<VerifyingKey, SignerError> {
+    let (pk, _) = crate::cert::parse_ed25519_public_key(raw)?;
+    let Some(ed) = pk.key_data().ed25519() else {
+        return Err(SignerError::InvalidPublicKey(
+            "only Ed25519 accepted".into(),
+        ));
+    };
+    VerifyingKey::from_bytes(ed.as_ref())
+        .map_err(|_| SignerError::InvalidPublicKey("invalid Ed25519 CA public key bytes".into()))
+}
+
+/// Verifies a domain-separated CA-signed peer-relay response token against `ca_key`,
+/// `expected_nonce`, `expected_op`, and `expected_node`.
+pub fn verify_peer_response<T: DeserializeOwned>(
+    token: &str,
+    ca_key: &VerifyingKey,
+    expected_nonce: &str,
+    expected_op: &str,
+    expected_node: &str,
+) -> Result<T, PeerAuthError> {
+    let bad = |r: &str| PeerAuthError::BadFormat {
+        node: expected_node.to_owned(),
+        reason: r.to_owned(),
+    };
+    let rest = token
+        .strip_prefix(PASETO_V4_PUBLIC_HEADER)
+        .ok_or_else(|| bad("peer response must use v4.public."))?;
+    let (b_str, f_str) = rest
+        .split_once('.')
+        .filter(|(b, f)| !b.is_empty() && !f.is_empty() && !f.contains('.'))
+        .ok_or_else(|| bad("malformed v4.public peer response segments"))?;
+    let raw_body = URL_SAFE_NO_PAD
+        .decode(b_str)
+        .map_err(|_| bad("bad peer response payload b64"))?;
+    if raw_body.len() < SIGNATURE_LENGTH {
+        return Err(bad("peer response payload shorter than signature"));
+    }
+    let f_bytes = URL_SAFE_NO_PAD
+        .decode(f_str)
+        .map_err(|_| bad("bad peer response footer b64"))?;
+    let footer = TokenFooter::parse_json(&f_bytes).map_err(|e| bad(&e.to_string()))?;
+    if footer.kid != "ca" {
+        return Err(PeerAuthError::InvalidSignature {
+            node: expected_node.to_owned(),
+            reason: format!(
+                "unexpected peer response footer kid {}",
+                log_safe(&footer.kid)
+            ),
+        });
+    }
+    let (p_bytes, s_bytes) = raw_body.split_at(raw_body.len() - SIGNATURE_LENGTH);
+    let sig: [u8; SIGNATURE_LENGTH] =
+        s_bytes
+            .try_into()
+            .map_err(|_| PeerAuthError::InvalidSignature {
+                node: expected_node.to_owned(),
+                reason: "bad signature length".into(),
+            })?;
+    let m2 = pae(&[
+        PASETO_V4_PUBLIC_HEADER.as_bytes(),
+        p_bytes,
+        &f_bytes,
+        PEER_RELAY_RESPONSE_IMPLICIT_ASSERTION,
+    ]);
+    ca_key
+        .verify_strict(&m2, &Signature::from_bytes(&sig))
+        .map_err(|_| PeerAuthError::InvalidSignature {
+            node: expected_node.to_owned(),
+            reason: "CA Ed25519 signature verification failed".into(),
+        })?;
+    let env: PeerRelayResponseEnvelope<T> =
+        serde_json::from_slice(p_bytes).map_err(|e| bad(&e.to_string()))?;
+    if env.nonce != expected_nonce {
+        return Err(PeerAuthError::InvalidSignature {
+            node: expected_node.to_owned(),
+            reason: "peer response nonce mismatch".into(),
+        });
+    }
+    if env.op != expected_op {
+        return Err(PeerAuthError::OpMismatch {
+            node: expected_node.to_owned(),
+            reason: format!(
+                "expected response op '{expected_op}', got {}",
+                log_safe(&env.op)
+            ),
+        });
+    }
+    if env.node != expected_node {
+        return Err(PeerAuthError::NodeMismatch {
+            node: expected_node.to_owned(),
+            reason: format!("response node {} != expected node", log_safe(&env.node)),
+        });
+    }
+    Ok(env.payload)
 }
 
 /// Extracts the unverified `kid` (node name) from a PASETO v4.public token footer so a relay can

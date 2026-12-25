@@ -10,8 +10,9 @@ use keywarden_aws_gate::{AwsSecretValue, GetCredentialsRequest};
 use keywarden_gws_gate::{AccessToken, GwsAccessLevel, MintTokenRequest};
 use keywarden_secrets_gate::{PodToken, SecretAction, SecretRelayRequest, SecretValue};
 use keywarden_signer::{
-    parse_ed25519_public_key, verify_attestation, NodeKeyRing, SignRequest, SignResponse,
-    StaticTargets, DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+    parse_ed25519_public_key, verify_attestation, NodeKeyRing, SignPeerResponseRequest,
+    SignRequest, SignResponse, SignedPeerResponse, StaticTargets,
+    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
 use keywarden_token::t3_ssh::{
     approval_request_scope, verify_evidence, SignedT3SshEvidence, T3SshDecision,
@@ -1018,6 +1019,29 @@ impl BrokerService {
     #[must_use]
     pub const fn attestation_clock_skew_seconds(&self) -> i64 {
         self.cfg.attestation_clock_skew_seconds
+    }
+
+    /// Signs a peer-relay response payload via `keywarden-signer` using domain separation
+    /// `keywarden-peer-relay-resp-v1`.
+    pub async fn sign_peer_response(
+        &self,
+        nonce: &str,
+        op: &str,
+        node: &str,
+        payload: serde_json::Value,
+    ) -> Result<SignedPeerResponse, BrokerError> {
+        let req = SignPeerResponseRequest {
+            nonce: nonce.to_owned(),
+            peer_op: op.to_owned(),
+            node: node.to_owned(),
+            payload,
+        };
+        let res = self.signer.sign_peer_response(req).await;
+        self.metrics.record_signer_call(
+            "sign_peer_response",
+            if res.is_ok() { "ok" } else { "error" },
+        );
+        res
     }
 
     /// Subscribes to immediate local revocation notifications.

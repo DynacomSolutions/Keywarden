@@ -161,7 +161,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--revoke-per-minute <n>] [--revocation-retention-hours <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--ssh-label-prefix <prefix> [--ssh-owner-label <key>=<value>]]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     [--peer-relay-addr <host:port>]\n     Env fallbacks: KEYWARDEN_DATABASE_URL, KEYWARDEN_REVOKE_PER_MINUTE, KEYWARDEN_REVOCATION_RETENTION_HOURS, KEYWARDEN_PEER_RELAY_ADDR\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--revoke-per-minute <n>] [--revocation-retention-hours <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--ssh-label-prefix <prefix> [--ssh-owner-label <key>=<value>]]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     [--peer-relay-addr <host:port>] [--peer-relay-audience <aud>]\n     Env fallbacks: KEYWARDEN_DATABASE_URL, KEYWARDEN_REVOKE_PER_MINUTE, KEYWARDEN_REVOCATION_RETENTION_HOURS, KEYWARDEN_PEER_RELAY_ADDR, KEYWARDEN_PEER_RELAY_AUDIENCE\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -482,6 +482,7 @@ struct BrokerCli {
     allowed_namespaces: Vec<String>,
     enter_host_cgroup_ns: bool,
     peer_relay_addr: Option<SocketAddr>,
+    peer_relay_audience: Option<String>,
 }
 
 fn parse_metrics_targets_json(raw: &str) -> Result<BTreeMap<String, Vec<u16>>, String> {
@@ -608,6 +609,10 @@ where
         ),
         None => None,
     };
+    let mut peer_relay_audience: Option<String> = env::var("KEYWARDEN_PEER_RELAY_AUDIENCE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
 
     let mut iter = args;
     while let Some(arg) = iter.next() {
@@ -799,6 +804,13 @@ where
                         .map_err(|_| format!("invalid --peer-relay-addr '{raw}'"))?,
                 );
             }
+            "--peer-relay-audience" => {
+                let raw = next_val("--peer-relay-audience")?;
+                if raw.trim().is_empty() {
+                    return Err("--peer-relay-audience must not be empty".to_owned());
+                }
+                peer_relay_audience = Some(raw.trim().to_owned());
+            }
             "--help" | "-h" => return Ok(BrokerParse::Help),
             other => return Err(format!("unknown broker flag '{other}'\n{}", broker_usage())),
         }
@@ -935,6 +947,7 @@ where
         allowed_namespaces,
         enter_host_cgroup_ns,
         peer_relay_addr,
+        peer_relay_audience,
     })))
 }
 
@@ -1034,6 +1047,7 @@ where
         allowed_namespaces,
         enter_host_cgroup_ns,
         peer_relay_addr,
+        peer_relay_audience,
     } = cli;
 
     if enter_host_cgroup_ns {
@@ -1239,17 +1253,28 @@ where
                 .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
 
         let peer_relay_server = match peer_relay_addr {
-            Some(addr) => {
-                let srv = PeerRelayHttpServer::bind(addr, Arc::clone(&service))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
-                eprintln!(
-                    "keywarden-broker: peer-relay HTTP listener bound on {}",
-                    srv.local_addr()
-                );
-                Some(srv)
-            }
+            Some(addr) => match PeerRelayHttpServer::bind(addr, Arc::clone(&service)).await {
+                Ok(mut srv) => {
+                    if let Some(aud) = peer_relay_audience.as_deref() {
+                        srv = srv.with_audience(aud);
+                    }
+                    let srv = srv
+                        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
+                    eprintln!(
+                        "keywarden-broker: peer-relay HTTP listener bound on {} (audience '{}')",
+                        srv.local_addr(),
+                        srv.audience()
+                    );
+                    Some(srv)
+                }
+                Err(e) => {
+                    service.metrics().record_peer_relay_bind_failure();
+                    eprintln!(
+                        "keywarden-broker: warning: peer-relay HTTP listener failed to bind on {addr}: {e}; continuing with local Unix sockets"
+                    );
+                    None
+                }
+            },
             None => None,
         };
 

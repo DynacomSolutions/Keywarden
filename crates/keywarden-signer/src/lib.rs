@@ -12,11 +12,14 @@ pub mod state;
 pub mod targets;
 
 pub use attestation::{
-    extract_paseto_footer_kid, sign_attestation, sign_peer_request, verify_attestation,
-    verify_peer_request, NodeAttestation, NodeKeyRing, PeerAuthError, PeerRelayEnvelope,
-    VerifiedAttestation, VerifiedPeerRequest, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
-    DEFAULT_ATTESTATION_SKEW_SECONDS, DEFAULT_PEER_REQUEST_MAX_AGE_SECONDS,
-    DEFAULT_PEER_REQUEST_SKEW_SECONDS, PEER_RELAY_IMPLICIT_ASSERTION,
+    build_peer_response_signing_input, ed25519_verifying_key_from_openssh,
+    extract_paseto_footer_kid, log_safe, sign_attestation, sign_peer_request,
+    sign_peer_response_with_ca, verify_attestation, verify_peer_request, verify_peer_response,
+    NodeAttestation, NodeKeyRing, PeerAuthError, PeerRelayEnvelope, PeerRelayResponseEnvelope,
+    SignedPeerResponse, VerifiedAttestation, VerifiedPeerRequest,
+    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+    DEFAULT_PEER_REQUEST_MAX_AGE_SECONDS, DEFAULT_PEER_REQUEST_SKEW_SECONDS,
+    PEER_RELAY_IMPLICIT_ASSERTION, PEER_RELAY_RESPONSE_IMPLICIT_ASSERTION,
 };
 pub use cert::{
     format_key_id, parse_ed25519_public_key, validate_extra_principal, validate_principal,
@@ -27,7 +30,8 @@ pub use metrics::SignerMetrics;
 pub use rpc::{HealthzResponse, RpcRequest, RpcResponse, ServerConfig, SignerServer};
 pub use seccomp::apply_af_unix_only_filter;
 pub use service::{
-    RevokeGrantRequest, RevokeGrantResponse, SignRequest, SignResponse, SignerConfig, SignerService,
+    RevokeGrantRequest, RevokeGrantResponse, SignPeerResponseRequest, SignRequest, SignResponse,
+    SignerConfig, SignerService,
 };
 pub use state::{
     grant_map_key, CachedSignResult, GrantRecord, PruneStats, SignerState, StateStore,

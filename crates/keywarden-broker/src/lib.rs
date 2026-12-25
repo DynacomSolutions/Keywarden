@@ -32,7 +32,7 @@ pub use identity::{
     ThreadLineageResolver,
 };
 pub use metrics::BrokerMetrics;
-pub use peer_relay::{PeerNonceCache, PeerRelayHttpServer};
+pub use peer_relay::{NonceCheck, PeerNonceCache, PeerRelayHttpServer};
 pub use pod_labeler::{
     KubePodLabeler, KubePodLabelerConfig, LabelOp, NoopPodLabeler, PodLabeler, RecordingPodLabeler,
     DEFAULT_KUBE_LABELER_TIMEOUT,

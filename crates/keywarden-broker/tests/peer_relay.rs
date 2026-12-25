@@ -3,15 +3,17 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration as StdDuration;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use keywarden_broker::{
-    BrokerConfig, BrokerService, InMemoryStore, NewRevocation, NodeServer, PeerRelayHttpServer,
-    RevokeSpool, SignerClient, Store,
+    BrokerConfig, BrokerService, InMemoryStore, NewRevocation, NodeServer, NonceCheck,
+    PeerNonceCache, PeerRelayHttpServer, RevokeSpool, SignerClient, Store,
 };
 use keywarden_signer::{
-    sign_attestation, sign_peer_request, CaSigner, NodeAttestation, NodeKeyRing, PeerRelayEnvelope,
-    ServerConfig, SignerConfig, SignerServer, SignerService,
+    ed25519_verifying_key_from_openssh, sign_attestation, sign_peer_request, verify_peer_response,
+    CaSigner, NodeAttestation, NodeKeyRing, PeerAuthError, PeerRelayEnvelope, ServerConfig,
+    SignedPeerResponse, SignerConfig, SignerServer, SignerService,
 };
 use keywarden_token::{format_utc_rfc3339, TrustedKeyRing};
 use ssh_key::{Algorithm, PrivateKey};
@@ -31,6 +33,7 @@ struct Harness {
     service: Arc<BrokerService>,
     store: Arc<InMemoryStore>,
     ca_fp: String,
+    ca_vk: VerifyingKey,
     node_a_sk: SigningKey,
     node_b_sk: SigningKey,
     rogue_sk: SigningKey,
@@ -40,6 +43,14 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with_opts(None, None, None).await
+    }
+
+    async fn start_with_opts(
+        audience: Option<&str>,
+        nonces: Option<Arc<PeerNonceCache>>,
+        max_conns_per_ip: Option<usize>,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let signer_sock = dir.path().join("signer.sock");
         let node_sock = dir.path().join("node.sock");
@@ -60,6 +71,8 @@ impl Harness {
             .expect("insert node-b");
 
         let ca_key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).expect("gen ca");
+        let ca_pub_openssh = ca_key.public_key().to_openssh().expect("ca openssh pub");
+        let ca_vk = ed25519_verifying_key_from_openssh(&ca_pub_openssh).expect("ca vk");
         let ca = CaSigner::from_private_key(ca_key).expect("ca signer");
         let ca_fp = ca.fingerprint().to_owned();
         let mut signer_cfg = SignerConfig::new(
@@ -99,10 +112,20 @@ impl Harness {
         );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let peer_server =
+        let mut peer_server =
             PeerRelayHttpServer::bind("127.0.0.1:0".parse().expect("addr"), Arc::clone(&service))
                 .await
-                .expect("bind peer relay");
+                .expect("bind peer relay")
+                .with_shutdown_drain_grace(StdDuration::from_millis(250));
+        if let Some(aud) = audience {
+            peer_server = peer_server.with_audience(aud);
+        }
+        if let Some(nc) = nonces {
+            peer_server = peer_server.with_nonce_cache(nc);
+        }
+        if let Some(limit) = max_conns_per_ip {
+            peer_server = peer_server.with_max_conns_per_ip(limit);
+        }
         let peer_addr = peer_server.local_addr();
         tokio::spawn(async move {
             let _ = peer_server.serve(shutdown_rx).await;
@@ -121,6 +144,7 @@ impl Harness {
             service,
             store,
             ca_fp,
+            ca_vk,
             node_a_sk,
             node_b_sk,
             rogue_sk,
@@ -189,6 +213,7 @@ fn wrap_signed<T: serde::Serialize>(
     sk: &SigningKey,
     node: &str,
     op: &str,
+    aud: &str,
     nonce: &str,
     ts: OffsetDateTime,
     payload: T,
@@ -200,6 +225,7 @@ fn wrap_signed<T: serde::Serialize>(
             timestamp: format_utc_rfc3339(ts).expect("fmt ts"),
             nonce: nonce.to_owned(),
             op: op.to_owned(),
+            aud: aud.to_owned(),
             payload,
         },
     )
@@ -210,6 +236,7 @@ fn wrap_signed<T: serde::Serialize>(
 #[tokio::test]
 async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse() {
     let h = Harness::start().await;
+    let aud = h.peer_addr.to_string();
     let now = OffsetDateTime::now_utc();
 
     // Seed one revocation record for KRL sync test.
@@ -235,22 +262,58 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
     assert_eq!(code, 200);
     assert_eq!(body, "ok\n");
 
-    // 2. Valid signed attestation accepted and stored.
+    // 2. Valid signed attestation accepted and response is CA-signed & bound to nonce/op/node.
     let att_a = h.sign_valid_att("node-a", &h.node_a_sk, now);
+    let att_nonce = "0123456789abcdef0123456789abcdef";
     let body = wrap_signed(
         &h.node_a_sk,
         "node-a",
         "submit_attestation",
-        "0123456789abcdef0123456789abcdef",
+        &aud,
+        att_nonce,
         now,
         serde_json::json!({ "attestation": att_a }),
     );
     let (code, resp) =
         raw_http_request(h.peer_addr, "POST", "/v1/peer/attestation", Some(&body)).await;
     assert_eq!(code, 200, "valid attestation failed: {resp}");
-    let parsed: serde_json::Value = serde_json::from_str(&resp).expect("json");
+    let signed_resp: SignedPeerResponse = serde_json::from_str(&resp).expect("signed resp json");
+    let parsed: serde_json::Value = verify_peer_response(
+        &signed_resp.token,
+        &h.ca_vk,
+        att_nonce,
+        "submit_attestation",
+        "node-a",
+    )
+    .expect("valid CA-signed response");
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["attestation"]["node"], "node-a");
+
+    // Verify wrong nonce / op / node are rejected on the response token.
+    assert!(verify_peer_response::<serde_json::Value>(
+        &signed_resp.token,
+        &h.ca_vk,
+        "wrong-nonce-00000000000000000000",
+        "submit_attestation",
+        "node-a",
+    )
+    .is_err());
+    assert!(verify_peer_response::<serde_json::Value>(
+        &signed_resp.token,
+        &h.ca_vk,
+        att_nonce,
+        "list_revocations",
+        "node-a",
+    )
+    .is_err());
+    assert!(verify_peer_response::<serde_json::Value>(
+        &signed_resp.token,
+        &h.ca_vk,
+        att_nonce,
+        "submit_attestation",
+        "node-b",
+    )
+    .is_err());
 
     // 3. Replaying the exact same nonce is rejected (401).
     let (code, resp) =
@@ -258,19 +321,29 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
     assert_eq!(code, 401, "replayed nonce should be rejected: {resp}");
     assert!(resp.contains("replayed_nonce"));
 
-    // 4. Valid signed KRL (revocations) fetch accepted.
+    // 4. Valid signed KRL (revocations) fetch accepted with CA-signed response.
+    let rev_nonce = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let rev_body = wrap_signed(
         &h.node_a_sk,
         "node-a",
         "list_revocations",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &aud,
+        rev_nonce,
         now,
         serde_json::json!({ "after_id": 0, "node": "node-a" }),
     );
     let (code, resp) =
         raw_http_request(h.peer_addr, "POST", "/v1/peer/revocations", Some(&rev_body)).await;
     assert_eq!(code, 200, "valid revocations fetch failed: {resp}");
-    let parsed: serde_json::Value = serde_json::from_str(&resp).expect("json");
+    let signed_rev: SignedPeerResponse = serde_json::from_str(&resp).expect("signed rev json");
+    let parsed: serde_json::Value = verify_peer_response(
+        &signed_rev.token,
+        &h.ca_vk,
+        rev_nonce,
+        "list_revocations",
+        "node-a",
+    )
+    .expect("valid CA-signed revocations response");
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["revocations"][0]["serial"], 4242);
 
@@ -289,6 +362,7 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
         &h.rogue_sk,
         "node-a",
         "list_revocations",
+        &aud,
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         now,
         serde_json::json!({ "after_id": 0, "node": "node-a" }),
@@ -308,6 +382,7 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
         &h.rogue_sk,
         "node-unknown",
         "list_revocations",
+        &aud,
         "cccccccccccccccccccccccccccccccc",
         now,
         serde_json::json!({ "after_id": 0, "node": "node-unknown" }),
@@ -327,6 +402,7 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
         &h.node_a_sk,
         "node-a",
         "list_revocations",
+        &aud,
         "dddddddddddddddddddddddddddddddd",
         now,
         serde_json::json!({ "after_id": 0, "node": "node-b" }),
@@ -347,6 +423,7 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
         &h.node_a_sk,
         "node-a",
         "submit_attestation",
+        &aud,
         "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         now,
         serde_json::json!({ "attestation": att_b }),
@@ -369,6 +446,7 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
         &h.node_a_sk,
         "node-a",
         "list_revocations",
+        &aud,
         "ffffffffffffffffffffffffffffffff",
         now - Duration::seconds(300),
         serde_json::json!({ "after_id": 0, "node": "node-a" }),
@@ -388,6 +466,7 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
         &h.node_a_sk,
         "node-a",
         "submit_attestation",
+        &aud,
         "11111111111111111111111111111111",
         now,
         serde_json::json!({ "after_id": 0, "node": "node-a" }),
@@ -397,7 +476,27 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
     assert_eq!(code, 401, "wrong op should be 401: {resp}");
     assert!(resp.contains("op_mismatch"));
 
-    // 12. Prometheus metrics record peer relay traffic.
+    // 12. Wrong audience (captured request forwarded to another broker) rejected (403).
+    let wrong_aud = wrap_signed(
+        &h.node_a_sk,
+        "node-a",
+        "list_revocations",
+        "100.64.0.99:9120",
+        "22222222222222222222222222222222",
+        now,
+        serde_json::json!({ "after_id": 0, "node": "node-a" }),
+    );
+    let (code, resp) = raw_http_request(
+        h.peer_addr,
+        "POST",
+        "/v1/peer/revocations",
+        Some(&wrong_aud),
+    )
+    .await;
+    assert_eq!(code, 403, "wrong audience should be 403: {resp}");
+    assert!(resp.contains("audience_mismatch"));
+
+    // 13. Prometheus metrics record peer relay traffic.
     let metrics = h.service.metrics().render_prometheus(None);
     assert!(metrics.contains(
         "keywarden_peer_relay_requests_total{op=\"submit_attestation\",result=\"ok\"} 1"
@@ -407,4 +506,121 @@ async fn peer_relay_accepts_valid_attestation_and_revocations_and_rejects_abuse(
     assert!(metrics.contains(
         "keywarden_peer_relay_requests_total{op=\"submit_attestation\",result=\"replay\"} 1"
     ));
+}
+
+#[tokio::test]
+async fn nonce_cache_per_node_quota_returns_503_without_starving_other_nodes() {
+    let cache = Arc::new(PeerNonceCache::with_per_node_quota(10, 2));
+    assert_eq!(
+        cache.check_and_insert("a", "n1", 100, 60),
+        NonceCheck::Accepted
+    );
+    assert_eq!(
+        cache.check_and_insert("a", "n2", 100, 60),
+        NonceCheck::Accepted
+    );
+    assert_eq!(
+        cache.check_and_insert("a", "n1", 100, 60),
+        NonceCheck::Replay
+    );
+    assert_eq!(
+        cache.check_and_insert("a", "n3", 100, 60),
+        NonceCheck::QuotaExceeded
+    );
+    // Node b still has full quota.
+    assert_eq!(
+        cache.check_and_insert("b", "n1", 100, 60),
+        NonceCheck::Accepted
+    );
+
+    let h = Harness::start_with_opts(
+        None,
+        Some(Arc::new(PeerNonceCache::with_per_node_quota(4, 1))),
+        None,
+    )
+    .await;
+    let aud = h.peer_addr.to_string();
+    let now = OffsetDateTime::now_utc();
+
+    let req1 = wrap_signed(
+        &h.node_a_sk,
+        "node-a",
+        "list_revocations",
+        &aud,
+        "aaaaaaaaaaaaaaaa0000000000000001",
+        now,
+        serde_json::json!({ "after_id": 0, "node": "node-a" }),
+    );
+    let (code, _) =
+        raw_http_request(h.peer_addr, "POST", "/v1/peer/revocations", Some(&req1)).await;
+    assert_eq!(code, 200);
+
+    // Second distinct nonce from node-a exceeds per-node quota -> 503 nonce_cache_full (not replay).
+    let req2 = wrap_signed(
+        &h.node_a_sk,
+        "node-a",
+        "list_revocations",
+        &aud,
+        "aaaaaaaaaaaaaaaa0000000000000002",
+        now,
+        serde_json::json!({ "after_id": 0, "node": "node-a" }),
+    );
+    let (code, resp) =
+        raw_http_request(h.peer_addr, "POST", "/v1/peer/revocations", Some(&req2)).await;
+    assert_eq!(code, 503, "expected 503 for quota exceeded: {resp}");
+    assert!(resp.contains("nonce_cache_full"));
+
+    // node-b is completely unaffected by node-a filling its quota.
+    let req_b = wrap_signed(
+        &h.node_b_sk,
+        "node-b",
+        "list_revocations",
+        &aud,
+        "bbbbbbbbbbbbbbbb0000000000000001",
+        now,
+        serde_json::json!({ "after_id": 0, "node": "node-b" }),
+    );
+    let (code, resp) =
+        raw_http_request(h.peer_addr, "POST", "/v1/peer/revocations", Some(&req_b)).await;
+    assert_eq!(code, 200, "node-b should succeed: {resp}");
+}
+
+#[tokio::test]
+async fn duplicate_content_length_and_per_ip_conn_limit_and_log_safe_errors() {
+    // 1. Log-safe formatting escapes newlines and truncates long untrusted node names.
+    let evil = format!("bad\nnode-{}", "x".repeat(200));
+    let err = PeerAuthError::UntrustedNode { node: evil };
+    let msg = err.to_string();
+    assert!(
+        !msg.contains('\n'),
+        "error message must not contain raw newline: {msg}"
+    );
+    assert!(msg.len() < 120, "error message must be truncated: {msg}");
+
+    // 2. Duplicate Content-Length rejected with 400.
+    let h = Harness::start_with_opts(None, None, Some(2)).await;
+    let mut stream = TcpStream::connect(h.peer_addr).await.expect("connect");
+    let raw = format!(
+        "POST /v1/peer/attestation HTTP/1.1\r\nHost: {}\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        h.peer_addr
+    );
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read");
+    let text = String::from_utf8_lossy(&resp);
+    assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "got: {text}");
+
+    // 3. Per-IP concurrent connection limit rejects excess concurrent connections from same IP.
+    let _idle1 = TcpStream::connect(h.peer_addr).await.expect("idle1");
+    let _idle2 = TcpStream::connect(h.peer_addr).await.expect("idle2");
+    let _idle3 = TcpStream::connect(h.peer_addr).await.expect("idle3");
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    let metrics = h.service.metrics().render_prometheus(None);
+    assert!(
+        metrics.contains(
+            "keywarden_peer_relay_requests_total{op=\"accept\",result=\"ip_conn_limit\"}"
+        ),
+        "expected ip_conn_limit metric in:\n{metrics}"
+    );
 }

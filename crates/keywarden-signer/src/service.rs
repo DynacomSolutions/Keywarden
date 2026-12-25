@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::attestation::{
-    verify_attestation, NodeKeyRing, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
-    DEFAULT_ATTESTATION_SKEW_SECONDS,
+    sign_peer_response_with_ca, verify_attestation, NodeKeyRing, SignedPeerResponse,
+    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
 };
 use crate::cert::{
     parse_ed25519_public_key, validate_principal, validate_request_key_id_fields, CaSigner,
@@ -153,6 +153,15 @@ pub struct RevokeGrantResponse {
     pub removed: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignPeerResponseRequest {
+    pub nonce: String,
+    pub peer_op: String,
+    pub node: String,
+    pub payload: serde_json::Value,
+}
+
 type ClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 #[derive(Clone, Copy)]
@@ -207,6 +216,25 @@ impl SignerService {
 
     pub fn render_metrics(&self) -> String {
         self.metrics.render_prometheus()
+    }
+
+    /// Signs a domain-separated (`keywarden-peer-relay-resp-v1`) response envelope using the CA
+    /// key so remote `keywarden-node` daemons can authenticate peer-relay responses against
+    /// `agent_ca.pub` without any new host secret.
+    pub fn sign_peer_response(
+        &self,
+        req: &SignPeerResponseRequest,
+    ) -> Result<SignedPeerResponse, E> {
+        let t0 = Instant::now();
+        let res =
+            sign_peer_response_with_ca(&self.ca, &req.nonce, &req.peer_op, &req.node, &req.payload);
+        let secs = t0.elapsed().as_secs_f64();
+        if let Err(e) = &res {
+            self.metrics.record_refused(e.code());
+        }
+        self.metrics
+            .observe_request("sign_peer_response", res.is_ok(), secs);
+        res
     }
 
     /// Marks matching grant record(s) as revoked in signer state while retaining them

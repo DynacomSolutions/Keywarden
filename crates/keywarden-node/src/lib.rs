@@ -17,11 +17,11 @@ pub use config::{
     parse_peer_broker_list, NodeConfig, CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH, PEER_BROKERS_ENV_VAR,
 };
 pub use daemon::{
-    attest_once, load_node_signing_key, run_daemon_live, run_daemon_loop, sync_grant_expiries_once,
-    sync_revocations_once, sync_revocations_once_at, AttestResult, BrokerClient,
-    FailoverBrokerClient, GrantExpiryRenewal, NodeProber, PeerHttpBrokerClient, ProbeResult,
-    RevocationEntry, RevocationFeed, RevocationSyncResult, SystemNodeProber, UnixBrokerClient,
-    DEFAULT_DAEMON_INTERVAL,
+    attest_once, load_ca_verifying_key, load_node_signing_key, run_daemon_live, run_daemon_loop,
+    sync_grant_expiries_once, sync_revocations_once, sync_revocations_once_at, AttestResult,
+    BrokerClient, FailoverBrokerClient, GrantExpiryRenewal, NodeProber, PeerHttpBrokerClient,
+    ProbeResult, RevocationEntry, RevocationFeed, RevocationSyncResult, SystemNodeProber,
+    UnixBrokerClient, DEFAULT_DAEMON_INTERVAL,
 };
 pub use error::NodeError;
 pub use identity::{

@@ -14,9 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use keywarden_signer::attestation::{
-    sign_attestation, sign_peer_request, NodeAttestation, PeerRelayEnvelope,
+    ed25519_verifying_key_from_openssh, log_safe, sign_attestation, sign_peer_request,
+    verify_peer_response, NodeAttestation, PeerRelayEnvelope, SignedPeerResponse,
 };
 use keywarden_token::format_utc_rfc3339;
 use rand_core::{OsRng, RngCore};
@@ -46,6 +47,11 @@ use crate::state::{
 pub const DEFAULT_DAEMON_INTERVAL: Duration = Duration::from_secs(60);
 
 const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const PEER_CALL_DEADLINE: Duration = Duration::from_secs(5);
+const PEER_FAILOVER_BUDGET: Duration = Duration::from_secs(15);
+const PEER_BACKOFF_BASE: Duration = Duration::from_secs(5);
+const PEER_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const MAX_BROKER_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// Upper bound on revocation feed pages fetched in a single poll tick so a misbehaving
 /// broker cannot hang the node daemon indefinitely.
@@ -85,12 +91,6 @@ fn log_spooled_unusable_once(tombstone_id: Option<&str>) {
         format!("nouser:{}", tombstone_id.unwrap_or_default()),
         || "keywarden-node: spooled revocation has no serial, skipping".to_owned(),
     );
-}
-
-/// Escapes and truncates an untrusted value for a log line. A newline cannot forge a line.
-fn log_safe(value: &str) -> String {
-    let short: String = value.chars().take(64).collect();
-    format!("{short:?}")
 }
 
 /// Logs an invalid user name in a spooled tombstone once for each distinct (truncated) value.
@@ -261,6 +261,8 @@ struct ListRevocationsResp {
     #[serde(default)]
     next_spool_cursor: Option<String>,
     #[serde(default)]
+    retryable: bool,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -273,6 +275,8 @@ struct SubmitAttestationReq<'a> {
 #[derive(Deserialize)]
 struct SubmitAttestationResp {
     ok: bool,
+    #[serde(default)]
+    retryable: bool,
     #[serde(default)]
     error: Option<String>,
 }
@@ -289,7 +293,17 @@ struct ListGrantExpiriesResp {
     #[serde(default)]
     expiries: Vec<GrantExpiryRenewal>,
     #[serde(default)]
+    retryable: bool,
+    #[serde(default)]
     error: Option<String>,
+}
+
+fn broker_policy_or_retryable_err(retryable: bool, msg: String) -> NodeError {
+    if retryable {
+        NodeError::Broker(msg)
+    } else {
+        NodeError::BrokerRefused(msg)
+    }
 }
 
 impl BrokerClient for UnixBrokerClient {
@@ -313,7 +327,8 @@ impl BrokerClient for UnixBrokerClient {
             };
             let resp: ListRevocationsResp = self.send_request(&req)?;
             if !resp.ok {
-                return Err(NodeError::Broker(
+                return Err(broker_policy_or_retryable_err(
+                    resp.retryable,
                     resp.error
                         .unwrap_or_else(|| "list_revocations failed".into()),
                 ));
@@ -355,7 +370,8 @@ impl BrokerClient for UnixBrokerClient {
         };
         let resp: SubmitAttestationResp = self.send_request(&req)?;
         if !resp.ok {
-            return Err(NodeError::Broker(
+            return Err(broker_policy_or_retryable_err(
+                resp.retryable,
                 resp.error
                     .unwrap_or_else(|| "submit_attestation failed".into()),
             ));
@@ -370,7 +386,8 @@ impl BrokerClient for UnixBrokerClient {
         };
         let resp: ListGrantExpiriesResp = self.send_request(&req)?;
         if !resp.ok {
-            return Err(NodeError::Broker(
+            return Err(broker_policy_or_retryable_err(
+                resp.retryable,
                 resp.error
                     .unwrap_or_else(|| "list_grant_expiries failed".into()),
             ));
@@ -380,21 +397,32 @@ impl BrokerClient for UnixBrokerClient {
 }
 
 /// Ed25519-authenticated HTTP/1.1 client for remote peer broker relay endpoints.
+///
+/// Every request is signed with the host's `/etc/keywarden-node/node.key` (bound to `aud`, `op`,
+/// `node`, `timestamp`, and `nonce`). Every `200 OK` response MUST carry a domain-separated
+/// (`keywarden-peer-relay-resp-v1`) CA-signed token verified against `agent_ca.pub` before its
+/// payload is returned or applied.
 #[derive(Debug, Clone)]
 pub struct PeerHttpBrokerClient {
     base_url: String,
     host_header: String,
     connect_target: String,
+    audience: String,
     node: String,
     signing_key: SigningKey,
+    ca_verifying_key: VerifyingKey,
+    connect_timeout: Duration,
+    call_deadline: Duration,
 }
 
 impl PeerHttpBrokerClient {
-    /// Creates a peer HTTP client targeting `base_url` (e.g. `http://100.64.0.10:9120`).
+    /// Creates a peer HTTP client targeting `base_url` (e.g. `http://100.64.0.10:9120`),
+    /// authenticating responses against `ca_verifying_key` (`agent_ca.pub`).
     pub fn new(
         base_url: impl Into<String>,
         node: impl Into<String>,
         signing_key: SigningKey,
+        ca_verifying_key: VerifyingKey,
     ) -> Result<Self, NodeError> {
         let raw = base_url.into();
         let trimmed = raw.trim().trim_end_matches('/').to_owned();
@@ -410,18 +438,47 @@ impl PeerHttpBrokerClient {
             )));
         }
         let host_header = authority.to_owned();
-        let connect_target = if has_explicit_port(&host_header) {
+        let explicit_port = has_explicit_port(&host_header)?;
+        let connect_target = if explicit_port {
             host_header.clone()
         } else {
             format!("{host_header}:80")
         };
         Ok(Self {
             base_url: trimmed,
+            audience: host_header.clone(),
             host_header,
             connect_target,
             node: node.into(),
             signing_key,
+            ca_verifying_key,
+            connect_timeout: PEER_CONNECT_TIMEOUT,
+            call_deadline: PEER_CALL_DEADLINE,
         })
+    }
+
+    /// Sets the signed `aud` field sent to this peer broker (defaults to the URL authority).
+    #[must_use]
+    pub fn with_audience(mut self, audience: impl Into<String>) -> Self {
+        let aud = audience.into();
+        if !aud.trim().is_empty() {
+            self.audience = aud.trim().to_owned();
+        }
+        self
+    }
+
+    /// Overrides the TCP connect timeout for this peer broker.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Overrides the overall wall-clock deadline for each HTTP call to this peer broker.
+    #[must_use]
+    pub fn with_call_deadline(mut self, deadline: Duration) -> Self {
+        self.call_deadline = deadline.max(Duration::from_millis(50));
+        self
     }
 
     /// Returns the configured peer broker base URL.
@@ -436,6 +493,19 @@ impl PeerHttpBrokerClient {
         op: &str,
         payload: Payload,
     ) -> Result<Resp, NodeError> {
+        let deadline = Instant::now() + self.call_deadline;
+        let remaining = |stage: &str| -> Result<Duration, NodeError> {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(NodeError::Broker(format!(
+                    "peer '{}' timed out during {stage} (deadline {}ms)",
+                    log_safe(&self.base_url),
+                    self.call_deadline.as_millis()
+                )));
+            }
+            Ok(left)
+        };
+
         let mut nonce_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = hex::encode(nonce_bytes);
@@ -445,8 +515,9 @@ impl PeerHttpBrokerClient {
         let env = PeerRelayEnvelope {
             node: self.node.clone(),
             timestamp,
-            nonce,
+            nonce: nonce.clone(),
             op: op.to_owned(),
+            aud: self.audience.clone(),
             payload,
         };
         let token = sign_peer_request(&self.signing_key, &env)
@@ -457,19 +528,22 @@ impl PeerHttpBrokerClient {
         let addrs: Vec<SocketAddr> = self
             .connect_target
             .to_socket_addrs()
-            .map_err(|e| NodeError::Broker(format!("resolve peer '{}': {e}", self.base_url)))?
+            .map_err(|e| {
+                NodeError::Broker(format!("resolve peer {}: {e}", log_safe(&self.base_url)))
+            })?
             .collect();
         let Some(first_addr) = addrs.first().copied() else {
             return Err(NodeError::Broker(format!(
-                "no addresses resolved for peer '{}'",
-                self.base_url
+                "no addresses resolved for peer {}",
+                log_safe(&self.base_url)
             )));
         };
 
         let mut last_err = None;
         let mut connected = None;
         for addr in addrs.iter().copied().take(4) {
-            match TcpStream::connect_timeout(&addr, BROKER_IO_TIMEOUT) {
+            let left = remaining("connect")?;
+            match TcpStream::connect_timeout(&addr, left.min(self.connect_timeout)) {
                 Ok(s) => {
                     connected = Some(s);
                     break;
@@ -479,18 +553,16 @@ impl PeerHttpBrokerClient {
         }
         let mut stream = connected.ok_or_else(|| {
             NodeError::Broker(format!(
-                "failed to connect to peer '{}' ({first_addr}): {}",
-                self.base_url,
+                "failed to connect to peer {} ({first_addr}): {}",
+                log_safe(&self.base_url),
                 last_err
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "unknown error".into())
             ))
         })?;
+        let write_timeout = remaining("write")?;
         stream
-            .set_read_timeout(Some(BROKER_IO_TIMEOUT))
-            .map_err(|e| NodeError::Broker(e.to_string()))?;
-        stream
-            .set_write_timeout(Some(BROKER_IO_TIMEOUT))
+            .set_write_timeout(Some(write_timeout))
             .map_err(|e| NodeError::Broker(e.to_string()))?;
 
         let req_head = format!(
@@ -512,15 +584,20 @@ impl PeerHttpBrokerClient {
             .flush()
             .map_err(|e| NodeError::Broker(format!("peer flush failed: {e}")))?;
 
-        let mut raw_resp = Vec::new();
-        stream
-            .take(MAX_BROKER_RESPONSE_BYTES)
-            .read_to_end(&mut raw_resp)
-            .map_err(|e| NodeError::Broker(format!("peer read failed: {e}")))?;
+        let raw_resp =
+            read_bounded_until_deadline(&mut stream, deadline, MAX_BROKER_RESPONSE_BYTES).map_err(
+                |e| {
+                    NodeError::Broker(format!(
+                        "peer {} read failed: {}",
+                        log_safe(&self.base_url),
+                        log_safe(&e.to_string())
+                    ))
+                },
+            )?;
         if raw_resp.is_empty() {
             return Err(NodeError::Broker(format!(
-                "empty HTTP response from peer '{}'",
-                self.base_url
+                "empty HTTP response from peer {}",
+                log_safe(&self.base_url)
             )));
         }
 
@@ -537,22 +614,118 @@ impl PeerHttpBrokerClient {
             .unwrap_or(0);
         if status_code != 200 {
             return Err(NodeError::Broker(format!(
-                "peer '{}' returned HTTP {status_code}: {}",
-                self.base_url,
-                body_str.trim()
+                "peer {} returned HTTP {status_code}: {}",
+                log_safe(&self.base_url),
+                log_safe(body_str.trim())
             )));
         }
-        serde_json::from_str(body_str.trim())
-            .map_err(|e| NodeError::Broker(format!("invalid peer JSON response: {e}")))
+
+        let signed: SignedPeerResponse = serde_json::from_str(body_str.trim()).map_err(|e| {
+            NodeError::Broker(format!(
+                "invalid signed peer response envelope from {}: {e}",
+                log_safe(&self.base_url)
+            ))
+        })?;
+        verify_peer_response::<Resp>(
+            &signed.token,
+            &self.ca_verifying_key,
+            &nonce,
+            op,
+            &self.node,
+        )
+        .map_err(|e| {
+            NodeError::Broker(format!(
+                "rejected unauthenticated peer response from {}: {e}",
+                log_safe(&self.base_url)
+            ))
+        })
     }
 }
 
-fn has_explicit_port(authority: &str) -> bool {
-    if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.contains("]:")
-    } else {
-        authority.contains(':')
+fn read_bounded_until_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "overall wall-clock deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining_cap = max_len.saturating_sub(out.len());
+                if remaining_cap == 0 {
+                    break;
+                }
+                let take = n.min(remaining_cap);
+                out.extend_from_slice(&buf[..take]);
+                if out.len() >= max_len {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
+    Ok(out)
+}
+
+fn has_explicit_port(authority: &str) -> Result<bool, NodeError> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((_host, tail)) = after_bracket.split_once(']') else {
+            return Err(NodeError::Config(format!(
+                "invalid IPv6 authority '{authority}': missing closing ']'"
+            )));
+        };
+        if tail.is_empty() {
+            return Ok(false);
+        }
+        let Some(port_str) = tail.strip_prefix(':') else {
+            return Err(NodeError::Config(format!(
+                "invalid IPv6 authority '{authority}': unexpected trailing characters"
+            )));
+        };
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return Err(NodeError::Config(format!(
+                "invalid IPv6 authority '{authority}': invalid port"
+            )));
+        }
+        Ok(true)
+    } else if authority.bytes().filter(|&b| b == b':').count() > 1 {
+        Err(NodeError::Config(format!(
+            "unbracketed IPv6 authority '{authority}': wrap IPv6 literals in brackets"
+        )))
+    } else if let Some((_host, port_str)) = authority.split_once(':') {
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return Err(NodeError::Config(format!(
+                "invalid authority '{authority}': invalid port"
+            )));
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Loads the CA Ed25519 verifying key from `agent_ca.pub` for peer-relay response verification.
+pub fn load_ca_verifying_key(path: &Path) -> Result<VerifyingKey, NodeError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        NodeError::Config(format!(
+            "failed to read CA public key '{}': {e}",
+            path.display()
+        ))
+    })?;
+    ed25519_verifying_key_from_openssh(&raw)
+        .map_err(|e| NodeError::Config(format!("invalid CA public key '{}': {e}", path.display())))
 }
 
 #[derive(Serialize)]
@@ -667,50 +840,133 @@ enum TransportMode {
     Peer(String),
 }
 
+#[derive(Debug, Default, Clone)]
+struct PeerHealth {
+    consecutive_failures: u32,
+    backoff_until: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct FailoverState {
+    active: TransportMode,
+    last_good_peer: Option<usize>,
+    peer_health: Vec<PeerHealth>,
+}
+
 /// Broker client that keeps the local Unix socket as primary and fails over to configured
 /// Ed25519-authenticated peer broker HTTP relays when the local socket is unavailable.
+///
+/// Deterministic local policy refusals (`NodeError::BrokerRefused`) are NEVER retried on peers.
 #[derive(Debug)]
 pub struct FailoverBrokerClient {
     primary: UnixBrokerClient,
     peers: Vec<PeerHttpBrokerClient>,
-    active: Mutex<TransportMode>,
+    state: Mutex<FailoverState>,
+    peer_budget: Duration,
 }
 
 impl FailoverBrokerClient {
     /// Creates a failover client trying `primary` first, then each peer in `peers` order.
     #[must_use]
     pub fn new(primary: UnixBrokerClient, peers: Vec<PeerHttpBrokerClient>) -> Self {
+        let len = peers.len();
         Self {
             primary,
             peers,
-            active: Mutex::new(TransportMode::Local),
+            state: Mutex::new(FailoverState {
+                active: TransportMode::Local,
+                last_good_peer: None,
+                peer_health: vec![PeerHealth::default(); len],
+            }),
+            peer_budget: PEER_FAILOVER_BUDGET,
         }
     }
 
+    /// Overrides the overall wall-clock budget spent trying peers during a single failover call.
+    #[must_use]
+    pub fn with_peer_budget(mut self, budget: Duration) -> Self {
+        self.peer_budget = budget.max(Duration::from_millis(50));
+        self
+    }
+
     fn record_transport(&self, next: TransportMode, op: &str) {
-        let Ok(mut current) = self.active.lock() else {
+        let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if *current != next {
-            match (&*current, &next) {
+        if st.active != next {
+            match (&st.active, &next) {
                 (TransportMode::Local, TransportMode::Peer(url)) => {
                     eprintln!(
-                        "keywarden-node: broker transport failover local -> peer ({url}) for {op}"
+                        "keywarden-node: broker transport failover local -> peer ({}) for {op}",
+                        log_safe(url)
                     );
                 }
                 (TransportMode::Peer(old), TransportMode::Local) => {
                     eprintln!(
-                        "keywarden-node: broker transport recovered peer ({old}) -> local for {op}"
+                        "keywarden-node: broker transport recovered peer ({}) -> local for {op}",
+                        log_safe(old)
                     );
                 }
                 (TransportMode::Peer(old), TransportMode::Peer(new)) => {
                     eprintln!(
-                        "keywarden-node: broker transport switched peer ({old}) -> peer ({new}) for {op}"
+                        "keywarden-node: broker transport switched peer ({}) -> peer ({}) for {op}",
+                        log_safe(old),
+                        log_safe(new)
                     );
                 }
                 _ => {}
             }
-            *current = next;
+            st.active = next;
+        }
+    }
+
+    fn candidate_peer_order(&self, now: Instant) -> Vec<usize> {
+        let Ok(st) = self.state.lock() else {
+            return (0..self.peers.len()).collect();
+        };
+        let mut ready = Vec::with_capacity(self.peers.len());
+        let mut backed_off: Vec<(usize, Instant)> = Vec::new();
+        for (idx, h) in st.peer_health.iter().enumerate() {
+            match h.backoff_until {
+                Some(until) if until > now => backed_off.push((idx, until)),
+                _ => ready.push(idx),
+            }
+        }
+        // Prefer the last good peer first when it is healthy/ready.
+        if let Some(last) = st.last_good_peer {
+            if let Some(pos) = ready.iter().position(|&i| i == last) {
+                ready.swap(0, pos);
+            }
+        }
+        if ready.is_empty() && !backed_off.is_empty() {
+            // If all peers are backed off, try the one whose backoff expires earliest so we never
+            // permanently stall recovery.
+            backed_off.sort_by_key(|&(_, until)| until);
+            return vec![backed_off[0].0];
+        }
+        ready
+    }
+
+    fn record_peer_success(&self, idx: usize) {
+        if let Ok(mut st) = self.state.lock() {
+            st.last_good_peer = Some(idx);
+            if let Some(h) = st.peer_health.get_mut(idx) {
+                h.consecutive_failures = 0;
+                h.backoff_until = None;
+            }
+        }
+    }
+
+    fn record_peer_failure(&self, idx: usize, now: Instant) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(h) = st.peer_health.get_mut(idx) {
+                h.consecutive_failures = h.consecutive_failures.saturating_add(1);
+                let exp = h.consecutive_failures.saturating_sub(1).min(4);
+                let delay = PEER_BACKOFF_BASE
+                    .saturating_mul(1u32 << exp)
+                    .min(PEER_BACKOFF_MAX);
+                h.backoff_until = Some(now + delay);
+            }
         }
     }
 
@@ -725,6 +981,8 @@ impl FailoverBrokerClient {
                 self.record_transport(TransportMode::Local, op);
                 return Ok(val);
             }
+            // Do NOT fail over deterministic local policy refusals to peer brokers.
+            Err(err @ NodeError::BrokerRefused(_)) => return Err(err),
             Err(err) => err,
         };
 
@@ -732,26 +990,39 @@ impl FailoverBrokerClient {
             return Err(primary_err);
         }
 
+        let budget_deadline = Instant::now() + self.peer_budget;
+        let order = self.candidate_peer_order(Instant::now());
         let mut peer_errs = Vec::new();
-        for peer in &self.peers {
+        for idx in order {
+            if Instant::now() >= budget_deadline {
+                peer_errs.push("peer failover budget exceeded".to_owned());
+                break;
+            }
+            let peer = &self.peers[idx];
             match peer_fn(peer) {
                 Ok(val) => {
+                    self.record_peer_success(idx);
                     self.record_transport(TransportMode::Peer(peer.base_url().to_owned()), op);
                     return Ok(val);
                 }
                 Err(err) => {
+                    self.record_peer_failure(idx, Instant::now());
                     eprintln!(
-                        "keywarden-node: peer broker {} failed for {op}: {err}",
-                        peer.base_url()
+                        "keywarden-node: peer broker {} failed for {op}: {}",
+                        log_safe(peer.base_url()),
+                        log_safe(&err.to_string())
                     );
-                    peer_errs.push(format!("{}: {err}", peer.base_url()));
+                    peer_errs.push(format!(
+                        "{}: {}",
+                        peer.base_url(),
+                        log_safe(&err.to_string())
+                    ));
                 }
             }
         }
 
         Err(NodeError::Broker(format!(
-            "local broker failed ({primary_err}); all {} peer broker(s) failed ({})",
-            self.peers.len(),
+            "local broker failed ({primary_err}); all attempted peer broker(s) failed ({})",
             peer_errs.join("; ")
         )))
     }
@@ -787,8 +1058,8 @@ impl BrokerClient for FailoverBrokerClient {
     }
 
     fn active_transport(&self) -> (&'static str, Option<String>) {
-        match self.active.lock().ok().as_deref() {
-            Some(TransportMode::Peer(url)) => ("peer", Some(url.clone())),
+        match self.state.lock().ok().map(|s| s.active.clone()) {
+            Some(TransportMode::Peer(url)) => ("peer", Some(url)),
             _ => ("local", None),
         }
     }
@@ -1814,12 +2085,14 @@ pub fn run_daemon_live(cfg: &NodeConfig, strict_perms: bool) -> Result<(), NodeE
             &shutdown,
         );
     } else {
+        let ca_verifying_key = load_ca_verifying_key(&cfg.ca_public_key_file)?;
         let mut peers = Vec::with_capacity(cfg.peer_broker_urls.len());
         for url in &cfg.peer_broker_urls {
             peers.push(PeerHttpBrokerClient::new(
                 url.clone(),
                 cfg.node.clone(),
                 signing_key.clone(),
+                ca_verifying_key,
             )?);
         }
         let broker = FailoverBrokerClient::new(primary, peers);
@@ -1856,6 +2129,7 @@ pub fn run_daemon_loop(
 ) {
     cleanup_stale_state_tmp_files(cfg);
     while !shutdown.load(Ordering::Relaxed) {
+        let tick_start = Instant::now();
         if let Err(err) = sync_revocations_once(cfg, broker, krl_runner, session_runtime) {
             eprintln!("keywarden-node: revocation sync failed: {err}");
         }
@@ -1866,7 +2140,7 @@ pub fn run_daemon_loop(
             eprintln!("keywarden-node: attestation failed: {err}");
         }
 
-        let mut remaining = interval;
+        let mut remaining = interval.saturating_sub(tick_start.elapsed());
         let step = Duration::from_millis(250);
         while !remaining.is_zero() && !shutdown.load(Ordering::Relaxed) {
             let sleep_for = remaining.min(step);

@@ -7,13 +7,13 @@
 //! protected against replay via a bounded timestamp window and `(node, nonce)` cache.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keywarden_signer::{
-    extract_paseto_footer_kid, verify_peer_request, DEFAULT_PEER_REQUEST_MAX_AGE_SECONDS,
+    extract_paseto_footer_kid, log_safe, verify_peer_request, DEFAULT_PEER_REQUEST_MAX_AGE_SECONDS,
     DEFAULT_PEER_REQUEST_SKEW_SECONDS,
 };
 use keywarden_token::accept::{
@@ -30,6 +30,8 @@ use crate::service::BrokerService;
 
 /// Maximum concurrent peer-relay HTTP connections.
 const MAX_PEER_CONNS: usize = 64;
+/// Maximum concurrent peer-relay HTTP connections per source IP (slowloris protection).
+const MAX_PEER_CONNS_PER_IP: usize = 8;
 /// Maximum bytes in the request line or in any single header line.
 const MAX_LINE_BYTES: u64 = 8 * 1024;
 /// Maximum number of header lines.
@@ -38,8 +40,14 @@ const MAX_HEADERS: usize = 64;
 const MAX_PEER_BODY_BYTES: usize = 64 * 1024;
 /// Deadline for reading request head and body.
 const READ_DEADLINE: Duration = Duration::from_secs(5);
+/// Deadline for writing an HTTP response.
+const WRITE_DEADLINE: Duration = Duration::from_secs(5);
+/// Bounded grace period for draining in-flight peer-relay connections on normal shutdown.
+const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Hard cap on cached replay nonces so memory stays bounded under flood traffic.
 const MAX_REPLAY_NONCES: usize = 65_536;
+/// Default per-node quota in `PeerNonceCache` so one node cannot starve others.
+const DEFAULT_MAX_NONCES_PER_NODE: usize = 256;
 
 /// JSON wrapper sent to all `POST /v1/peer/*` endpoints.
 #[derive(Debug, Deserialize)]
@@ -86,43 +94,188 @@ struct PeerErrorBody<'a> {
     error: String,
 }
 
-/// Bounded in-memory replay cache keyed by `(node, nonce)` with Unix-timestamp expiry.
+/// Outcome of checking and recording a `(node, nonce)` pair in [`PeerNonceCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonceCheck {
+    /// Nonce is fresh and has been recorded.
+    Accepted,
+    /// Nonce was already seen for this node within its live TTL window.
+    Replay,
+    /// This node has already filled its per-node quota of live nonces.
+    QuotaExceeded,
+    /// The global nonce cache is full of unexpired entries.
+    CacheFull,
+}
+
+#[derive(Debug, Default)]
+struct NonceCacheState {
+    entries: HashMap<(String, String), i64>,
+    per_node_counts: HashMap<String, usize>,
+}
+
+/// Bounded in-memory replay cache keyed by `(node, nonce)` with per-node quotas and Unix-timestamp expiry.
 #[derive(Debug, Default)]
 pub struct PeerNonceCache {
-    entries: Mutex<HashMap<(String, String), i64>>,
+    state: Mutex<NonceCacheState>,
     max_entries: usize,
+    max_per_node: usize,
 }
 
 impl PeerNonceCache {
-    /// Creates a replay cache holding at most `max_entries` live nonces.
+    /// Creates a replay cache holding at most `max_entries` live nonces globally, with a default
+    /// per-node quota of [`DEFAULT_MAX_NONCES_PER_NODE`] (clamped to `max_entries`).
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
+        let max_entries = max_entries.max(1);
+        Self::with_per_node_quota(max_entries, DEFAULT_MAX_NONCES_PER_NODE.min(max_entries))
+    }
+
+    /// Creates a replay cache with explicit global and per-node live nonce quotas.
+    #[must_use]
+    pub fn with_per_node_quota(max_entries: usize, max_per_node: usize) -> Self {
+        let max_entries = max_entries.max(1);
+        let max_per_node = max_per_node.clamp(1, max_entries);
         Self {
-            entries: Mutex::new(HashMap::new()),
-            max_entries: max_entries.max(1),
+            state: Mutex::new(NonceCacheState::default()),
+            max_entries,
+            max_per_node,
         }
     }
 
     /// Records `(node, nonce)` expiring at `now_unix + ttl_secs`.
-    ///
-    /// Returns `false` if this `(node, nonce)` was already seen within its live window, or if the
-    /// cache is completely saturated with unexpired entries.
-    pub fn check_and_insert(&self, node: &str, nonce: &str, now_unix: i64, ttl_secs: i64) -> bool {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn check_and_insert(
+        &self,
+        node: &str,
+        nonce: &str,
+        now_unix: i64,
+        ttl_secs: i64,
+    ) -> NonceCheck {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = (node.to_owned(), nonce.to_owned());
-        if let Some(&seen_until) = map.get(&key) {
+        if let Some(&seen_until) = st.entries.get(&key) {
             if seen_until >= now_unix {
-                return false;
+                return NonceCheck::Replay;
+            }
+            // Expired entry for this exact key: remove and decrement count before re-inserting.
+            st.entries.remove(&key);
+            if let Some(c) = st.per_node_counts.get_mut(node) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    st.per_node_counts.remove(node);
+                }
             }
         }
-        if map.len() >= self.max_entries {
-            map.retain(|_, exp| *exp >= now_unix);
-            if map.len() >= self.max_entries {
-                return false;
+
+        let node_count = st.per_node_counts.get(node).copied().unwrap_or(0);
+        if node_count >= self.max_per_node {
+            prune_expired_for_node(&mut st, node, now_unix);
+            let after_prune = st.per_node_counts.get(node).copied().unwrap_or(0);
+            if after_prune >= self.max_per_node {
+                return NonceCheck::QuotaExceeded;
             }
         }
-        map.insert(key, now_unix.saturating_add(ttl_secs.max(1)));
-        true
+
+        if st.entries.len() >= self.max_entries {
+            prune_all_expired(&mut st, now_unix);
+            if st.entries.len() >= self.max_entries {
+                return NonceCheck::CacheFull;
+            }
+        }
+
+        st.entries
+            .insert(key, now_unix.saturating_add(ttl_secs.max(1)));
+        *st.per_node_counts.entry(node.to_owned()).or_insert(0) += 1;
+        NonceCheck::Accepted
+    }
+}
+
+fn prune_expired_for_node(st: &mut NonceCacheState, node: &str, now_unix: i64) {
+    let mut removed = 0usize;
+    st.entries.retain(|(n, _), exp| {
+        if n == node && *exp < now_unix {
+            removed += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if removed > 0 {
+        if let Some(c) = st.per_node_counts.get_mut(node) {
+            *c = c.saturating_sub(removed);
+            if *c == 0 {
+                st.per_node_counts.remove(node);
+            }
+        }
+    }
+}
+
+fn prune_all_expired(st: &mut NonceCacheState, now_unix: i64) {
+    let mut removed_by_node: HashMap<String, usize> = HashMap::new();
+    st.entries.retain(|(n, _), exp| {
+        if *exp < now_unix {
+            *removed_by_node.entry(n.clone()).or_insert(0) += 1;
+            false
+        } else {
+            true
+        }
+    });
+    for (node, count) in removed_by_node {
+        if let Some(c) = st.per_node_counts.get_mut(&node) {
+            *c = c.saturating_sub(count);
+            if *c == 0 {
+                st.per_node_counts.remove(&node);
+            }
+        }
+    }
+}
+
+/// Per-source-IP concurrent connection limiter guarding against unauthenticated slowloris floods.
+#[derive(Debug)]
+struct PeerIpLimiter {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+    max_per_ip: usize,
+}
+
+impl PeerIpLimiter {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+            max_per_ip: max_per_ip.max(1),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpConnGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        Some(IpConnGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct IpConnGuard {
+    limiter: Arc<PeerIpLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = counts.get_mut(&self.ip) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                counts.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -133,10 +286,13 @@ pub struct PeerRelayHttpServer {
     local_addr: SocketAddr,
     service: Arc<BrokerService>,
     nonces: Arc<PeerNonceCache>,
+    audience: String,
     max_age_secs: i64,
     skew_secs: i64,
+    max_conns_per_ip: usize,
     fatal_shutdown: Option<(watch::Sender<bool>, Arc<AtomicBool>)>,
     fatal_drain_grace: Duration,
+    shutdown_drain_grace: Duration,
 }
 
 impl PeerRelayHttpServer {
@@ -159,11 +315,38 @@ impl PeerRelayHttpServer {
             local_addr,
             service,
             nonces: Arc::new(PeerNonceCache::new(MAX_REPLAY_NONCES)),
+            audience: local_addr.to_string(),
             max_age_secs,
             skew_secs,
+            max_conns_per_ip: MAX_PEER_CONNS_PER_IP,
             fatal_shutdown: None,
             fatal_drain_grace: FATAL_DRAIN_GRACE,
+            shutdown_drain_grace: SHUTDOWN_DRAIN_GRACE,
         })
+    }
+
+    /// Sets the expected signed `aud` claim binding peer requests to this broker.
+    #[must_use]
+    pub fn with_audience(mut self, audience: impl Into<String>) -> Self {
+        let aud = audience.into();
+        if !aud.trim().is_empty() {
+            self.audience = aud.trim().to_owned();
+        }
+        self
+    }
+
+    /// Overrides the per-node nonce cache (useful for tests exercising quota exhaustion).
+    #[must_use]
+    pub fn with_nonce_cache(mut self, nonces: Arc<PeerNonceCache>) -> Self {
+        self.nonces = nonces;
+        self
+    }
+
+    /// Overrides the maximum concurrent connections allowed from a single source IP.
+    #[must_use]
+    pub fn with_max_conns_per_ip(mut self, max_conns_per_ip: usize) -> Self {
+        self.max_conns_per_ip = max_conns_per_ip.max(1);
+        self
     }
 
     /// Configures a shared shutdown sender and fatal-shutdown flag updated on fatal accept error.
@@ -184,16 +367,31 @@ impl PeerRelayHttpServer {
         self
     }
 
+    /// Overrides the bounded drain grace period used on normal shutdown.
+    #[must_use]
+    pub fn with_shutdown_drain_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_drain_grace = grace;
+        self
+    }
+
     /// Returns the bound local socket address.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    /// Returns the configured audience checked on incoming peer-relay requests.
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
     /// Serves peer-relay requests until `shutdown` fires, then drains in-flight requests.
     pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), BrokerError> {
         let mut tasks = JoinSet::new();
         let sem = Arc::new(Semaphore::new(MAX_PEER_CONNS));
+        let ip_limiter = Arc::new(PeerIpLimiter::new(self.max_conns_per_ip));
+        let audience = Arc::new(self.audience);
         let mut backoff = AcceptBackoff::new();
 
         let result = loop {
@@ -212,15 +410,22 @@ impl PeerRelayHttpServer {
                         Ok((stream, peer_addr)) => {
                             backoff.reset();
                             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                self.service.metrics().record_peer_relay_request("accept", "conn_limit");
+                                continue;
+                            };
+                            let Some(ip_guard) = ip_limiter.try_acquire(peer_addr.ip()) else {
+                                self.service.metrics().record_peer_relay_request("accept", "ip_conn_limit");
                                 continue;
                             };
                             let svc = Arc::clone(&self.service);
                             let nonces = Arc::clone(&self.nonces);
+                            let aud = Arc::clone(&audience);
                             let max_age = self.max_age_secs;
                             let skew = self.skew_secs;
                             tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_peer_conn(stream, peer_addr, svc, nonces, max_age, skew).await;
+                                let _ip_guard = ip_guard;
+                                handle_peer_conn(stream, peer_addr, svc, nonces, &aud, max_age, skew).await;
                             });
                         }
                         Err(e) => match classify_tcp_accept_error(&e) {
@@ -259,16 +464,17 @@ impl PeerRelayHttpServer {
                 .fatal_shutdown
                 .as_ref()
                 .is_some_and(|(_, flag)| flag.load(Ordering::Acquire));
-        if is_fatal_shutdown {
-            let _ = tokio::time::timeout(self.fatal_drain_grace, async {
-                while tasks.join_next().await.is_some() {}
-            })
-            .await;
-            if !tasks.is_empty() {
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-            }
+        let drain_grace = if is_fatal_shutdown {
+            self.fatal_drain_grace
         } else {
+            self.shutdown_drain_grace
+        };
+        let _ = tokio::time::timeout(drain_grace, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if !tasks.is_empty() {
+            tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
         result
@@ -336,6 +542,9 @@ where
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(ReadError::BadRequest("duplicate Content-Length header"));
+                }
                 let parsed = val
                     .parse::<usize>()
                     .map_err(|_| ReadError::BadRequest("invalid Content-Length"))?;
@@ -377,6 +586,7 @@ async fn handle_peer_conn(
     peer_addr: SocketAddr,
     service: Arc<BrokerService>,
     nonces: Arc<PeerNonceCache>,
+    audience: &str,
     max_age_secs: i64,
     skew_secs: i64,
 ) {
@@ -501,6 +711,7 @@ async fn handle_peer_conn(
             let verified = match verify_peer_request::<PeerAttestationPayload>(
                 &wrap.token,
                 "submit_attestation",
+                audience,
                 service.node_keys(),
                 now,
                 max_age_secs,
@@ -511,7 +722,10 @@ async fn handle_peer_conn(
                     service
                         .metrics()
                         .record_peer_relay_request(op, "auth_failed");
-                    eprintln!("keywarden-broker: peer-relay rejected {op} from {peer_addr}: {e}");
+                    eprintln!(
+                        "keywarden-broker: peer-relay rejected {op} from {peer_addr}: {}",
+                        log_safe(&e.to_string())
+                    );
                     let _ = write_json_error(
                         &mut stream,
                         e.http_status(),
@@ -524,20 +738,19 @@ async fn handle_peer_conn(
                 }
             };
 
-            if !nonces.check_and_insert(&verified.node, &verified.nonce, now_unix, replay_ttl) {
-                service.metrics().record_peer_relay_request(op, "replay");
-                eprintln!(
-                    "keywarden-broker: peer-relay rejected replayed nonce for node '{}' from {peer_addr}",
-                    verified.node
-                );
-                let _ = write_json_error(
-                    &mut stream,
-                    "401 Unauthorized",
-                    "replayed_nonce",
-                    false,
-                    "replayed request nonce",
-                )
-                .await;
+            if !check_nonce_or_reply(
+                &mut stream,
+                &service,
+                &nonces,
+                op,
+                &verified.node,
+                &verified.nonce,
+                peer_addr,
+                now_unix,
+                replay_ttl,
+            )
+            .await
+            {
                 return;
             }
 
@@ -564,15 +777,20 @@ async fn handle_peer_conn(
                 .await
             {
                 Ok(attestation) => {
-                    service.metrics().record_peer_relay_request(op, "ok");
-                    service
-                        .metrics()
-                        .observe_request("peer", op, t0.elapsed().as_secs_f64());
                     let body = serde_json::json!({
                         "ok": true,
                         "attestation": attestation,
                     });
-                    let _ = write_json_ok(&mut stream, &body).await;
+                    write_signed_json_ok(
+                        &mut stream,
+                        &service,
+                        op,
+                        &verified.node,
+                        &verified.nonce,
+                        body,
+                        t0,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     service.metrics().record_peer_relay_request(op, "error");
@@ -592,6 +810,7 @@ async fn handle_peer_conn(
             let verified = match verify_peer_request::<PeerRevocationsPayload>(
                 &wrap.token,
                 "list_revocations",
+                audience,
                 service.node_keys(),
                 now,
                 max_age_secs,
@@ -602,7 +821,10 @@ async fn handle_peer_conn(
                     service
                         .metrics()
                         .record_peer_relay_request(op, "auth_failed");
-                    eprintln!("keywarden-broker: peer-relay rejected {op} from {peer_addr}: {e}");
+                    eprintln!(
+                        "keywarden-broker: peer-relay rejected {op} from {peer_addr}: {}",
+                        log_safe(&e.to_string())
+                    );
                     let _ = write_json_error(
                         &mut stream,
                         e.http_status(),
@@ -615,16 +837,19 @@ async fn handle_peer_conn(
                 }
             };
 
-            if !nonces.check_and_insert(&verified.node, &verified.nonce, now_unix, replay_ttl) {
-                service.metrics().record_peer_relay_request(op, "replay");
-                let _ = write_json_error(
-                    &mut stream,
-                    "401 Unauthorized",
-                    "replayed_nonce",
-                    false,
-                    "replayed request nonce",
-                )
-                .await;
+            if !check_nonce_or_reply(
+                &mut stream,
+                &service,
+                &nonces,
+                op,
+                &verified.node,
+                &verified.nonce,
+                peer_addr,
+                now_unix,
+                replay_ttl,
+            )
+            .await
+            {
                 return;
             }
 
@@ -656,10 +881,6 @@ async fn handle_peer_conn(
                 .await
             {
                 Ok(page) => {
-                    service.metrics().record_peer_relay_request(op, "ok");
-                    service
-                        .metrics()
-                        .observe_request("peer", op, t0.elapsed().as_secs_f64());
                     let body = serde_json::json!({
                         "ok": true,
                         "revocations": page.revocations,
@@ -668,7 +889,16 @@ async fn handle_peer_conn(
                         "incomplete": page.incomplete,
                         "next_spool_cursor": page.next_spool_cursor,
                     });
-                    let _ = write_json_ok(&mut stream, &body).await;
+                    write_signed_json_ok(
+                        &mut stream,
+                        &service,
+                        op,
+                        &verified.node,
+                        &verified.nonce,
+                        body,
+                        t0,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     service.metrics().record_peer_relay_request(op, "error");
@@ -688,6 +918,7 @@ async fn handle_peer_conn(
             let verified = match verify_peer_request::<PeerGrantExpiriesPayload>(
                 &wrap.token,
                 "list_grant_expiries",
+                audience,
                 service.node_keys(),
                 now,
                 max_age_secs,
@@ -698,7 +929,10 @@ async fn handle_peer_conn(
                     service
                         .metrics()
                         .record_peer_relay_request(op, "auth_failed");
-                    eprintln!("keywarden-broker: peer-relay rejected {op} from {peer_addr}: {e}");
+                    eprintln!(
+                        "keywarden-broker: peer-relay rejected {op} from {peer_addr}: {}",
+                        log_safe(&e.to_string())
+                    );
                     let _ = write_json_error(
                         &mut stream,
                         e.http_status(),
@@ -711,16 +945,19 @@ async fn handle_peer_conn(
                 }
             };
 
-            if !nonces.check_and_insert(&verified.node, &verified.nonce, now_unix, replay_ttl) {
-                service.metrics().record_peer_relay_request(op, "replay");
-                let _ = write_json_error(
-                    &mut stream,
-                    "401 Unauthorized",
-                    "replayed_nonce",
-                    false,
-                    "replayed request nonce",
-                )
-                .await;
+            if !check_nonce_or_reply(
+                &mut stream,
+                &service,
+                &nonces,
+                op,
+                &verified.node,
+                &verified.nonce,
+                peer_addr,
+                now_unix,
+                replay_ttl,
+            )
+            .await
+            {
                 return;
             }
 
@@ -741,15 +978,20 @@ async fn handle_peer_conn(
 
             match service.list_grant_expiries(&verified.node).await {
                 Ok(expiries) => {
-                    service.metrics().record_peer_relay_request(op, "ok");
-                    service
-                        .metrics()
-                        .observe_request("peer", op, t0.elapsed().as_secs_f64());
                     let body = serde_json::json!({
                         "ok": true,
                         "expiries": expiries,
                     });
-                    let _ = write_json_ok(&mut stream, &body).await;
+                    write_signed_json_ok(
+                        &mut stream,
+                        &service,
+                        op,
+                        &verified.node,
+                        &verified.nonce,
+                        body,
+                        t0,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     service.metrics().record_peer_relay_request(op, "error");
@@ -766,6 +1008,93 @@ async fn handle_peer_conn(
             }
         }
         _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_nonce_or_reply(
+    stream: &mut TcpStream,
+    service: &BrokerService,
+    nonces: &PeerNonceCache,
+    op: &str,
+    node: &str,
+    nonce: &str,
+    peer_addr: SocketAddr,
+    now_unix: i64,
+    replay_ttl: i64,
+) -> bool {
+    match nonces.check_and_insert(node, nonce, now_unix, replay_ttl) {
+        NonceCheck::Accepted => true,
+        NonceCheck::Replay => {
+            service.metrics().record_peer_relay_request(op, "replay");
+            eprintln!(
+                "keywarden-broker: peer-relay rejected replayed nonce for node {} from {peer_addr}",
+                log_safe(node)
+            );
+            let _ = write_json_error(
+                stream,
+                "401 Unauthorized",
+                "replayed_nonce",
+                false,
+                "replayed request nonce",
+            )
+            .await;
+            false
+        }
+        NonceCheck::QuotaExceeded | NonceCheck::CacheFull => {
+            service
+                .metrics()
+                .record_peer_relay_request(op, "nonce_cache_full");
+            eprintln!(
+                "keywarden-broker: peer-relay nonce cache full for node {} from {peer_addr}",
+                log_safe(node)
+            );
+            let _ = write_json_error(
+                stream,
+                "503 Service Unavailable",
+                "nonce_cache_full",
+                true,
+                "peer replay nonce cache capacity exceeded; retry later",
+            )
+            .await;
+            false
+        }
+    }
+}
+
+async fn write_signed_json_ok(
+    stream: &mut TcpStream,
+    service: &BrokerService,
+    op: &str,
+    node: &str,
+    nonce: &str,
+    payload: serde_json::Value,
+    t0: Instant,
+) {
+    match service.sign_peer_response(nonce, op, node, payload).await {
+        Ok(signed) => {
+            service.metrics().record_peer_relay_request(op, "ok");
+            service
+                .metrics()
+                .observe_request("peer", op, t0.elapsed().as_secs_f64());
+            let _ = write_json_ok(stream, &signed).await;
+        }
+        Err(e) => {
+            service.metrics().record_peer_relay_request(op, "error");
+            eprintln!(
+                "keywarden-broker: peer-relay failed to sign {op} response for node {}: {}",
+                log_safe(node),
+                log_safe(&e.to_string())
+            );
+            let _ = write_json_error(
+                stream,
+                "503 Service Unavailable",
+                "signer_unavailable",
+                true,
+                "failed to sign peer response",
+            )
+            .await;
+        }
     }
 }
 
@@ -820,9 +1149,13 @@ async fn write_response(
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).await?;
-    if !head_only {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
+    tokio::time::timeout(WRITE_DEADLINE, async {
+        stream.write_all(header.as_bytes()).await?;
+        if !head_only {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer-relay write timed out"))?
 }
