@@ -14,6 +14,19 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/keywarden-node/config.json";
 /// Environment variable that overrides the configuration file path.
 pub const CONFIG_ENV_VAR: &str = "KEYWARDEN_NODE_CONFIG";
 
+/// Environment variable supplying comma-separated fallback peer broker URLs (`http://host:port`).
+pub const PEER_BROKERS_ENV_VAR: &str = "KEYWARDEN_PEER_BROKERS";
+
+/// Parses a comma-separated list of peer broker URLs, trimming whitespace and dropping empties.
+#[must_use]
+pub fn parse_peer_broker_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Configuration for all `keywarden node` subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +59,10 @@ pub struct NodeConfig {
     pub revoked_keys_file: PathBuf,
     #[serde(default = "default_broker_node_socket")]
     pub broker_node_socket: PathBuf,
+    /// Optional fallback peer broker HTTP URLs (e.g. `http://100.x.y.z:9120`) used when the
+    /// local Unix socket is unavailable (e.g. local `k3s.service` is stopped).
+    #[serde(default)]
+    pub peer_broker_urls: Vec<String>,
     #[serde(default = "default_node_signing_key_file")]
     pub node_signing_key_file: PathBuf,
     #[serde(default = "default_sshd_bin")]
@@ -172,6 +189,7 @@ impl Default for NodeConfig {
             ca_public_key_file: default_ca_public_key_file(),
             revoked_keys_file: default_revoked_keys_file(),
             broker_node_socket: default_broker_node_socket(),
+            peer_broker_urls: Vec::new(),
             node_signing_key_file: default_node_signing_key_file(),
             sshd_bin: default_sshd_bin(),
             sshd_unit: default_sshd_unit(),
@@ -249,6 +267,26 @@ impl NodeConfig {
             return Err(NodeError::Config(
                 "maxRevocationSyncAgeSeconds must be greater than zero".into(),
             ));
+        }
+        for url in &self.peer_broker_urls {
+            let trimmed = url.trim();
+            if trimmed.is_empty() || trimmed != url {
+                return Err(NodeError::Config(format!(
+                    "peerBrokerUrls entry '{url}' must be non-empty and trimmed"
+                )));
+            }
+            if !trimmed.starts_with("http://") {
+                return Err(NodeError::Config(format!(
+                    "peerBrokerUrls entry '{url}' must use http:// scheme (Tailscale/WireGuard encrypts transport; Ed25519 authenticates every request)"
+                )));
+            }
+            let rest = trimmed.trim_start_matches("http://");
+            let host_port = rest.split('/').next().unwrap_or(rest);
+            if host_port.is_empty() || host_port.contains(char::is_whitespace) {
+                return Err(NodeError::Config(format!(
+                    "peerBrokerUrls entry '{url}' has invalid host:port"
+                )));
+            }
         }
         Ok(())
     }

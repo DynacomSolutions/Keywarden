@@ -47,6 +47,10 @@ struct Inner {
     audit_write_failures: BTreeMap<String, u64>,
     /// Signer calls keyed by `(op, result)`.
     signer_calls: BTreeMap<(String, String), u64>,
+    /// Peer-relay HTTP requests keyed by `(op, result)`.
+    peer_relay_requests: BTreeMap<(String, String), u64>,
+    /// Failures binding the optional peer-relay HTTP listener.
+    peer_relay_bind_failures: u64,
     /// Shadow compare mismatches keyed by `field`.
     shadow_mismatches: BTreeMap<String, u64>,
     /// Shadow tee requests dropped because the server was at capacity.
@@ -192,6 +196,20 @@ impl BrokerMetrics {
             .signer_calls
             .entry((op.to_owned(), result.to_owned()))
             .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_peer_relay_requests_total{op,result}`.
+    pub fn record_peer_relay_request(&self, op: &str, result: &str) {
+        *self
+            .lock()
+            .peer_relay_requests
+            .entry((op.to_owned(), result.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_peer_relay_bind_failures_total`.
+    pub fn record_peer_relay_bind_failure(&self) {
+        self.lock().peer_relay_bind_failures += 1;
     }
 
     /// Increments `keywarden_shadow_mismatch_total{field}`.
@@ -442,6 +460,27 @@ impl BrokerMetrics {
                 esc(result)
             );
         }
+
+        let m = "keywarden_peer_relay_requests_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Remote peer-relay HTTP requests by op and result.\n# TYPE {m} counter"
+        );
+        for ((op, result), c) in &g.peer_relay_requests {
+            let _ = writeln!(
+                o,
+                "{m}{{op=\"{}\",result=\"{}\"}} {c}",
+                esc(op),
+                esc(result)
+            );
+        }
+
+        let m = "keywarden_peer_relay_bind_failures_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Failures binding the optional peer-relay HTTP listener.\n# TYPE {m} counter\n{m} {}",
+            g.peer_relay_bind_failures
+        );
 
         let m = "keywarden_shadow_mismatch_total";
         let _ = writeln!(

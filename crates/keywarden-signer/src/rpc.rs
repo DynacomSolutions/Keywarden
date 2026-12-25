@@ -17,10 +17,12 @@ use rustix::io::Errno;
 use rustix::net::sockopt::get_socket_peercred;
 use serde::{Deserialize, Serialize};
 
+use crate::attestation::SignedPeerResponse;
 use crate::error::SignerError as E;
 use crate::seccomp::apply_af_unix_only_filter;
 use crate::service::{
-    RevokeGrantRequest, RevokeGrantResponse, SignRequest, SignResponse, SignerService,
+    RevokeGrantRequest, RevokeGrantResponse, SignPeerResponseRequest, SignRequest, SignResponse,
+    SignerService,
 };
 use crate::state::check_dir_perms;
 
@@ -40,6 +42,7 @@ pub enum RpcRequest {
     Metrics,
     Sign(Box<SignRequest>),
     Revoke(RevokeGrantRequest),
+    SignPeerResponse(Box<SignPeerResponseRequest>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,10 @@ pub enum RpcResponse {
     Revoke {
         ok: bool,
         revoke: RevokeGrantResponse,
+    },
+    SignPeerResponse {
+        ok: bool,
+        peer_response: SignedPeerResponse,
     },
     Error {
         ok: bool,
@@ -315,6 +322,13 @@ fn dispatch(line: &str, svc: &SignerService) -> RpcResponse {
                     .observe_request("revoke", false, t.elapsed().as_secs_f64());
                 err_resp(e.code(), e.to_string())
             }
+        },
+        RpcRequest::SignPeerResponse(req) => match svc.sign_peer_response(&req) {
+            Ok(peer_response) => RpcResponse::SignPeerResponse {
+                ok: true,
+                peer_response,
+            },
+            Err(e) => err_resp(e.code(), e.to_string()),
         },
     }
 }

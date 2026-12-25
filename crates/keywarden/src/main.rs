@@ -19,11 +19,11 @@ use keywarden_broker::{
     AgentServer, AgentServerConfig, AwsGateClient, BrokerConfig, BrokerService, DbGateClient,
     GwsGateClient, InMemoryStore, KubePodLabeler, KubePodLineageResolver,
     LinuxPeerIdentityResolver, MetricsHttpServer, NamespaceRestrictedVerifier, NodeRequest,
-    NodeResponse, NodeServer, OwnerRevokeRequest, PostgresConfig, PostgresStore, RevokeSpool,
-    SecretsGateClient, ShadowServer, SignerClient, SshLabels, Store, T3SshCheckClient,
-    TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX, DEFAULT_ATTESTATION_CACHE_SECONDS,
-    DEFAULT_LINEAGE_ANNOTATION_PREFIX, DEFAULT_REVOCATION_RETENTION_HOURS,
-    DEFAULT_REVOKE_PER_MINUTE, DEFAULT_SA_DIR,
+    NodeResponse, NodeServer, OwnerRevokeRequest, PeerRelayHttpServer, PostgresConfig,
+    PostgresStore, RevokeSpool, SecretsGateClient, ShadowServer, SignerClient, SshLabels, Store,
+    T3SshCheckClient, TokenReviewVerifier, DEFAULT_ACCESS_LABEL_PREFIX,
+    DEFAULT_ATTESTATION_CACHE_SECONDS, DEFAULT_LINEAGE_ANNOTATION_PREFIX,
+    DEFAULT_REVOCATION_RETENTION_HOURS, DEFAULT_REVOKE_PER_MINUTE, DEFAULT_SA_DIR,
 };
 use keywarden_db_gate::{
     parse_ro_addr, validate_tenant, DbBackend, DbGateConfig, DbGateServer, DbGateService, GateKey,
@@ -161,7 +161,7 @@ fn broker_usage() -> &'static str {
      [--secrets-gate-socket <path> --secrets-gate-uid <uid>] \
      [--gws-gate-socket <path> --gws-gate-uid <uid>] \
      [--aws-gate-socket <path> --aws-gate-uid <uid>] \
-     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--revoke-per-minute <n>] [--revocation-retention-hours <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--ssh-label-prefix <prefix> [--ssh-owner-label <key>=<value>]]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     Env fallbacks: KEYWARDEN_DATABASE_URL, KEYWARDEN_REVOKE_PER_MINUTE, KEYWARDEN_REVOCATION_RETENTION_HOURS\n     --node-socket defaults to /run/keywarden-node/node.sock"
+     [--max-grant-minutes <n>] [--max-window-minutes <n>]\n     [--attestation-cache-seconds <n>]\n     [--revoke-per-minute <n>] [--revocation-retention-hours <n>]\n     [--static-targets <json>] [--metrics-targets <json>] [--access-label-prefix <prefix>]\n     [--kube-pod-labeler]\n     [--ssh-label-prefix <prefix> [--ssh-owner-label <key>=<value>]]\n     [--kube-pod-lineage] [--kube-pod-lineage-prefix <prefix>]\n     [--t3-ssh-cancel-socket <path> --t3-ssh-cancel-peer-uid <uid> --t3-ssh-evidence-key-file <file>]\n     [--t3-ssh-check-socket <path> --t3-ssh-check-peer-uid <uid>]\n     [--require-sa-token --sa-audience <aud> --allowed-namespace <ns>...]\n     [--enter-host-cgroup-ns]\n     [--peer-relay-addr <host:port>] [--peer-relay-audience <aud>]\n     Env fallbacks: KEYWARDEN_DATABASE_URL, KEYWARDEN_REVOKE_PER_MINUTE, KEYWARDEN_REVOCATION_RETENTION_HOURS, KEYWARDEN_PEER_RELAY_ADDR, KEYWARDEN_PEER_RELAY_AUDIENCE\n     --node-socket defaults to /run/keywarden-node/node.sock"
 }
 
 fn node_usage() -> &'static str {
@@ -170,7 +170,7 @@ fn node_usage() -> &'static str {
        userdb [--socket <path>]                          Serve systemd io.systemd.UserDatabase Varlink\n\
        principals [--uid <uid>] <user> <key_id> <serial> Run sshd AuthorizedPrincipalsCommand\n\
        reap                                              End expired sessions and write Prometheus metrics\n\
-       daemon [--no-strict-perms]                        Sync KRL revocations and submit signed attestations"
+       daemon [--no-strict-perms] [--peer-broker <url>...]  Sync KRL revocations and submit signed attestations"
 }
 
 fn run_node<I, S>(args: I) -> Result<String, String>
@@ -215,7 +215,7 @@ where
     };
 
     let cfg_path = NodeConfig::resolve_path(config_path.as_deref());
-    let cfg = NodeConfig::load_from_file(&cfg_path).map_err(|e| e.to_string())?;
+    let mut cfg = NodeConfig::load_from_file(&cfg_path).map_err(|e| e.to_string())?;
 
     match subcmd.as_str() {
         "principals" => {
@@ -296,12 +296,32 @@ where
         }
         "daemon" => {
             let mut strict_perms = true;
-            for arg in &rest {
-                match arg.as_str() {
+            let mut cli_peer_brokers: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
                     "--no-strict-perms" => strict_perms = false,
+                    "--peer-broker" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --peer-broker".to_owned())?;
+                        cli_peer_brokers.push(val.clone());
+                    }
                     other => {
                         return Err(format!("unknown daemon flag '{other}'\n{}", node_usage()));
                     }
+                }
+                i += 1;
+            }
+            if !cli_peer_brokers.is_empty() {
+                cfg.peer_broker_urls = cli_peer_brokers;
+                cfg.validate().map_err(|e| e.to_string())?;
+            } else if let Ok(raw_peers) = env::var(keywarden_node::PEER_BROKERS_ENV_VAR) {
+                let parsed = keywarden_node::parse_peer_broker_list(&raw_peers);
+                if !parsed.is_empty() {
+                    cfg.peer_broker_urls = parsed;
+                    cfg.validate().map_err(|e| e.to_string())?;
                 }
             }
             run_daemon_live(&cfg, strict_perms).map_err(|e| e.to_string())?;
@@ -461,6 +481,8 @@ struct BrokerCli {
     sa_audience: Option<String>,
     allowed_namespaces: Vec<String>,
     enter_host_cgroup_ns: bool,
+    peer_relay_addr: Option<SocketAddr>,
+    peer_relay_audience: Option<String>,
 }
 
 fn parse_metrics_targets_json(raw: &str) -> Result<BTreeMap<String, Vec<u16>>, String> {
@@ -576,6 +598,21 @@ where
     let mut sa_audience: Option<String> = None;
     let mut allowed_namespaces: Vec<String> = Vec::new();
     let mut enter_host_cgroup_ns = false;
+    let mut peer_relay_addr: Option<SocketAddr> = match env::var("KEYWARDEN_PEER_RELAY_ADDR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<SocketAddr>()
+                .map_err(|_| format!("invalid KEYWARDEN_PEER_RELAY_ADDR '{raw}'"))?,
+        ),
+        None => None,
+    };
+    let mut peer_relay_audience: Option<String> = env::var("KEYWARDEN_PEER_RELAY_AUDIENCE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
 
     let mut iter = args;
     while let Some(arg) = iter.next() {
@@ -760,6 +797,20 @@ where
             "--sa-audience" => sa_audience = Some(next_val("--sa-audience")?),
             "--allowed-namespace" => allowed_namespaces.push(next_val("--allowed-namespace")?),
             "--enter-host-cgroup-ns" => enter_host_cgroup_ns = true,
+            "--peer-relay-addr" => {
+                let raw = next_val("--peer-relay-addr")?;
+                peer_relay_addr = Some(
+                    raw.parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid --peer-relay-addr '{raw}'"))?,
+                );
+            }
+            "--peer-relay-audience" => {
+                let raw = next_val("--peer-relay-audience")?;
+                if raw.trim().is_empty() {
+                    return Err("--peer-relay-audience must not be empty".to_owned());
+                }
+                peer_relay_audience = Some(raw.trim().to_owned());
+            }
             "--help" | "-h" => return Ok(BrokerParse::Help),
             other => return Err(format!("unknown broker flag '{other}'\n{}", broker_usage())),
         }
@@ -895,6 +946,8 @@ where
         sa_audience,
         allowed_namespaces,
         enter_host_cgroup_ns,
+        peer_relay_addr,
+        peer_relay_audience,
     })))
 }
 
@@ -993,6 +1046,8 @@ where
         sa_audience,
         allowed_namespaces,
         enter_host_cgroup_ns,
+        peer_relay_addr,
+        peer_relay_audience,
     } = cli;
 
     if enter_host_cgroup_ns {
@@ -1197,6 +1252,32 @@ where
                 .with_liveness_sockets(liveness_sockets)
                 .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
 
+        let peer_relay_server = match peer_relay_addr {
+            Some(addr) => match PeerRelayHttpServer::bind(addr, Arc::clone(&service)).await {
+                Ok(mut srv) => {
+                    if let Some(aud) = peer_relay_audience.as_deref() {
+                        srv = srv.with_audience(aud);
+                    }
+                    let srv = srv
+                        .with_fatal_shutdown(shutdown_tx.clone(), Arc::clone(&fatal_shutdown));
+                    eprintln!(
+                        "keywarden-broker: peer-relay HTTP listener bound on {} (audience '{}')",
+                        srv.local_addr(),
+                        srv.audience()
+                    );
+                    Some(srv)
+                }
+                Err(e) => {
+                    service.metrics().record_peer_relay_bind_failure();
+                    eprintln!(
+                        "keywarden-broker: warning: peer-relay HTTP listener failed to bind on {addr}: {e}; continuing with local Unix sockets"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
         let (agent_server, cancellation_server) = agent_server
             .publish_or_drain(cancellation_server)
             .await
@@ -1330,6 +1411,13 @@ where
                 Ok(())
             }
         };
+        let peer_relay_fut = async {
+            if let Some(server) = peer_relay_server {
+                server.serve(shutdown_rx.clone()).await
+            } else {
+                Ok(())
+            }
+        };
         let serve_res = supervise_broker_listeners(
             &ready,
             &fatal_shutdown,
@@ -1339,6 +1427,7 @@ where
             http_server.serve(shutdown_rx.clone()),
             shadow_fut,
             cancellation_fut,
+            peer_relay_fut,
         )
         .await;
         let _ = shutdown_tx.send(true);
@@ -1364,7 +1453,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn supervise_broker_listeners<FA, FN, FH, FS, FC, E>(
+async fn supervise_broker_listeners<FA, FN, FH, FS, FC, FP, E>(
     ready: &Arc<AtomicBool>,
     fatal_shutdown: &Arc<AtomicBool>,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
@@ -1373,6 +1462,7 @@ async fn supervise_broker_listeners<FA, FN, FH, FS, FC, E>(
     http_fut: FH,
     shadow_fut: FS,
     cancellation_fut: FC,
+    peer_relay_fut: FP,
 ) -> Result<(), E>
 where
     FA: std::future::Future<Output = Result<(), E>>,
@@ -1380,6 +1470,7 @@ where
     FH: std::future::Future<Output = Result<(), E>>,
     FS: std::future::Future<Output = Result<(), E>>,
     FC: std::future::Future<Output = Result<(), E>>,
+    FP: std::future::Future<Output = Result<(), E>>,
     E: std::fmt::Display,
 {
     let watch_listener = |name: &'static str, res: Result<(), E>| -> Result<(), E> {
@@ -1394,12 +1485,13 @@ where
         res
     };
 
-    let (agent_res, node_res, http_res, shadow_res, cancellation_res) = tokio::join!(
+    let (agent_res, node_res, http_res, shadow_res, cancellation_res, peer_relay_res) = tokio::join!(
         async { watch_listener("agent", agent_fut.await) },
         async { watch_listener("node", node_fut.await) },
         async { watch_listener("http", http_fut.await) },
         async { watch_listener("shadow", shadow_fut.await) },
         async { watch_listener("cancellation", cancellation_fut.await) },
+        async { watch_listener("peer_relay", peer_relay_fut.await) },
     );
 
     agent_res?;
@@ -1407,6 +1499,7 @@ where
     http_res?;
     shadow_res?;
     cancellation_res?;
+    peer_relay_res?;
     Ok(())
 }
 
@@ -3520,6 +3613,7 @@ mod tests {
                         mk_listener("http"),
                         mk_listener("shadow"),
                         mk_listener("cancellation"),
+                        mk_listener("peer_relay"),
                     ),
                 )
                 .await

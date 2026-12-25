@@ -152,6 +152,12 @@ pub struct AttestationState {
     pub revocation_sync_incomplete: bool,
     #[serde(default)]
     pub pending_terminations: usize,
+    /// Active broker transport used for the latest attestation (`"local"` or `"peer"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_transport: Option<String>,
+    /// Peer broker URL used when `broker_transport` is `"peer"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_peer_url: Option<String>,
 }
 
 fn sio(e: impl std::fmt::Display) -> NodeError {
