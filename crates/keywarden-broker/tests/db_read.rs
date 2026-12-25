@@ -2176,6 +2176,129 @@ mod rereview_races {
         );
         h.stop().await;
     }
+
+    fn rqm(h: &DbReadHarness, pod: &str, m: u32, jti: &str) -> DbReadRequest {
+        DbReadRequest {
+            session: "s".to_owned(),
+            tenant: "billing".to_owned(),
+            token: make_db_read_token(&h.signing_key, h.now(), pod, "s", "billing", m, jti),
+            sa_token: None,
+        }
+    }
+
+    async fn mark_revoked(h: &DbReadHarness, id: &str) {
+        let mut g = h.store.get_grant(id).await.unwrap().unwrap();
+        g.state = GrantState::Revoked;
+        h.store.update_grant(&g).await.unwrap();
+    }
+
+    async fn r3_resync(renew: bool) -> (Result<(), String>, Result<(), String>) {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r3");
+        let (a, b) = (test_peer("pod-a", "agents"), test_peer("pod-b", "agents"));
+        let ga = svc
+            .request_db_read(a, rqm(&h, "pod-a", 60, "jti-r3-a-0000000000000001"))
+            .await
+            .unwrap();
+        svc.request_db_read(
+            b.clone(),
+            rqm(&h, "pod-b", 300, "jti-r3-b-0000000000000001"),
+        )
+        .await
+        .unwrap();
+        let g6 = svc
+            .request_db_read(
+                b.clone(),
+                rqm(&h, "pod-b", 360, "jti-r3-b-0000000000000002"),
+            )
+            .await
+            .unwrap();
+        mark_revoked(&h, &ga.grant_id).await;
+        mark_revoked(&h, &g6.grant_id).await;
+        gate.pause_drop.store(true, Ordering::SeqCst);
+        let s2 = Arc::clone(&svc);
+        let sweep = tokio::spawn(async move { s2.sweep_stale_db_roles().await });
+        gate.reached.notified().await;
+        if renew {
+            svc.request_db_read(
+                b.clone(),
+                rqm(&h, "pod-b", 600, "jti-r3-b-0000000000000003"),
+            )
+            .await
+            .unwrap();
+        }
+        gate.go.notify_one();
+        sweep.await.unwrap().unwrap();
+        let first = svc
+            .query_db_read(b.clone(), sql())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        for _ in 0..3 {
+            svc.sweep_stale_db_roles().await.unwrap();
+        }
+        let later = svc
+            .query_db_read(b, sql())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        h.stop().await;
+        (first, later)
+    }
+
+    #[tokio::test]
+    async fn r3_stale_snapshot_resync_control() {
+        let r = r3_resync(false).await;
+        assert!(r.0.is_ok() && r.1.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn r3_stale_snapshot_resync_downgrades_renewal() {
+        let r = r3_resync(true).await;
+        assert!(r.0.is_ok() && r.1.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn r3_shorter_renewal_dropped() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r3s");
+        let p = test_peer("pod-a", "agents");
+        let g = svc
+            .request_db_read(
+                p.clone(),
+                rqm(&h, "pod-a", 1440, "jti-r3-s-0000000000000001"),
+            )
+            .await
+            .unwrap();
+        mark_revoked(&h, &g.grant_id).await;
+        gate.pause_drop.store(true, Ordering::SeqCst);
+        let s2 = Arc::clone(&svc);
+        let sweep = tokio::spawn(async move { s2.sweep_stale_db_roles().await });
+        gate.reached.notified().await;
+        svc.request_db_read(p.clone(), rqm(&h, "pod-a", 60, "jti-r3-s-0000000000000002"))
+            .await
+            .unwrap();
+        gate.go.notify_one();
+        sweep.await.unwrap().unwrap();
+        let first = svc
+            .query_db_read(p.clone(), sql())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        svc.sweep_stale_db_roles().await.unwrap();
+        let later = svc
+            .query_db_read(p, sql())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        h.stop().await;
+        assert!(
+            first.is_ok() && later.is_ok(),
+            "first={first:?} later={later:?}"
+        );
+    }
 }
 
 mod probe {
@@ -2324,5 +2447,229 @@ mod probe {
         sw.0.store(3, std::sync::atomic::Ordering::SeqCst);
         q(&h).await.expect("own grant with resolver down");
         h.stop().await;
+    }
+
+    // Child recorded on two parents; the longer one stops authorising, the shorter one still does.
+    #[tokio::test]
+    async fn r3_two_parents_one_deauthorised() {
+        let (h, sw) = harness().await;
+        req(&h, PARENT, scoped(&h, 60, "jti-r3t-parent-0000001")).await;
+        req(&h, CHILD, String::new()).await;
+        let mut g = h.store.list_active_grants(h.now()).await.unwrap().remove(0);
+        g.id = "g-second".to_owned();
+        g.expires_at = h.now() + Duration::minutes(30);
+        g.metadata["owner_thread_id"] = json!("t-unrelated");
+        g.metadata["thread_id"] = json!("t-unrelated");
+        h.store.insert_grant(&g).await.unwrap();
+        q(&h).await.expect("before");
+        sw.0.store(1, std::sync::atomic::Ordering::SeqCst);
+        let r = q(&h).await;
+        h.stop().await;
+        assert!(r.is_ok(), "still authorised by second parent: {r:?}");
+    }
+}
+
+mod r3_pg {
+    use super::*;
+    use keywarden_broker::{OwnerRevokeRequest, PostgresConfig, PostgresStore};
+    use keywarden_db_gate::{PgDbBackend, PgDbConfig};
+
+    fn test_dsn() -> Option<String> {
+        std::env::var("KEYWARDEN_TEST_DATABASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    async fn admin(dsn: &str) -> tokio_postgres::Client {
+        let (c, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        c
+    }
+
+    /// Real PostgreSQL store and backend. `ns` fixes the sub-microsecond part; None = system clock.
+    async fn survivors(dsn: &str, tag: &str, ns: Option<i64>) -> (usize, usize, usize) {
+        let a = admin(dsn).await;
+        let h = DbReadHarness::start(|_| {}).await;
+        let store = Arc::new(
+            PostgresStore::connect_and_migrate(PostgresConfig::without_tls(dsn.to_owned()))
+                .await
+                .unwrap(),
+        );
+        let backend = Arc::new(
+            PgDbBackend::new(PgDbConfig::without_tls(dsn.to_owned(), "127.0.0.1:55451")).unwrap(),
+        );
+        let clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync> = Arc::new(move || {
+            let n = OffsetDateTime::now_utc();
+            match ns {
+                None => n,
+                Some(x) => n
+                    .replace_nanosecond(n.microsecond() * 1000 + x as u32)
+                    .unwrap(),
+            }
+        });
+        let gc = Arc::clone(&clock);
+        let gate = Arc::new(
+            DbGateService::with_clock(
+                DbGateConfig::new(BTreeSet::from(["billing".to_owned()])),
+                GateKey::new(b"test-db-gate-hmac-key-32-bytes!!".to_vec()).unwrap(),
+                backend,
+                Arc::new(move || gc()),
+            )
+            .unwrap(),
+        );
+        let sock = h._dir.path().join("pg-gate.sock");
+        let server = DbGateServer::bind(&sock, current_uid(), gate).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let t = tokio::spawn(async move { server.serve(rx).await.unwrap() });
+        let mut ring = TrustedKeyRing::new();
+        ring.insert(
+            TrustedKey::from_bytes(
+                "k1",
+                "approval-service",
+                h.signing_key.verifying_key().to_bytes(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut cfg = BrokerConfig::new("test-deploy", ring, NodeKeyRing::new());
+        cfg.db_gate = Some(Arc::new(DbGateClient::new(&sock, current_uid())));
+        let bc = Arc::clone(&clock);
+        let svc = BrokerService::with_clock(
+            cfg,
+            store as Arc<dyn Store>,
+            SignerClient::new(h._dir.path().join("x.sock"), 0),
+            RevokeSpool::open(h._dir.path().join("sp-pg")).unwrap(),
+            Arc::new(move || bc()),
+        )
+        .unwrap();
+        let run = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let mut roles = Vec::new();
+        for i in 0..100 {
+            let pod = format!("pod-{tag}-{run}-{i}");
+            let tok = make_db_read_token(
+                &h.signing_key,
+                clock(),
+                &pod,
+                "s",
+                "billing",
+                43_200,
+                &format!("jti-{tag}-{run}-{i:04}"),
+            );
+            let g = svc
+                .request_db_read(
+                    test_peer(&pod, "agents"),
+                    DbReadRequest {
+                        session: "s".to_owned(),
+                        tenant: "billing".to_owned(),
+                        token: tok,
+                        sa_token: None,
+                    },
+                )
+                .await
+                .unwrap();
+            svc.owner_revoke(OwnerRevokeRequest {
+                actor: "o".to_owned(),
+                grant_id: Some(g.grant_id),
+                pod: None,
+                thread_id: None,
+                include_descendants: false,
+                reason: None,
+            })
+            .await
+            .unwrap();
+            roles.push(g.role);
+        }
+        let q = "SELECT count(*) FROM pg_roles WHERE rolname = ANY($1)";
+        let after_revoke: i64 = a.query_one(q, &[&roles]).await.unwrap().get(0);
+        for _ in 0..3 {
+            svc.sweep_stale_db_roles().await.unwrap();
+        }
+        let after_sweep: i64 = a.query_one(q, &[&roles]).await.unwrap().get(0);
+        let _ = tx.send(true);
+        let _ = t.await;
+        h.stop().await;
+        (roles.len(), after_revoke as usize, after_sweep as usize)
+    }
+
+    #[tokio::test]
+    async fn r3_pg_revoke_drops_role() {
+        let Some(dsn) = test_dsn() else {
+            return;
+        };
+        admin(&dsn)
+            .await
+            .batch_execute(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='agent_ro_billing') THEN CREATE ROLE agent_ro_billing NOLOGIN; END IF; END $$",
+            )
+            .await
+            .unwrap();
+        let lo = survivors(&dsn, "lo", Some(400)).await;
+        let hi = survivors(&dsn, "hi", Some(600)).await;
+        let sys = survivors(&dsn, "sys", None).await;
+        assert_eq!((lo.2, hi.2, sys.2), (0, 0, 0));
+    }
+
+    // Verifies the per-role advisory lock prevents a concurrent renewal from being dropped.
+    #[tokio::test]
+    async fn r3_pg_do_block_race() {
+        let Some(dsn) = test_dsn() else {
+            return;
+        };
+        let (a, b) = (admin(&dsn).await, admin(&dsn).await);
+        let role = "agro_0123456789_billing";
+        b.batch_execute(&format!(
+            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN VALID UNTIL '2030-01-01T00:00:00Z'"
+        ))
+        .await
+        .unwrap();
+        let backend = Arc::new(
+            PgDbBackend::new(PgDbConfig::without_tls(dsn.clone(), "127.0.0.1:55451")).unwrap(),
+        );
+        let backend_drop = Arc::clone(&backend);
+        let d = tokio::spawn(async move {
+            // Simulate a renewal holding the same per-role transaction lock.
+            let mut client = a;
+            let tx = client.transaction().await.unwrap();
+            let digest = {
+                use ssh_key::sha2::{Digest, Sha256};
+                Sha256::digest(role.as_bytes())
+            };
+            let lock_key = i64::from_be_bytes([
+                digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+                digest[7],
+            ]);
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tx.batch_execute(&format!(
+                "ALTER ROLE {role} VALID UNTIL '2031-01-01T00:00:00Z'"
+            ))
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            drop(backend_drop);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let cutoff = OffsetDateTime::from_unix_timestamp(1_893_456_000).unwrap(); // 2030-01-01Z
+        let dropped = backend
+            .drop_role_if_valid_until(role, cutoff)
+            .await
+            .unwrap();
+        d.await.unwrap();
+        assert!(!dropped, "renewed role must not be dropped");
+        let left: i64 = b
+            .query_one("SELECT count(*) FROM pg_roles WHERE rolname = $1", &[&role])
+            .await
+            .unwrap()
+            .get(0);
+        b.batch_execute(&format!("DROP ROLE IF EXISTS {role}"))
+            .await
+            .unwrap();
+        assert_eq!(left, 1);
     }
 }
