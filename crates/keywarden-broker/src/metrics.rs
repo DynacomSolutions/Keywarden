@@ -47,6 +47,8 @@ struct Inner {
     audit_write_failures: BTreeMap<String, u64>,
     /// Signer calls keyed by `(op, result)`.
     signer_calls: BTreeMap<(String, String), u64>,
+    /// Peer-relay HTTP requests keyed by `(op, result)`.
+    peer_relay_requests: BTreeMap<(String, String), u64>,
     /// Shadow compare mismatches keyed by `field`.
     shadow_mismatches: BTreeMap<String, u64>,
     /// Shadow tee requests dropped because the server was at capacity.
@@ -190,6 +192,15 @@ impl BrokerMetrics {
         *self
             .lock()
             .signer_calls
+            .entry((op.to_owned(), result.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    /// Increments `keywarden_peer_relay_requests_total{op,result}`.
+    pub fn record_peer_relay_request(&self, op: &str, result: &str) {
+        *self
+            .lock()
+            .peer_relay_requests
             .entry((op.to_owned(), result.to_owned()))
             .or_insert(0) += 1;
     }
@@ -435,6 +446,20 @@ impl BrokerMetrics {
             "# HELP {m} Calls to keywarden-signer by op and result.\n# TYPE {m} counter"
         );
         for ((op, result), c) in &g.signer_calls {
+            let _ = writeln!(
+                o,
+                "{m}{{op=\"{}\",result=\"{}\"}} {c}",
+                esc(op),
+                esc(result)
+            );
+        }
+
+        let m = "keywarden_peer_relay_requests_total";
+        let _ = writeln!(
+            o,
+            "# HELP {m} Remote peer-relay HTTP requests by op and result.\n# TYPE {m} counter"
+        );
+        for ((op, result), c) in &g.peer_relay_requests {
             let _ = writeln!(
                 o,
                 "{m}{{op=\"{}\",result=\"{}\"}} {c}",

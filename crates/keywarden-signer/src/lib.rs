@@ -12,8 +12,11 @@ pub mod state;
 pub mod targets;
 
 pub use attestation::{
-    sign_attestation, verify_attestation, NodeAttestation, NodeKeyRing, VerifiedAttestation,
-    DEFAULT_ATTESTATION_MAX_AGE_SECONDS, DEFAULT_ATTESTATION_SKEW_SECONDS,
+    extract_paseto_footer_kid, sign_attestation, sign_peer_request, verify_attestation,
+    verify_peer_request, NodeAttestation, NodeKeyRing, PeerAuthError, PeerRelayEnvelope,
+    VerifiedAttestation, VerifiedPeerRequest, DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
+    DEFAULT_ATTESTATION_SKEW_SECONDS, DEFAULT_PEER_REQUEST_MAX_AGE_SECONDS,
+    DEFAULT_PEER_REQUEST_SKEW_SECONDS, PEER_RELAY_IMPLICIT_ASSERTION,
 };
 pub use cert::{
     format_key_id, parse_ed25519_public_key, validate_extra_principal, validate_principal,

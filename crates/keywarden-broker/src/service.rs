@@ -996,6 +996,30 @@ impl BrokerService {
         &self.metrics
     }
 
+    /// Returns the configured trusted node verifying key ring (`node-keys.json`).
+    #[must_use]
+    pub fn node_keys(&self) -> &NodeKeyRing {
+        &self.cfg.node_keys
+    }
+
+    /// Returns the broker's current UTC timestamp (respecting any injected test clock).
+    #[must_use]
+    pub fn current_time(&self) -> OffsetDateTime {
+        self.now()
+    }
+
+    /// Returns the maximum accepted age in seconds for node attestations and peer-relay requests.
+    #[must_use]
+    pub const fn attestation_max_age_seconds(&self) -> i64 {
+        self.cfg.attestation_max_age_seconds
+    }
+
+    /// Returns the allowed future clock skew in seconds for node attestations and peer-relay requests.
+    #[must_use]
+    pub const fn attestation_clock_skew_seconds(&self) -> i64 {
+        self.cfg.attestation_clock_skew_seconds
+    }
+
     /// Subscribes to immediate local revocation notifications.
     #[must_use]
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<SpooledRevocation> {

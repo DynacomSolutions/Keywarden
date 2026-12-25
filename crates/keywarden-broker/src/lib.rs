@@ -7,6 +7,7 @@ pub mod gws_gate_client;
 pub mod http;
 pub mod identity;
 pub mod metrics;
+pub mod peer_relay;
 pub mod pod_labeler;
 pub mod pod_lineage;
 pub mod rpc;
@@ -31,6 +32,7 @@ pub use identity::{
     ThreadLineageResolver,
 };
 pub use metrics::BrokerMetrics;
+pub use peer_relay::{PeerNonceCache, PeerRelayHttpServer};
 pub use pod_labeler::{
     KubePodLabeler, KubePodLabelerConfig, LabelOp, NoopPodLabeler, PodLabeler, RecordingPodLabeler,
     DEFAULT_KUBE_LABELER_TIMEOUT,
