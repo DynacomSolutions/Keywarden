@@ -225,9 +225,20 @@ impl SignerService {
         &self,
         req: &SignPeerResponseRequest,
     ) -> Result<SignedPeerResponse, E> {
+        const ALLOWED_PEER_OPS: &[&str] = &[
+            "submit_attestation",
+            "list_revocations",
+            "list_grant_expiries",
+        ];
         let t0 = Instant::now();
-        let res =
-            sign_peer_response_with_ca(&self.ca, &req.nonce, &req.peer_op, &req.node, &req.payload);
+        let res = if ALLOWED_PEER_OPS.contains(&req.peer_op.as_str()) {
+            sign_peer_response_with_ca(&self.ca, &req.nonce, &req.peer_op, &req.node, &req.payload)
+        } else {
+            Err(E::InvalidRequest(format!(
+                "unsupported peer relay op '{}'",
+                crate::attestation::log_safe(&req.peer_op)
+            )))
+        };
         let secs = t0.elapsed().as_secs_f64();
         if let Err(e) = &res {
             self.metrics.record_refused(e.code());
@@ -1141,4 +1152,56 @@ fn unique_nodes(nodes: &[String]) -> Result<BTreeSet<String>, E> {
         ensure(ok, E::InvalidRequest("nodes must be unique".into()))?;
     }
     Ok(set)
+}
+
+#[cfg(test)]
+mod peer_response_tests {
+    use super::*;
+    use ssh_key::{Algorithm, PrivateKey};
+
+    #[test]
+    fn sign_peer_response_rejects_disallowed_peer_op() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ca_key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).expect("ca");
+        let ca = CaSigner::from_private_key(ca_key).expect("ca signer");
+        let mut cfg = SignerConfig::new(
+            "test-deployment",
+            dir.path(),
+            TrustedKeyRing::default(),
+            NodeKeyRing::new(),
+        );
+        cfg.strict_perms = false;
+        let svc = SignerService::new(cfg, ca).expect("svc");
+
+        let bad = SignPeerResponseRequest {
+            nonce: "0123456789abcdef0123456789abcdef".into(),
+            peer_op: "sign_ssh_cert".into(),
+            node: "node-a".into(),
+            payload: serde_json::json!({"ok": true}),
+        };
+        let err = svc
+            .sign_peer_response(&bad)
+            .expect_err("disallowed peer_op must be rejected");
+        assert!(
+            matches!(err, E::InvalidRequest(_)),
+            "expected InvalidRequest, got: {err:?}"
+        );
+
+        for allowed in [
+            "submit_attestation",
+            "list_revocations",
+            "list_grant_expiries",
+        ] {
+            let req = SignPeerResponseRequest {
+                nonce: "0123456789abcdef0123456789abcdef".into(),
+                peer_op: allowed.into(),
+                node: "node-a".into(),
+                payload: serde_json::json!({"ok": true}),
+            };
+            assert!(
+                svc.sign_peer_response(&req).is_ok(),
+                "{allowed} should be accepted"
+            );
+        }
+    }
 }

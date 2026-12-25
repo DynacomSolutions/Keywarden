@@ -49,7 +49,12 @@ pub const DEFAULT_DAEMON_INTERVAL: Duration = Duration::from_secs(60);
 const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_CALL_DEADLINE: Duration = Duration::from_secs(5);
+const PEER_ATTEMPT_SHARE_CAP: Duration = Duration::from_secs(3);
 const PEER_FAILOVER_BUDGET: Duration = Duration::from_secs(15);
+const DAEMON_TICK_DEADLINE_CAP: Duration = Duration::from_secs(45);
+const DAEMON_SYNC_REVOCATIONS_BUDGET: Duration = Duration::from_secs(15);
+const DAEMON_SYNC_EXPIRIES_BUDGET: Duration = Duration::from_secs(10);
+const DAEMON_ATTEST_BUDGET: Duration = Duration::from_secs(15);
 const PEER_BACKOFF_BASE: Duration = Duration::from_secs(5);
 const PEER_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const MAX_BROKER_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -168,6 +173,34 @@ pub trait BrokerClient {
     /// when a certificate is re-signed under an extended grant window (F-07 Option a).
     fn list_grant_expiries(&self, _node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
         Ok(Vec::new())
+    }
+
+    /// Lists revocation tombstones with an end-to-end wall-clock `deadline`.
+    fn list_revocations_until(
+        &self,
+        after_id: u64,
+        node: Option<&str>,
+        _deadline: Instant,
+    ) -> Result<RevocationFeed, NodeError> {
+        self.list_revocations(after_id, node)
+    }
+
+    /// Submits a signed PASETO v4.public node attestation token before `deadline`.
+    fn submit_attestation_until(
+        &self,
+        attestation: &str,
+        _deadline: Instant,
+    ) -> Result<(), NodeError> {
+        self.submit_attestation(attestation)
+    }
+
+    /// Lists active SSH grant expiry renewals for `node` before `deadline`.
+    fn list_grant_expiries_until(
+        &self,
+        node: &str,
+        _deadline: Instant,
+    ) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+        self.list_grant_expiries(node)
     }
 
     /// Returns the active broker transport label (`"local"` or `"peer"`) and optional peer URL.
@@ -492,19 +525,19 @@ impl PeerHttpBrokerClient {
         path: &str,
         op: &str,
         payload: Payload,
+        deadline: Instant,
     ) -> Result<Resp, NodeError> {
-        let deadline = Instant::now() + self.call_deadline;
         let remaining = |stage: &str| -> Result<Duration, NodeError> {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(NodeError::Broker(format!(
-                    "peer '{}' timed out during {stage} (deadline {}ms)",
+                    "peer '{}' timed out during {stage} (deadline exceeded)",
                     log_safe(&self.base_url),
-                    self.call_deadline.as_millis()
                 )));
             }
             Ok(left)
         };
+        let _ = remaining("start")?;
 
         let mut nonce_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut nonce_bytes);
@@ -673,6 +706,17 @@ fn read_bounded_until_deadline(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) && Instant::now() >= deadline =>
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "overall wall-clock deadline exceeded",
+                ));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -681,11 +725,16 @@ fn read_bounded_until_deadline(
 
 fn has_explicit_port(authority: &str) -> Result<bool, NodeError> {
     if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((_host, tail)) = after_bracket.split_once(']') else {
+        let Some((host, tail)) = after_bracket.split_once(']') else {
             return Err(NodeError::Config(format!(
                 "invalid IPv6 authority '{authority}': missing closing ']'"
             )));
         };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(NodeError::Config(format!(
+                "invalid IPv6 authority '{authority}': host is not a valid IPv6 address"
+            )));
+        }
         if tail.is_empty() {
             return Ok(false);
         }
@@ -753,6 +802,23 @@ impl BrokerClient for PeerHttpBrokerClient {
         after_id: u64,
         node: Option<&str>,
     ) -> Result<RevocationFeed, NodeError> {
+        self.list_revocations_until(after_id, node, Instant::now() + self.call_deadline)
+    }
+
+    fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError> {
+        self.submit_attestation_until(attestation, Instant::now() + self.call_deadline)
+    }
+
+    fn list_grant_expiries(&self, node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+        self.list_grant_expiries_until(node, Instant::now() + self.call_deadline)
+    }
+
+    fn list_revocations_until(
+        &self,
+        after_id: u64,
+        node: Option<&str>,
+        deadline: Instant,
+    ) -> Result<RevocationFeed, NodeError> {
         let mut all = Vec::new();
         let mut cursor = after_id;
         let mut spool_cursor: Option<String> = None;
@@ -760,15 +826,22 @@ impl BrokerClient for PeerHttpBrokerClient {
         let mut drained = false;
 
         for _ in 0..MAX_REVOCATION_PAGES_PER_POLL {
+            if Instant::now() >= deadline {
+                return Err(NodeError::Broker(format!(
+                    "peer '{}' timed out during list_revocations (deadline exceeded)",
+                    log_safe(&self.base_url)
+                )));
+            }
             let req = PeerRevocationsReq {
                 after_id: cursor,
                 node: node.or(Some(&self.node)),
                 spool_cursor: spool_cursor.as_deref(),
             };
             let resp: ListRevocationsResp =
-                self.post_signed("/v1/peer/revocations", "list_revocations", req)?;
+                self.post_signed("/v1/peer/revocations", "list_revocations", req, deadline)?;
             if !resp.ok {
-                return Err(NodeError::Broker(
+                return Err(broker_policy_or_retryable_err(
+                    resp.retryable,
                     resp.error
                         .unwrap_or_else(|| "peer list_revocations failed".into()),
                 ));
@@ -803,12 +876,17 @@ impl BrokerClient for PeerHttpBrokerClient {
         })
     }
 
-    fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError> {
+    fn submit_attestation_until(
+        &self,
+        attestation: &str,
+        deadline: Instant,
+    ) -> Result<(), NodeError> {
         let req = PeerAttestationReq { attestation };
         let resp: SubmitAttestationResp =
-            self.post_signed("/v1/peer/attestation", "submit_attestation", req)?;
+            self.post_signed("/v1/peer/attestation", "submit_attestation", req, deadline)?;
         if !resp.ok {
-            return Err(NodeError::Broker(
+            return Err(broker_policy_or_retryable_err(
+                resp.retryable,
                 resp.error
                     .unwrap_or_else(|| "peer submit_attestation failed".into()),
             ));
@@ -816,12 +894,21 @@ impl BrokerClient for PeerHttpBrokerClient {
         Ok(())
     }
 
-    fn list_grant_expiries(&self, node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+    fn list_grant_expiries_until(
+        &self,
+        node: &str,
+        deadline: Instant,
+    ) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
         let req = PeerGrantExpiriesReq { node };
-        let resp: ListGrantExpiriesResp =
-            self.post_signed("/v1/peer/grant-expiries", "list_grant_expiries", req)?;
+        let resp: ListGrantExpiriesResp = self.post_signed(
+            "/v1/peer/grant-expiries",
+            "list_grant_expiries",
+            req,
+            deadline,
+        )?;
         if !resp.ok {
-            return Err(NodeError::Broker(
+            return Err(broker_policy_or_retryable_err(
+                resp.retryable,
                 resp.error
                     .unwrap_or_else(|| "peer list_grant_expiries failed".into()),
             ));
@@ -863,6 +950,7 @@ pub struct FailoverBrokerClient {
     peers: Vec<PeerHttpBrokerClient>,
     state: Mutex<FailoverState>,
     peer_budget: Duration,
+    peer_attempt_cap: Duration,
 }
 
 impl FailoverBrokerClient {
@@ -879,6 +967,7 @@ impl FailoverBrokerClient {
                 peer_health: vec![PeerHealth::default(); len],
             }),
             peer_budget: PEER_FAILOVER_BUDGET,
+            peer_attempt_cap: PEER_ATTEMPT_SHARE_CAP,
         }
     }
 
@@ -886,6 +975,14 @@ impl FailoverBrokerClient {
     #[must_use]
     pub fn with_peer_budget(mut self, budget: Duration) -> Self {
         self.peer_budget = budget.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Overrides the per-peer wall-clock attempt cap so early hung peers cannot exhaust the
+    /// shared failover budget before later healthy peers are tried.
+    #[must_use]
+    pub fn with_peer_attempt_cap(mut self, cap: Duration) -> Self {
+        self.peer_attempt_cap = cap.max(Duration::from_millis(50));
         self
     }
 
@@ -973,8 +1070,9 @@ impl FailoverBrokerClient {
     fn call_with_failover<T>(
         &self,
         op: &str,
+        overall_deadline: Instant,
         primary_fn: impl FnOnce(&UnixBrokerClient) -> Result<T, NodeError>,
-        peer_fn: impl Fn(&PeerHttpBrokerClient) -> Result<T, NodeError>,
+        peer_fn: impl Fn(&PeerHttpBrokerClient, Instant) -> Result<T, NodeError>,
     ) -> Result<T, NodeError> {
         let primary_err = match primary_fn(&self.primary) {
             Ok(val) => {
@@ -990,21 +1088,36 @@ impl FailoverBrokerClient {
             return Err(primary_err);
         }
 
-        let budget_deadline = Instant::now() + self.peer_budget;
+        let budget_deadline = overall_deadline.min(Instant::now() + self.peer_budget);
         let order = self.candidate_peer_order(Instant::now());
+        let total_peers = order.len();
         let mut peer_errs = Vec::new();
-        for idx in order {
-            if Instant::now() >= budget_deadline {
+        for (pos, idx) in order.into_iter().enumerate() {
+            let now = Instant::now();
+            let remaining = budget_deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
                 peer_errs.push("peer failover budget exceeded".to_owned());
                 break;
             }
             let peer = &self.peers[idx];
-            match peer_fn(peer) {
+            let remaining_peers = u32::try_from(total_peers - pos).unwrap_or(1).max(1);
+            let fair_share = remaining / remaining_peers;
+            let attempt_budget = if remaining_peers > 1 {
+                fair_share
+                    .min(self.peer_attempt_cap)
+                    .min(peer.call_deadline)
+            } else {
+                remaining.min(peer.call_deadline)
+            };
+            let attempt_deadline = now + attempt_budget;
+            match peer_fn(peer, attempt_deadline) {
                 Ok(val) => {
                     self.record_peer_success(idx);
                     self.record_transport(TransportMode::Peer(peer.base_url().to_owned()), op);
                     return Ok(val);
                 }
+                // Do NOT penalise or bypass deterministic peer policy refusals.
+                Err(err @ NodeError::BrokerRefused(_)) => return Err(err),
                 Err(err) => {
                     self.record_peer_failure(idx, Instant::now());
                     eprintln!(
@@ -1034,26 +1147,54 @@ impl BrokerClient for FailoverBrokerClient {
         after_id: u64,
         node: Option<&str>,
     ) -> Result<RevocationFeed, NodeError> {
-        self.call_with_failover(
-            "list_revocations",
-            |c| c.list_revocations(after_id, node),
-            |p| p.list_revocations(after_id, node),
-        )
+        self.list_revocations_until(after_id, node, Instant::now() + self.peer_budget)
     }
 
     fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError> {
-        self.call_with_failover(
-            "submit_attestation",
-            |c| c.submit_attestation(attestation),
-            |p| p.submit_attestation(attestation),
-        )
+        self.submit_attestation_until(attestation, Instant::now() + self.peer_budget)
     }
 
     fn list_grant_expiries(&self, node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+        self.list_grant_expiries_until(node, Instant::now() + self.peer_budget)
+    }
+
+    fn list_revocations_until(
+        &self,
+        after_id: u64,
+        node: Option<&str>,
+        deadline: Instant,
+    ) -> Result<RevocationFeed, NodeError> {
+        self.call_with_failover(
+            "list_revocations",
+            deadline,
+            |c| c.list_revocations(after_id, node),
+            |p, d| p.list_revocations_until(after_id, node, d),
+        )
+    }
+
+    fn submit_attestation_until(
+        &self,
+        attestation: &str,
+        deadline: Instant,
+    ) -> Result<(), NodeError> {
+        self.call_with_failover(
+            "submit_attestation",
+            deadline,
+            |c| c.submit_attestation(attestation),
+            |p, d| p.submit_attestation_until(attestation, d),
+        )
+    }
+
+    fn list_grant_expiries_until(
+        &self,
+        node: &str,
+        deadline: Instant,
+    ) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
         self.call_with_failover(
             "list_grant_expiries",
+            deadline,
             |c| c.list_grant_expiries(node),
-            |p| p.list_grant_expiries(node),
+            |p, d| p.list_grant_expiries_until(node, d),
         )
     }
 
@@ -2115,6 +2256,63 @@ pub fn run_daemon_live(cfg: &NodeConfig, strict_perms: bool) -> Result<(), NodeE
     Ok(())
 }
 
+struct DeadlineBroker<'a> {
+    inner: &'a dyn BrokerClient,
+    deadline: Instant,
+}
+
+impl BrokerClient for DeadlineBroker<'_> {
+    fn list_revocations(
+        &self,
+        after_id: u64,
+        node: Option<&str>,
+    ) -> Result<RevocationFeed, NodeError> {
+        self.inner
+            .list_revocations_until(after_id, node, self.deadline)
+    }
+
+    fn submit_attestation(&self, attestation: &str) -> Result<(), NodeError> {
+        self.inner
+            .submit_attestation_until(attestation, self.deadline)
+    }
+
+    fn list_grant_expiries(&self, node: &str) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+        self.inner.list_grant_expiries_until(node, self.deadline)
+    }
+
+    fn list_revocations_until(
+        &self,
+        after_id: u64,
+        node: Option<&str>,
+        deadline: Instant,
+    ) -> Result<RevocationFeed, NodeError> {
+        self.inner
+            .list_revocations_until(after_id, node, deadline.min(self.deadline))
+    }
+
+    fn submit_attestation_until(
+        &self,
+        attestation: &str,
+        deadline: Instant,
+    ) -> Result<(), NodeError> {
+        self.inner
+            .submit_attestation_until(attestation, deadline.min(self.deadline))
+    }
+
+    fn list_grant_expiries_until(
+        &self,
+        node: &str,
+        deadline: Instant,
+    ) -> Result<Vec<GrantExpiryRenewal>, NodeError> {
+        self.inner
+            .list_grant_expiries_until(node, deadline.min(self.deadline))
+    }
+
+    fn active_transport(&self) -> (&'static str, Option<String>) {
+        self.inner.active_transport()
+    }
+}
+
 /// Runs the periodic revocation sync and attestation loop until `shutdown` is set.
 #[allow(clippy::too_many_arguments)]
 pub fn run_daemon_loop(
@@ -2130,13 +2328,42 @@ pub fn run_daemon_loop(
     cleanup_stale_state_tmp_files(cfg);
     while !shutdown.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
-        if let Err(err) = sync_revocations_once(cfg, broker, krl_runner, session_runtime) {
+        let tick_budget = interval.min(DAEMON_TICK_DEADLINE_CAP);
+        let tick_deadline = tick_start + tick_budget;
+        // Always reserve time for attestation so revocation/expiry sync cannot starve it past
+        // the 120s attestation expiry window.
+        let attest_reserve = DAEMON_ATTEST_BUDGET.min(tick_budget / 2);
+        let sync_deadline = tick_deadline
+            .checked_sub(attest_reserve)
+            .unwrap_or(tick_start);
+
+        let rev_broker = DeadlineBroker {
+            inner: broker,
+            deadline: sync_deadline.min(tick_start + DAEMON_SYNC_REVOCATIONS_BUDGET),
+        };
+        if let Err(err) = sync_revocations_once(cfg, &rev_broker, krl_runner, session_runtime) {
             eprintln!("keywarden-node: revocation sync failed: {err}");
         }
-        if let Err(err) = sync_grant_expiries_once(cfg, broker, OffsetDateTime::now_utc()) {
+
+        let exp_broker = DeadlineBroker {
+            inner: broker,
+            deadline: sync_deadline.min(Instant::now() + DAEMON_SYNC_EXPIRIES_BUDGET),
+        };
+        if let Err(err) = sync_grant_expiries_once(cfg, &exp_broker, OffsetDateTime::now_utc()) {
             eprintln!("keywarden-node: grant expiry sync failed: {err}");
         }
-        if let Err(err) = attest_once(cfg, signing_key, prober, broker, OffsetDateTime::now_utc()) {
+
+        let attest_broker = DeadlineBroker {
+            inner: broker,
+            deadline: tick_deadline,
+        };
+        if let Err(err) = attest_once(
+            cfg,
+            signing_key,
+            prober,
+            &attest_broker,
+            OffsetDateTime::now_utc(),
+        ) {
             eprintln!("keywarden-node: attestation failed: {err}");
         }
 
