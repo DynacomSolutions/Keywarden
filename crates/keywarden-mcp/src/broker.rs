@@ -196,7 +196,7 @@ pub struct AccessRequest {
     pub session: Option<String>,
     /// Target parameters matching `kind`.
     pub target: AccessTarget,
-    /// Requested grant duration in minutes (1..=60).
+    /// Requested grant duration in minutes (1..=60 for non-db-read; >= 1 for db-read).
     pub minutes: u32,
     /// Human-readable reason shown to the owner on the approval card.
     pub reason: String,
@@ -220,7 +220,12 @@ pub struct AccessRequest {
 impl AccessRequest {
     /// Validates target fields, duration bounds and reason.
     pub fn validate(&self) -> Result<(), BrokerError> {
-        if self.minutes == 0 || self.minutes > DEFAULT_MAX_GRANT_MINUTES {
+        if self.minutes == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "minutes must be at least 1".to_owned(),
+            ));
+        }
+        if self.kind != AccessKind::DbRead && self.minutes > DEFAULT_MAX_GRANT_MINUTES {
             return Err(BrokerError::InvalidRequest(format!(
                 "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
             )));
@@ -1650,10 +1655,20 @@ impl InMemoryBrokerClient {
 
         let issued_at = format_utc_rfc3339(state.now)
             .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
-        let duration_secs = i64::from(params.minutes) * 60;
-        let expires_dt = state.now + TimeDuration::seconds(duration_secs);
-        let expires_at = format_utc_rfc3339(expires_dt)
-            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+        let duration_secs = i64::from(params.minutes).checked_mul(60).ok_or_else(|| {
+            BrokerError::InvalidRequest("minutes overflows grant expiry timestamp".to_owned())
+        })?;
+        let expires_dt = state
+            .now
+            .checked_add(TimeDuration::seconds(duration_secs))
+            .ok_or_else(|| {
+                BrokerError::InvalidRequest("minutes overflows grant expiry timestamp".to_owned())
+            })?;
+        let expires_at = format_utc_rfc3339(expires_dt).map_err(|_| {
+            BrokerError::InvalidRequest(
+                "minutes overflows RFC 3339 grant expiry timestamp".to_owned(),
+            )
+        })?;
         let remaining_seconds = u64::from(params.minutes) * 60;
 
         let grant = ActiveGrant {
@@ -1755,7 +1770,11 @@ impl BrokerClient for InMemoryBrokerClient {
             session,
             target: req.target.clone(),
             requested_minutes: req.minutes,
-            duration_cap_minutes: req.minutes.min(DEFAULT_MAX_GRANT_MINUTES),
+            duration_cap_minutes: if req.kind == AccessKind::DbRead {
+                req.minutes
+            } else {
+                req.minutes.min(DEFAULT_MAX_GRANT_MINUTES)
+            },
             reason: req.reason.clone(),
             risk_summary: req.kind.default_risk_summary().to_owned(),
             status: ApprovalStatus::Pending,
@@ -1895,10 +1914,23 @@ impl BrokerClient for InMemoryBrokerClient {
             &req.target_threads,
         )?;
 
-        let minutes = req
+        let raw_minutes = req
             .minutes
-            .unwrap_or(guard.pending[pos].duration_cap_minutes)
-            .min(DEFAULT_MAX_GRANT_MINUTES);
+            .unwrap_or(guard.pending[pos].duration_cap_minutes);
+        if raw_minutes == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "minutes must be at least 1".to_owned(),
+            ));
+        }
+        let minutes = if guard.pending[pos].kind == AccessKind::DbRead {
+            raw_minutes
+        } else if raw_minutes > DEFAULT_MAX_GRANT_MINUTES {
+            return Err(BrokerError::InvalidRequest(format!(
+                "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
+            )));
+        } else {
+            raw_minutes
+        };
         guard.pending[pos].duration_cap_minutes = minutes;
         guard.pending[pos].status = ApprovalStatus::Approved;
         guard.pending[pos].approver = Some(req.approver.clone());
@@ -2421,10 +2453,10 @@ fn validate_approve_request_fields(req: &ApprovePendingRequest) -> Result<(), Br
         ));
     }
     if let Some(minutes) = req.minutes {
-        if minutes == 0 || minutes > DEFAULT_MAX_GRANT_MINUTES {
-            return Err(BrokerError::InvalidRequest(format!(
-                "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
-            )));
+        if minutes == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "minutes must be at least 1".to_owned(),
+            ));
         }
     }
     Ok(())

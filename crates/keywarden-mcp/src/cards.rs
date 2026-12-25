@@ -59,7 +59,8 @@ pub struct ApprovalCard {
     pub target: AccessTarget,
     pub requested_minutes: u32,
     pub duration_cap_minutes: u32,
-    pub max_duration_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_minutes: Option<u32>,
     pub reason: String,
     pub risk_summary: String,
     #[serde(default)]
@@ -243,7 +244,11 @@ impl ApprovalCard {
             target: pending.target.clone(),
             requested_minutes: pending.requested_minutes,
             duration_cap_minutes: pending.duration_cap_minutes,
-            max_duration_minutes: DEFAULT_MAX_GRANT_MINUTES,
+            max_duration_minutes: if pending.kind == AccessKind::DbRead {
+                None
+            } else {
+                Some(DEFAULT_MAX_GRANT_MINUTES)
+            },
             reason: pending.reason.clone(),
             risk_summary: pending.risk_summary.clone(),
             grant_scope: pending.grant_scope,
@@ -284,11 +289,22 @@ impl ApprovalCard {
                 self.target_threads.join(", ")
             );
         }
-        let _ = writeln!(
-            out,
-            "- **Duration cap**: {} min (requested {} min, max {} min)",
-            self.duration_cap_minutes, self.requested_minutes, self.max_duration_minutes
-        );
+        match self.max_duration_minutes {
+            Some(max) => {
+                let _ = writeln!(
+                    out,
+                    "- **Duration cap**: {} min (requested {} min, max {} min)",
+                    self.duration_cap_minutes, self.requested_minutes, max
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "- **Duration cap**: {} min (requested {} min, no upper limit)",
+                    self.duration_cap_minutes, self.requested_minutes
+                );
+            }
+        }
         let _ = writeln!(out, "- **Reason**: {}", self.reason);
         let _ = writeln!(out, "- **Risk**: {}", self.risk_summary);
         if let Some(ref approver) = self.approver {

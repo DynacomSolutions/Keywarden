@@ -1024,8 +1024,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "minutes": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": DEFAULT_MAX_GRANT_MINUTES,
-                        "description": "Requested grant duration in minutes."
+                        "description": "Requested grant duration in minutes. db-read accepts any positive duration; other kinds are capped at 60 minutes."
                     },
                     "reason": {
                         "type": "string",

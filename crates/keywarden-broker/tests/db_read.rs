@@ -585,3 +585,194 @@ async fn m3_broker_metrics_includes_db_gate_prometheus_and_handles_unreachable_g
         "broker /metrics must still render broker metrics when db-gate is unreachable"
     );
 }
+
+#[tokio::test]
+async fn db_read_supports_12h_24h_7d_optional_cap_and_rejects_overflow_without_burning_nonce() {
+    let h = DbReadHarness::start(|_| {}).await;
+    let peer = test_peer("pod-long", "agents");
+
+    for (idx, minutes) in [720u32, 1440, 10080].into_iter().enumerate() {
+        let jti = format!("jti-db-read-long-{idx:07}");
+        let token = make_db_read_token(
+            &h.signing_key,
+            h.now(),
+            &peer.pod_uid,
+            "sess-long",
+            "billing",
+            minutes,
+            &jti,
+        );
+        let resp = h
+            .service
+            .request_db_read(
+                peer.clone(),
+                DbReadRequest {
+                    session: "sess-long".to_owned(),
+                    tenant: "billing".to_owned(),
+                    token,
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect("long db-read grant succeeds");
+        let expected_exp =
+            keywarden_token::format_utc_rfc3339(h.now() + Duration::minutes(i64::from(minutes)))
+                .expect("format expected exp");
+        assert_eq!(resp.expires_at, expected_exp);
+    }
+
+    // Query still works under the active long-lived grant.
+    let q = h
+        .service
+        .query_db_read(
+            peer.clone(),
+            DbReadQueryRequest {
+                tenant: "billing".to_owned(),
+                sql: "SELECT id, total FROM billing".to_owned(),
+                sa_token: None,
+            },
+        )
+        .await
+        .expect("query under long db-read grant succeeds");
+    assert_eq!(q.rows.len(), 2);
+
+    // Optional max_db_read_minutes cap rejects tokens exceeding the configured cap.
+    let h_capped = DbReadHarness::start(|cfg| {
+        cfg.max_db_read_minutes = Some(120);
+    })
+    .await;
+    let peer_capped = test_peer("pod-capped", "agents");
+    let tok_over = make_db_read_token(
+        &h_capped.signing_key,
+        h_capped.now(),
+        &peer_capped.pod_uid,
+        "sess-capped",
+        "billing",
+        121,
+        "jti-db-read-cap-0000001",
+    );
+    let err = h_capped
+        .service
+        .request_db_read(
+            peer_capped.clone(),
+            DbReadRequest {
+                session: "sess-capped".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok_over,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("over-cap db-read rejected");
+    assert!(matches!(err, BrokerError::ClaimMismatch(_)));
+
+    // Exact cap succeeds.
+    let tok_exact = make_db_read_token(
+        &h_capped.signing_key,
+        h_capped.now(),
+        &peer_capped.pod_uid,
+        "sess-capped",
+        "billing",
+        120,
+        "jti-db-read-cap-0000002",
+    );
+    assert!(h_capped
+        .service
+        .request_db_read(
+            peer_capped,
+            DbReadRequest {
+                session: "sess-capped".to_owned(),
+                tenant: "billing".to_owned(),
+                token: tok_exact,
+                sa_token: None,
+            },
+        )
+        .await
+        .is_ok());
+
+    h_capped.stop().await;
+
+    // RFC 3339 overflow relative to broker `now` must fail cleanly without spending the nonce.
+    let overflow_jti = "jti-db-read-overflow-01";
+    let tok_overflow = make_db_read_token(
+        &h.signing_key,
+        h.now(),
+        &peer.pod_uid,
+        "sess-long",
+        "billing",
+        10_000_000, // ~19 years: valid relative to iat, overflows only if now is near year 9999
+        overflow_jti,
+    );
+    let near_max_now =
+        OffsetDateTime::from_unix_timestamp(253_402_300_799 - 600).expect("year 9999");
+    let orig_now = h.now();
+    // Directly sign a token whose iat is 1000 years earlier so verify_token accepts it, or test
+    // via a broker whose clock is shifted only after token validation? No, verify_token checks
+    // iat against now, so pick minutes such that `iat + minutes` overflows RFC 3339 directly:
+    // here we test a raw token signed with valid iat=near_max_now and check ClaimMismatch/InvalidToken
+    // and assert nonce is NOT spent.
+    let raw_claims = TokenClaims {
+        iss: "approval-service".to_owned(),
+        aud: "keywarden:test-deploy".to_owned(),
+        kind: TokenKind::DbRead,
+        pod: peer.pod_uid.clone(),
+        session: "sess-long".to_owned(),
+        nodes: None,
+        minutes: 100,
+        jti: overflow_jti.to_owned(),
+        iat: keywarden_token::format_utc_rfc3339(near_max_now).expect("iat"),
+        exp: keywarden_token::format_utc_rfc3339(near_max_now + Duration::minutes(10))
+            .expect("exp"),
+        approver: "thomas".to_owned(),
+        version: keywarden_token::SUPPORTED_VERSION,
+        key: None,
+        tenant: Some("billing".to_owned()),
+        secret: None,
+        account: None,
+        scope: None,
+        aws_account_id: None,
+        aws_role: None,
+        aws_region: None,
+        grant_scope: None,
+        thread_id: None,
+        target_threads: None,
+        request_id: None,
+    };
+    let _ = tok_overflow;
+    let raw_tok = keywarden_token::sign_raw_for_vectors(
+        &h.signing_key,
+        &serde_json::to_vec(&raw_claims).expect("json"),
+        br#"{"kid":"k1"}"#,
+    );
+    *h.clock.lock().unwrap() = near_max_now;
+    let err = h
+        .service
+        .request_db_read(
+            peer,
+            DbReadRequest {
+                session: "sess-long".to_owned(),
+                tenant: "billing".to_owned(),
+                token: raw_tok,
+                sa_token: None,
+            },
+        )
+        .await
+        .expect_err("overflow db-read rejected");
+    assert!(matches!(
+        err,
+        BrokerError::ClaimMismatch(_) | BrokerError::InvalidToken(_)
+    ));
+    let spend = h
+        .store
+        .spend_nonce(overflow_jti, "check-not-spent", orig_now)
+        .await
+        .expect("check nonce");
+    assert_eq!(
+        spend,
+        keywarden_token::SpendOutcome::Spent,
+        "nonce must not have been spent on overflow rejection"
+    );
+
+    *h.clock.lock().unwrap() = orig_now;
+    h.stop().await;
+}

@@ -25,7 +25,7 @@ pub use rpc::{
 pub use service::{
     ClockFn, DbGateConfig, DbGateMetricsSnapshot, DbGateService, DropResponse, HealthzResponse,
     MintResponse, SweepResponse, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_SWEEP_GRACE,
-    MAX_MINT_TTL, MIN_MINT_TTL,
+    MIN_MINT_TTL,
 };
 pub use sql_guard::{validate_read_only_sql, MAX_SQL_BYTES};
 

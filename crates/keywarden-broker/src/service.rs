@@ -281,6 +281,8 @@ pub struct BrokerConfig {
     pub issuer_keys: TrustedKeyRing,
     pub node_keys: NodeKeyRing,
     pub max_grant_minutes: u32,
+    /// Optional maximum duration in minutes for `db-read` grants (`None` means unbounded).
+    pub max_db_read_minutes: Option<u32>,
     pub max_window_minutes: u32,
     pub token_clock_skew_seconds: i64,
     pub attestation_max_age_seconds: i64,
@@ -337,6 +339,7 @@ impl fmt::Debug for BrokerConfig {
         f.debug_struct("BrokerConfig")
             .field("deployment_id", &self.deployment_id)
             .field("max_grant_minutes", &self.max_grant_minutes)
+            .field("max_db_read_minutes", &self.max_db_read_minutes)
             .field("max_window_minutes", &self.max_window_minutes)
             .field("has_sa_verifier", &self.sa_verifier.is_some())
             .field("has_self_pod_uid", &self.self_pod_uid.is_some())
@@ -374,6 +377,7 @@ impl BrokerConfig {
             issuer_keys,
             node_keys,
             max_grant_minutes: DEFAULT_MAX_GRANT_MINUTES,
+            max_db_read_minutes: None,
             max_window_minutes: DEFAULT_MAX_WINDOW_MINUTES,
             token_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECONDS,
             attestation_max_age_seconds: DEFAULT_ATTESTATION_MAX_AGE_SECONDS,
@@ -3253,13 +3257,37 @@ impl BrokerService {
                 "token tenant does not match request tenant".to_owned(),
             ));
         }
-        if claims.minutes == 0 || claims.minutes > self.cfg.max_grant_minutes {
+        if claims.minutes == 0 {
             self.metrics
                 .record_approval_token(&claims.iss, "invalid_minutes");
-            return Err(BrokerError::ClaimMismatch(format!(
-                "token minutes must be between 1 and {}",
-                self.cfg.max_grant_minutes
-            )));
+            return Err(BrokerError::ClaimMismatch(
+                "token minutes must be at least 1".to_owned(),
+            ));
+        }
+        if let Some(max_minutes) = self.cfg.max_db_read_minutes {
+            if claims.minutes > max_minutes {
+                self.metrics
+                    .record_approval_token(&claims.iss, "invalid_minutes");
+                return Err(BrokerError::ClaimMismatch(format!(
+                    "token minutes must be between 1 and {max_minutes}"
+                )));
+            }
+        }
+        let expires_at = now
+            .checked_add(Duration::minutes(i64::from(claims.minutes)))
+            .ok_or_else(|| {
+                self.metrics
+                    .record_approval_token(&claims.iss, "invalid_minutes");
+                BrokerError::ClaimMismatch(
+                    "token minutes overflows grant expiry timestamp".to_owned(),
+                )
+            })?;
+        if keywarden_token::format_utc_rfc3339(expires_at).is_err() {
+            self.metrics
+                .record_approval_token(&claims.iss, "invalid_minutes");
+            return Err(BrokerError::ClaimMismatch(
+                "token minutes overflows RFC 3339 grant expiry timestamp".to_owned(),
+            ));
         }
         let scoped_meta = self.verify_token_thread_scope(peer, claims).await?;
 
@@ -3286,7 +3314,6 @@ impl BrokerService {
         }
 
         let pod_hash = derive_pod_hash(&peer.pod_uid);
-        let expires_at = now + Duration::minutes(i64::from(claims.minutes));
         let mint = db_gate.mint(&pod_hash, &req.tenant, expires_at).await?;
 
         let mut metadata = json!({

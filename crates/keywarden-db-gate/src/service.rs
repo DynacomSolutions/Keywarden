@@ -19,8 +19,6 @@ use crate::sql_guard::validate_read_only_sql;
 
 /// Minimum allowed TTL for `mint` requests (1 second).
 pub const MIN_MINT_TTL: Duration = Duration::seconds(1);
-/// Maximum allowed TTL for `mint` requests (61 minutes).
-pub const MAX_MINT_TTL: Duration = Duration::minutes(61);
 /// Default maximum rows returned per query.
 pub const DEFAULT_MAX_ROWS: usize = 1000;
 /// Default maximum serialised row bytes returned per query (1 MiB).
@@ -42,6 +40,8 @@ pub struct DbGateConfig {
     pub max_bytes: usize,
     /// Grace duration after `VALID UNTIL` before `sweep` drops a role (default 5 minutes).
     pub sweep_grace: Duration,
+    /// Optional maximum TTL for `mint` requests (`None` means unbounded).
+    pub max_mint_ttl: Option<Duration>,
 }
 
 impl DbGateConfig {
@@ -53,6 +53,7 @@ impl DbGateConfig {
             max_rows: DEFAULT_MAX_ROWS,
             max_bytes: DEFAULT_MAX_BYTES,
             sweep_grace: DEFAULT_SWEEP_GRACE,
+            max_mint_ttl: None,
         }
     }
 }
@@ -167,6 +168,13 @@ impl DbGateService {
                 "sweep_grace must not be negative".to_owned(),
             ));
         }
+        if let Some(max_ttl) = config.max_mint_ttl {
+            if max_ttl < MIN_MINT_TTL {
+                return Err(DbGateError::Config(
+                    "max_mint_ttl must be at least 1 second".to_owned(),
+                ));
+            }
+        }
         Ok(Self {
             config,
             gate_key,
@@ -221,11 +229,24 @@ impl DbGateService {
 
         let now = (self.clock)();
         let ttl = not_after - now;
-        if ttl < MIN_MINT_TTL || ttl > MAX_MINT_TTL {
+        if ttl < MIN_MINT_TTL {
             return Err(DbGateError::InvalidRequest(
-                "not_after must be between 1 second and 61 minutes from now".to_owned(),
+                "not_after must be at least 1 second from now".to_owned(),
             ));
         }
+        if let Some(max_ttl) = self.config.max_mint_ttl {
+            if ttl > max_ttl {
+                return Err(DbGateError::InvalidRequest(format!(
+                    "not_after exceeds maximum allowed TTL of {} seconds",
+                    max_ttl.whole_seconds()
+                )));
+            }
+        }
+        keywarden_token::format_utc_rfc3339(not_after).map_err(|_| {
+            DbGateError::InvalidRequest(
+                "not_after is not a valid RFC 3339 UTC timestamp".to_owned(),
+            )
+        })?;
 
         let role = role_name(pod_hash, tenant)?;
         let group = group_name(tenant)?;
