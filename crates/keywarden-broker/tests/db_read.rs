@@ -2299,6 +2299,576 @@ mod rereview_races {
             "first={first:?} later={later:?}"
         );
     }
+
+    async fn r4_q(svc: &BrokerService, p: &PeerIdentity) -> Result<(), String> {
+        svc.query_db_read(p.clone(), sql())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// M1: Renewal is between gate mint and insert_grant while an owner revoke reconciles.
+    async fn r4_inflight(own_b: bool) -> (Result<(), String>, Result<(), String>) {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r4");
+        let p = test_peer("pod-b", "agents");
+        if own_b {
+            svc.request_db_read(
+                p.clone(),
+                rqm(&h, "pod-b", 300, "jti-r4-b-0000000000000001"),
+            )
+            .await
+            .unwrap();
+        }
+        let g6 = svc
+            .request_db_read(
+                p.clone(),
+                rqm(&h, "pod-b", 360, "jti-r4-b-0000000000000002"),
+            )
+            .await
+            .unwrap();
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s2, p2, r2) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 600, "jti-r4-b-0000000000000003"),
+        );
+        let renew = tokio::spawn(async move { s2.request_db_read(p2, r2).await });
+        gate.reached.notified().await;
+        svc.owner_revoke(OwnerRevokeRequest {
+            actor: "o".to_owned(),
+            grant_id: Some(g6.grant_id),
+            pod: None,
+            thread_id: None,
+            include_descendants: false,
+            reason: None,
+        })
+        .await
+        .unwrap();
+        gate.go.notify_one();
+        renew.await.unwrap().unwrap();
+        let first = r4_q(&svc, &p).await;
+        for _ in 0..3 {
+            svc.sweep_stale_db_roles().await.unwrap();
+        }
+        let later = r4_q(&svc, &p).await;
+        h.stop().await;
+        (first, later)
+    }
+
+    #[tokio::test]
+    async fn m1_revoke_during_inflight_renewal_other_active() {
+        let r = r4_inflight(true).await;
+        assert!(r.0.is_ok() && r.1.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn m1_revoke_during_inflight_renewal_none_active() {
+        let r = r4_inflight(false).await;
+        assert!(r.0.is_ok() && r.1.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn m1_two_concurrent_renewals_10h_and_1h() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r4c");
+        let p = test_peer("pod-b", "agents");
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s2, p2, r2) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 600, "jti-r4-c-0000000000000001"),
+        );
+        let renew = tokio::spawn(async move { s2.request_db_read(p2, r2).await });
+        gate.reached.notified().await;
+        svc.request_db_read(p.clone(), rqm(&h, "pod-b", 60, "jti-r4-c-0000000000000002"))
+            .await
+            .unwrap();
+        gate.go.notify_one();
+        renew.await.unwrap().unwrap();
+        let first = r4_q(&svc, &p).await;
+        for _ in 0..3 {
+            svc.sweep_stale_db_roles().await.unwrap();
+        }
+        let later = r4_q(&svc, &p).await;
+        h.stop().await;
+        assert!(
+            first.is_ok() && later.is_ok(),
+            "first={first:?} later={later:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn l3_list_active_db_read_grants_for_target_filters_correctly() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let now = h.now();
+
+        let make_grant = |id: &str,
+                          kind: GrantKind,
+                          pod: &str,
+                          tenant: &str,
+                          state: GrantState,
+                          exp_mins: i64,
+                          metadata: serde_json::Value| {
+            keywarden_broker::GrantRecord {
+                id: id.to_owned(),
+                kind,
+                pod: pod.to_owned(),
+                session: "s".to_owned(),
+                principal: None,
+                key_fingerprint: None,
+                nodes: vec![tenant.to_owned()],
+                first_grant_at: now,
+                expires_at: now + Duration::minutes(exp_mins),
+                state,
+                approver: "owner".to_owned(),
+                issuer: "approval-service".to_owned(),
+                serials: Vec::new(),
+                metadata,
+                created_at: now,
+                updated_at: now,
+            }
+        };
+
+        h.store
+            .insert_grant(&make_grant(
+                "g-own",
+                GrantKind::DbRead,
+                "pod-target",
+                "billing",
+                GrantState::Active,
+                60,
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        h.store
+            .insert_grant(&make_grant(
+                "g-child-obj",
+                GrantKind::DbRead,
+                "pod-parent-1",
+                "billing",
+                GrantState::Active,
+                90,
+                json!({ "child_pods": [{ "pod": "pod-target" }] }),
+            ))
+            .await
+            .unwrap();
+        h.store
+            .insert_grant(&make_grant(
+                "g-child-str",
+                GrantKind::DbRead,
+                "pod-parent-2",
+                "billing",
+                GrantState::Active,
+                120,
+                json!({ "child_pods": ["pod-target"] }),
+            ))
+            .await
+            .unwrap();
+        // Should be excluded: wrong tenant, wrong pod, wrong kind, expired, revoked.
+        h.store
+            .insert_grant(&make_grant(
+                "g-wrong-tenant",
+                GrantKind::DbRead,
+                "pod-target",
+                "analytics",
+                GrantState::Active,
+                60,
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        h.store
+            .insert_grant(&make_grant(
+                "g-wrong-pod",
+                GrantKind::DbRead,
+                "pod-other",
+                "billing",
+                GrantState::Active,
+                60,
+                json!({ "child_pods": [{ "pod": "pod-someone-else" }] }),
+            ))
+            .await
+            .unwrap();
+        h.store
+            .insert_grant(&make_grant(
+                "g-wrong-kind",
+                GrantKind::Ssh,
+                "pod-target",
+                "billing",
+                GrantState::Active,
+                60,
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        h.store
+            .insert_grant(&make_grant(
+                "g-expired",
+                GrantKind::DbRead,
+                "pod-target",
+                "billing",
+                GrantState::Active,
+                -5,
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        h.store
+            .insert_grant(&make_grant(
+                "g-revoked",
+                GrantKind::DbRead,
+                "pod-target",
+                "billing",
+                GrantState::Revoked,
+                60,
+                json!({}),
+            ))
+            .await
+            .unwrap();
+
+        let matched = h
+            .store
+            .list_active_db_read_grants_for_target("pod-target", "billing", now)
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = matched.iter().map(|g| g.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["g-child-obj", "g-child-str", "g-own"]);
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn l4_repeat_delegated_request_store_error_keeps_working_role() {
+        use keywarden_broker::{
+            GrantChange, GrantWrite, StaticThreadLineageResolver, ThreadLineage,
+        };
+        use keywarden_token::GrantScope;
+
+        #[derive(Debug)]
+        struct FailSecondUpdateStore {
+            inner: Arc<InMemoryStore>,
+            fail_next_update: AtomicBool,
+            update_count: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Store for FailSecondUpdateStore {
+            async fn ping(&self) -> Result<(), BrokerError> {
+                self.inner.ping().await
+            }
+            async fn spend_nonce(
+                &self,
+                jti: &str,
+                grant_id: &str,
+                at: OffsetDateTime,
+            ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+                self.inner.spend_nonce(jti, grant_id, at).await
+            }
+            async fn spend_shadow_nonce(
+                &self,
+                jti: &str,
+                grant_id: &str,
+                at: OffsetDateTime,
+            ) -> Result<keywarden_token::SpendOutcome, BrokerError> {
+                self.inner.spend_shadow_nonce(jti, grant_id, at).await
+            }
+            async fn cancel_nonce(
+                &self,
+                jti: &str,
+                reason: &str,
+                at: OffsetDateTime,
+            ) -> Result<(), BrokerError> {
+                self.inner.cancel_nonce(jti, reason, at).await
+            }
+            async fn insert_grant(
+                &self,
+                grant: &keywarden_broker::GrantRecord,
+            ) -> Result<(), BrokerError> {
+                self.inner.insert_grant(grant).await
+            }
+            async fn update_grant(
+                &self,
+                grant: &keywarden_broker::GrantRecord,
+            ) -> Result<(), BrokerError> {
+                self.inner.update_grant(grant).await
+            }
+            async fn write_grant_change(&self, change: &GrantChange) -> Result<(), BrokerError> {
+                if change.write == GrantWrite::Update {
+                    let n = self.update_count.fetch_add(1, Ordering::SeqCst);
+                    // On the repeat delegated request: first update is the pre-mint active check,
+                    // second update is the post-mint record_child_pod update. Fail the second one.
+                    if n == 1 && self.fail_next_update.swap(false, Ordering::SeqCst) {
+                        return Err(BrokerError::StoreUnavailable(
+                            "injected transient update failure".to_owned(),
+                        ));
+                    }
+                }
+                self.inner.write_grant_change(change).await
+            }
+            async fn get_active_grant(
+                &self,
+                pod: &str,
+                session: &str,
+                kind: GrantKind,
+                now: OffsetDateTime,
+            ) -> Result<Option<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner.get_active_grant(pod, session, kind, now).await
+            }
+            async fn get_grant(
+                &self,
+                grant_id: &str,
+            ) -> Result<Option<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner.get_grant(grant_id).await
+            }
+            async fn list_active_grants_for_pod(
+                &self,
+                pod: &str,
+                now: OffsetDateTime,
+            ) -> Result<Vec<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner.list_active_grants_for_pod(pod, now).await
+            }
+            async fn list_active_grants(
+                &self,
+                now: OffsetDateTime,
+            ) -> Result<Vec<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner.list_active_grants(now).await
+            }
+            async fn list_active_scoped_grants(
+                &self,
+                kind: GrantKind,
+                now: OffsetDateTime,
+            ) -> Result<Vec<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner.list_active_scoped_grants(kind, now).await
+            }
+            async fn list_active_db_read_grants_for_target(
+                &self,
+                pod: &str,
+                tenant: &str,
+                now: OffsetDateTime,
+            ) -> Result<Vec<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner
+                    .list_active_db_read_grants_for_target(pod, tenant, now)
+                    .await
+            }
+            async fn count_active_grants_by_kind(
+                &self,
+                now: OffsetDateTime,
+            ) -> Result<Vec<(GrantKind, u64)>, BrokerError> {
+                self.inner.count_active_grants_by_kind(now).await
+            }
+            async fn mark_grants_revoked(
+                &self,
+                pod: &str,
+                session: Option<&str>,
+                at: OffsetDateTime,
+            ) -> Result<Vec<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner.mark_grants_revoked(pod, session, at).await
+            }
+            async fn append_grant_event(
+                &self,
+                event: &keywarden_broker::NewGrantEvent,
+            ) -> Result<keywarden_broker::GrantEvent, BrokerError> {
+                self.inner.append_grant_event(event).await
+            }
+            async fn list_grant_events(
+                &self,
+                grant_id: &str,
+            ) -> Result<Vec<keywarden_broker::GrantEvent>, BrokerError> {
+                self.inner.list_grant_events(grant_id).await
+            }
+            async fn record_revocation(
+                &self,
+                rev: &keywarden_broker::NewRevocation,
+            ) -> Result<keywarden_broker::RevocationRecord, BrokerError> {
+                self.inner.record_revocation(rev).await
+            }
+            async fn list_revocations_after(
+                &self,
+                last_id: i64,
+            ) -> Result<Vec<keywarden_broker::RevocationRecord>, BrokerError> {
+                self.inner.list_revocations_after(last_id).await
+            }
+            async fn upsert_node_attestation(
+                &self,
+                attest: &keywarden_broker::NodeAttestationRecord,
+            ) -> Result<(), BrokerError> {
+                self.inner.upsert_node_attestation(attest).await
+            }
+            async fn get_node_attestation(
+                &self,
+                node: &str,
+            ) -> Result<Option<keywarden_broker::NodeAttestationRecord>, BrokerError> {
+                self.inner.get_node_attestation(node).await
+            }
+            async fn revoke_grant(
+                &self,
+                grant_id: &str,
+                pod: &str,
+                at: OffsetDateTime,
+                reason: &str,
+                event: Option<&keywarden_broker::NewGrantEvent>,
+                audit: Option<&keywarden_broker::NewAuditRecord>,
+            ) -> Result<Option<keywarden_broker::GrantRecord>, BrokerError> {
+                self.inner
+                    .revoke_grant(grant_id, pod, at, reason, event, audit)
+                    .await
+            }
+            async fn list_node_attestations(
+                &self,
+            ) -> Result<Vec<keywarden_broker::NodeAttestationRecord>, BrokerError> {
+                self.inner.list_node_attestations().await
+            }
+            async fn append_audit(
+                &self,
+                audit: &keywarden_broker::NewAuditRecord,
+            ) -> Result<keywarden_broker::AuditRecord, BrokerError> {
+                self.inner.append_audit(audit).await
+            }
+            async fn list_audits(&self) -> Result<Vec<keywarden_broker::AuditRecord>, BrokerError> {
+                self.inner.list_audits().await
+            }
+        }
+
+        let parent_pod = "pod-l4-parent";
+        let child_pod = "pod-l4-child";
+        let lineage = Arc::new(
+            StaticThreadLineageResolver::new()
+                .with_pod(
+                    parent_pod,
+                    ThreadLineage {
+                        thread_id: "t-l4-root".to_owned(),
+                        parent_thread_id: None,
+                        root_thread_id: Some("t-l4-root".to_owned()),
+                        ancestor_thread_ids: Vec::new(),
+                    },
+                )
+                .with_pod(
+                    child_pod,
+                    ThreadLineage {
+                        thread_id: "t-l4-child".to_owned(),
+                        parent_thread_id: Some("t-l4-root".to_owned()),
+                        root_thread_id: Some("t-l4-root".to_owned()),
+                        ancestor_thread_ids: vec!["t-l4-root".to_owned()],
+                    },
+                ),
+        );
+
+        let h = DbReadHarness::start(|_| {}).await;
+        let wrapped_store = Arc::new(FailSecondUpdateStore {
+            inner: Arc::clone(&h.store),
+            fail_next_update: AtomicBool::new(false),
+            update_count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut issuer_keys = TrustedKeyRing::new();
+        issuer_keys
+            .insert(
+                TrustedKey::from_bytes(
+                    "k1",
+                    "approval-service",
+                    h.signing_key.verifying_key().to_bytes(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut cfg = BrokerConfig::new("test-deploy", issuer_keys, NodeKeyRing::new());
+        cfg.db_gate = Some(Arc::new(DbGateClient::new(
+            &h.db_gate_socket,
+            current_uid(),
+        )));
+        cfg.lineage_resolver = Some(lineage);
+        let clock = Arc::clone(&h.clock);
+        let svc = BrokerService::with_clock(
+            cfg,
+            Arc::clone(&wrapped_store) as Arc<dyn Store>,
+            SignerClient::new(h._dir.path().join("x.sock"), 0),
+            RevokeSpool::open(h._dir.path().join("sp-l4")).unwrap(),
+            Arc::new(move || *clock.lock().unwrap_or_else(|e| e.into_inner())),
+        )
+        .unwrap();
+
+        let scoped_claims = TokenClaims {
+            request_id: None,
+            iss: "approval-service".to_owned(),
+            aud: "keywarden:test-deploy".to_owned(),
+            kind: TokenKind::DbRead,
+            pod: parent_pod.to_owned(),
+            session: "s".to_owned(),
+            nodes: None,
+            minutes: 60,
+            jti: "jti-l4-parent-0000000001".to_owned(),
+            iat: format_utc_rfc3339(h.now()).unwrap(),
+            exp: format_utc_rfc3339(h.now() + Duration::seconds(TOKEN_LIFETIME_SECONDS)).unwrap(),
+            approver: "owner".to_owned(),
+            version: SUPPORTED_VERSION,
+            key: None,
+            tenant: Some("billing".to_owned()),
+            secret: None,
+            account: None,
+            scope: None,
+            aws_account_id: None,
+            aws_role: None,
+            aws_region: None,
+            grant_scope: Some(GrantScope::ThreadAndChildren),
+            thread_id: Some("t-l4-root".to_owned()),
+            target_threads: None,
+        };
+        let parent_tok = sign_token(&h.signing_key, "k1", &scoped_claims).unwrap();
+        svc.request_db_read(
+            test_peer(parent_pod, "agents"),
+            DbReadRequest {
+                session: "s".to_owned(),
+                tenant: "billing".to_owned(),
+                token: parent_tok,
+                sa_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // First delegated request succeeds and records child_pod on the parent grant.
+        let child_peer = test_peer(child_pod, "agents");
+        svc.request_db_read(
+            child_peer.clone(),
+            DbReadRequest {
+                session: "s".to_owned(),
+                tenant: "billing".to_owned(),
+                token: String::new(),
+                sa_token: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r4_q(&svc, &child_peer).await.is_ok());
+
+        // Repeat delegated request fails transiently on the post-mint update.
+        wrapped_store.update_count.store(0, Ordering::SeqCst);
+        wrapped_store.fail_next_update.store(true, Ordering::SeqCst);
+        let err = svc
+            .request_db_read(
+                child_peer.clone(),
+                DbReadRequest {
+                    session: "s".to_owned(),
+                    tenant: "billing".to_owned(),
+                    token: String::new(),
+                    sa_token: None,
+                },
+            )
+            .await
+            .expect_err("injected transient store failure");
+        assert!(matches!(err, BrokerError::StoreUnavailable(_)));
+
+        // Because child_pod was already recorded on the parent grant, rollback must NOT drop
+        // the working role.
+        assert!(
+            r4_q(&svc, &child_peer).await.is_ok(),
+            "working delegated role must remain usable after transient error on repeat request"
+        );
+        h.stop().await;
+    }
 }
 
 mod probe {

@@ -50,6 +50,9 @@ pub const DEFAULT_MINT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(35);
 /// Default PostgreSQL `statement_timeout` inside read-only transactions.
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default PostgreSQL `lock_timeout` inside minter transactions before acquiring per-role
+/// advisory locks, so one stuck lock fails fast without stalling unrelated roles.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Default PostgreSQL port when `ro_addr` omits a port.
 const DEFAULT_PG_PORT: u16 = 5432;
 
@@ -71,6 +74,11 @@ pub struct PgDbConfig {
     /// Primary PostgreSQL DSN used by the minter role for `mint`, `list_roles`, `drop_role`, and `ping`.
     pub minter_dsn: String,
     /// Read-only PostgreSQL endpoint (`host:port` or `host`) used for agent queries.
+    ///
+    /// **Important:** Point `ro_addr` at a read-only replica or a separate database/cluster from
+    /// `minter_dsn`. If `ro_addr` shares the same PostgreSQL server and database as the minter,
+    /// an agent query calling `SELECT pg_advisory_lock(<key>), pg_sleep(...)` shares the advisory
+    /// lock namespace and can block conditional drops and mints on its own role.
     pub ro_addr: String,
     /// TLS verification mode for both minter and read-only connections.
     pub tls: PgTlsMode,
@@ -80,6 +88,9 @@ pub struct PgDbConfig {
     pub query_timeout: Duration,
     /// PostgreSQL `SET LOCAL statement_timeout` applied inside read-only query transactions.
     pub statement_timeout: Duration,
+    /// PostgreSQL `SET LOCAL lock_timeout` applied inside minter transactions before acquiring
+    /// per-role advisory locks (default 3 s).
+    pub lock_timeout: Duration,
 }
 
 impl fmt::Debug for PgDbConfig {
@@ -91,6 +102,7 @@ impl fmt::Debug for PgDbConfig {
             .field("mint_timeout", &self.mint_timeout)
             .field("query_timeout", &self.query_timeout)
             .field("statement_timeout", &self.statement_timeout)
+            .field("lock_timeout", &self.lock_timeout)
             .finish()
     }
 }
@@ -112,6 +124,7 @@ impl PgDbConfig {
             mint_timeout: DEFAULT_MINT_TIMEOUT,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
         }
     }
 
@@ -125,6 +138,7 @@ impl PgDbConfig {
             mint_timeout: DEFAULT_MINT_TIMEOUT,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
         }
     }
 }
@@ -381,6 +395,11 @@ impl PgDbBackend {
                 .map_err(|e| classify_pg_error(e, op_name))?;
             // Hold a per-role transaction-scoped advisory lock so concurrent mints and
             // conditional drops on the same role are serialized across all gate instances.
+            // Bound the lock wait with `SET LOCAL lock_timeout` so one stuck role lock fails
+            // fast without stalling unrelated roles holding the shared minter connection.
+            tx.batch_execute(&format_lock_timeout_sql(self.cfg.lock_timeout))
+                .await
+                .map_err(|e| classify_pg_error(e, op_name))?;
             tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
                 .await
                 .map_err(|e| classify_pg_error(e, op_name))?;
@@ -463,6 +482,9 @@ impl DbBackend for PgDbBackend {
                 .ok_or_else(|| DbGateError::BackendUnavailable("minter client missing".to_owned()))?;
             let tx = client
                 .transaction()
+                .await
+                .map_err(|e| classify_pg_error(e, "mint role"))?;
+            tx.batch_execute(&format_lock_timeout_sql(self.cfg.lock_timeout))
                 .await
                 .map_err(|e| classify_pg_error(e, "mint role"))?;
             tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
@@ -798,6 +820,9 @@ impl DbBackend for PgDbBackend {
                 .transaction()
                 .await
                 .map_err(|e| classify_pg_error(e, "drop role"))?;
+            tx.batch_execute(&format_lock_timeout_sql(self.cfg.lock_timeout))
+                .await
+                .map_err(|e| classify_pg_error(e, "drop role"))?;
             tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
                 .await
                 .map_err(|e| classify_pg_error(e, "drop role"))?;
@@ -941,6 +966,7 @@ fn classify_pg_error(err: tokio_postgres::Error, context: &str) -> DbGateError {
                 | SqlState::CANNOT_CONNECT_NOW
                 | SqlState::T_R_SERIALIZATION_FAILURE
                 | SqlState::T_R_DEADLOCK_DETECTED
+                | SqlState::LOCK_NOT_AVAILABLE
                 | SqlState::QUERY_CANCELED
         );
         let detail = err
@@ -971,6 +997,11 @@ fn role_advisory_lock_key(role: &str) -> i64 {
     i64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ])
+}
+
+fn format_lock_timeout_sql(timeout: Duration) -> String {
+    let ms = timeout.as_millis().max(1);
+    format!("SET LOCAL lock_timeout = '{ms}ms'")
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1133,5 +1164,21 @@ mod tests {
         let k3 = role_advisory_lock_key("agro_abcdef0123_billing");
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn format_lock_timeout_sql_clamps_zero_to_1ms() {
+        assert_eq!(
+            format_lock_timeout_sql(DEFAULT_LOCK_TIMEOUT),
+            "SET LOCAL lock_timeout = '3000ms'"
+        );
+        assert_eq!(
+            format_lock_timeout_sql(Duration::from_millis(0)),
+            "SET LOCAL lock_timeout = '1ms'"
+        );
+        assert_eq!(
+            format_lock_timeout_sql(Duration::from_millis(250)),
+            "SET LOCAL lock_timeout = '250ms'"
+        );
     }
 }

@@ -3215,6 +3215,21 @@ impl BrokerService {
             // Record the child pod only after the DB mint succeeds so a failed mint (or a failed
             // update when the parent is concurrently revoked) never leaves a phantom `child_pods`
             // entry whose expiry poisons the child pod's own active grant password.
+            // Remember whether the child was already recorded so a rollback on a transient store
+            // error does not exclude a parent grant that already authorizes this child (L4).
+            let child_already_recorded = extract_child_pods(&parent.metadata)
+                .iter()
+                .any(|c| c.pod == peer.pod_uid);
+            let rollback_exclude = if child_already_recorded {
+                BTreeSet::new()
+            } else {
+                exclude_parent.clone()
+            };
+            let rollback_fallback = if child_already_recorded {
+                Some(other_max_exp.map_or(parent.expires_at, |exp| exp.max(parent.expires_at)))
+            } else {
+                other_max_exp
+            };
             let child_entry = ChildPodEntry {
                 pod: peer.pod_uid.clone(),
                 principal: derive_principal(&peer.pod_uid),
@@ -3227,8 +3242,8 @@ impl BrokerService {
                     db_gate.as_ref(),
                     &peer.pod_uid,
                     &req.tenant,
-                    &exclude_parent,
-                    other_max_exp,
+                    &rollback_exclude,
+                    rollback_fallback,
                     mint_not_after,
                     now,
                 )
@@ -3287,14 +3302,23 @@ impl BrokerService {
                     db_gate.as_ref(),
                     &peer.pod_uid,
                     &req.tenant,
-                    &exclude_parent,
-                    other_max_exp,
+                    &rollback_exclude,
+                    rollback_fallback,
                     mint_not_after,
                     now,
                 )
                 .await;
                 return Err(err);
             }
+            self.resync_db_role_after_write(
+                db_gate.as_ref(),
+                &peer.pod_uid,
+                &req.tenant,
+                mint_not_after,
+                now,
+                "post-update",
+            )
+            .await;
             self.metrics
                 .record_grant(GrantKind::DbRead.as_str(), "delegate_issue");
             return Ok(DbReadResponse {
@@ -3473,6 +3497,15 @@ impl BrokerService {
             }
             return Err(err);
         }
+        self.resync_db_role_after_write(
+            db_gate.as_ref(),
+            &peer.pod_uid,
+            &req.tenant,
+            mint_not_after,
+            now,
+            "post-insert",
+        )
+        .await;
 
         let _ = self
             .store
@@ -5006,10 +5039,53 @@ impl BrokerService {
         exclude_ids: &BTreeSet<String>,
         now: OffsetDateTime,
     ) -> Result<Option<GrantRecord>, BrokerError> {
-        let grants = self.store.list_active_grants(now).await.inspect_err(|_| {
-            self.metrics.record_store_error("list_active_grants");
-        })?;
+        let grants = self
+            .store
+            .list_active_db_read_grants_for_target(pod_uid, tenant, now)
+            .await
+            .inspect_err(|_| {
+                self.metrics
+                    .record_store_error("list_active_db_read_grants_for_target");
+            })?;
         Ok(select_effective_db_read_grant(&grants, pod_uid, tenant, exclude_ids, now).cloned())
+    }
+
+    /// Re-syncs the PostgreSQL role immediately after a direct `insert_grant` or delegated
+    /// `child_pods` update commits.
+    ///
+    /// Runs `reconcile_db_role` unconditionally (`skip_mint_if_cutoff_lte_active = false`) so
+    /// that even if another concurrent mint overwrote the role between our pre-write mint and our
+    /// store commit (e.g., 10h and 1h approvals racing, or `owner_revoke` racing with renewal),
+    /// the database role is re-minted to the current effective active expiry or dropped if no
+    /// active grant remains.
+    async fn resync_db_role_after_write(
+        &self,
+        db_gate: &dyn DbGateTransport,
+        pod_uid: &str,
+        tenant: &str,
+        mint_not_after: OffsetDateTime,
+        now: OffsetDateTime,
+        phase: &str,
+    ) {
+        let empty_exclude = BTreeSet::new();
+        let check_now = self.now().max(now);
+        if let Err(reconcile_err) = self
+            .reconcile_db_role(
+                db_gate,
+                pod_uid,
+                tenant,
+                &empty_exclude,
+                mint_not_after,
+                None,
+                check_now,
+                false,
+            )
+            .await
+        {
+            eprintln!(
+                "warning: {phase} db-gate re-sync failed for pod '{pod_uid}' tenant '{tenant}': {reconcile_err}"
+            );
+        }
     }
 
     fn begin_db_mint(&self, pod_hash: &str) -> InFlightDbMintGuard<'_> {

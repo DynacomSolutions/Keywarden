@@ -124,7 +124,9 @@ fn db_gate_usage() -> &'static str {
     "Usage: keywarden db-gate --socket <path> --allowed-uid <uid> \
      --allowed-tenants <comma-list> [--minter-dsn <dsn>] [--ro-addr <host:port>] \
      [--pg-ca-cert <path>] [--pg-disable-tls] [--gate-key-file <path>] \
-     [--max-mint-ttl-seconds <n>] [--in-memory-backend]\n     Env fallbacks: KEYWARDEN_DB_MINTER_URL, KEYWARDEN_DB_GATE_KEY"
+     [--max-mint-ttl-seconds <n>] [--in-memory-backend]\n     \
+     Note: --ro-addr must point to a read-only replica or separate database/cluster from --minter-dsn so agent advisory locks cannot block minter operations.\n     \
+     Env fallbacks: KEYWARDEN_DB_MINTER_URL, KEYWARDEN_DB_GATE_KEY"
 }
 
 fn secrets_gate_usage() -> &'static str {
