@@ -196,7 +196,7 @@ pub struct AccessRequest {
     pub session: Option<String>,
     /// Target parameters matching `kind`.
     pub target: AccessTarget,
-    /// Requested grant duration in minutes (1..=60).
+    /// Requested grant duration in minutes (1..=60 for non-db-read; >= 1 for db-read).
     pub minutes: u32,
     /// Human-readable reason shown to the owner on the approval card.
     pub reason: String,
@@ -220,7 +220,12 @@ pub struct AccessRequest {
 impl AccessRequest {
     /// Validates target fields, duration bounds and reason.
     pub fn validate(&self) -> Result<(), BrokerError> {
-        if self.minutes == 0 || self.minutes > DEFAULT_MAX_GRANT_MINUTES {
+        if self.minutes == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "minutes must be at least 1".to_owned(),
+            ));
+        }
+        if self.kind != AccessKind::DbRead && self.minutes > DEFAULT_MAX_GRANT_MINUTES {
             return Err(BrokerError::InvalidRequest(format!(
                 "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
             )));
@@ -1650,10 +1655,20 @@ impl InMemoryBrokerClient {
 
         let issued_at = format_utc_rfc3339(state.now)
             .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
-        let duration_secs = i64::from(params.minutes) * 60;
-        let expires_dt = state.now + TimeDuration::seconds(duration_secs);
-        let expires_at = format_utc_rfc3339(expires_dt)
-            .map_err(|e| BrokerError::Protocol(format!("timestamp format error: {e}")))?;
+        let duration_secs = i64::from(params.minutes).checked_mul(60).ok_or_else(|| {
+            BrokerError::InvalidRequest("minutes overflows grant expiry timestamp".to_owned())
+        })?;
+        let expires_dt = state
+            .now
+            .checked_add(TimeDuration::seconds(duration_secs))
+            .ok_or_else(|| {
+                BrokerError::InvalidRequest("minutes overflows grant expiry timestamp".to_owned())
+            })?;
+        let expires_at = format_utc_rfc3339(expires_dt).map_err(|_| {
+            BrokerError::InvalidRequest(
+                "minutes overflows RFC 3339 grant expiry timestamp".to_owned(),
+            )
+        })?;
         let remaining_seconds = u64::from(params.minutes) * 60;
 
         let grant = ActiveGrant {
@@ -1755,7 +1770,11 @@ impl BrokerClient for InMemoryBrokerClient {
             session,
             target: req.target.clone(),
             requested_minutes: req.minutes,
-            duration_cap_minutes: req.minutes.min(DEFAULT_MAX_GRANT_MINUTES),
+            duration_cap_minutes: if req.kind == AccessKind::DbRead {
+                req.minutes
+            } else {
+                req.minutes.min(DEFAULT_MAX_GRANT_MINUTES)
+            },
             reason: req.reason.clone(),
             risk_summary: req.kind.default_risk_summary().to_owned(),
             status: ApprovalStatus::Pending,
@@ -1895,33 +1914,62 @@ impl BrokerClient for InMemoryBrokerClient {
             &req.target_threads,
         )?;
 
-        let minutes = req
+        let raw_minutes = req
             .minutes
-            .unwrap_or(guard.pending[pos].duration_cap_minutes)
-            .min(DEFAULT_MAX_GRANT_MINUTES);
-        guard.pending[pos].duration_cap_minutes = minutes;
-        guard.pending[pos].status = ApprovalStatus::Approved;
-        guard.pending[pos].approver = Some(req.approver.clone());
-        guard.pending[pos].grant_scope = req.grant_scope;
-        guard.pending[pos].thread_id = effective_thread_id.clone();
-        guard.pending[pos].target_threads = req.target_threads.clone();
-        let updated = guard.pending[pos].clone();
+            .unwrap_or(guard.pending[pos].duration_cap_minutes);
+        if raw_minutes == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "minutes must be at least 1".to_owned(),
+            ));
+        }
+        let minutes = if guard.pending[pos].kind == AccessKind::DbRead {
+            raw_minutes
+        } else if raw_minutes > DEFAULT_MAX_GRANT_MINUTES {
+            return Err(BrokerError::InvalidRequest(format!(
+                "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
+            )));
+        } else {
+            raw_minutes
+        };
+        let duration_secs = i64::from(minutes).checked_mul(60).ok_or_else(|| {
+            BrokerError::InvalidRequest("minutes overflows grant expiry timestamp".to_owned())
+        })?;
+        let expires_dt = guard
+            .now
+            .checked_add(TimeDuration::seconds(duration_secs))
+            .ok_or_else(|| {
+                BrokerError::InvalidRequest("minutes overflows grant expiry timestamp".to_owned())
+            })?;
+        format_utc_rfc3339(expires_dt).map_err(|_| {
+            BrokerError::InvalidRequest(
+                "minutes overflows RFC 3339 grant expiry timestamp".to_owned(),
+            )
+        })?;
 
+        let pending_snapshot = guard.pending[pos].clone();
         let grant = Self::mint_grant(
             &mut guard,
             MintGrantParams {
-                kind: updated.kind.clone(),
-                pod: updated.pod.clone(),
-                session: updated.session.clone(),
-                target: updated.target.clone(),
+                kind: pending_snapshot.kind,
+                pod: pending_snapshot.pod,
+                session: pending_snapshot.session,
+                target: pending_snapshot.target,
                 minutes,
                 issuer: "approval-card".to_owned(),
                 approver: req.approver.clone(),
                 grant_scope: req.grant_scope,
-                thread_id: effective_thread_id,
+                thread_id: effective_thread_id.clone(),
                 target_threads: req.target_threads.clone(),
             },
         )?;
+
+        guard.pending[pos].duration_cap_minutes = minutes;
+        guard.pending[pos].status = ApprovalStatus::Approved;
+        guard.pending[pos].approver = Some(req.approver.clone());
+        guard.pending[pos].grant_scope = req.grant_scope;
+        guard.pending[pos].thread_id = effective_thread_id;
+        guard.pending[pos].target_threads = req.target_threads.clone();
+        let updated = guard.pending[pos].clone();
 
         Ok(ApprovalDecisionResult {
             request: updated,
@@ -2421,10 +2469,10 @@ fn validate_approve_request_fields(req: &ApprovePendingRequest) -> Result<(), Br
         ));
     }
     if let Some(minutes) = req.minutes {
-        if minutes == 0 || minutes > DEFAULT_MAX_GRANT_MINUTES {
-            return Err(BrokerError::InvalidRequest(format!(
-                "minutes must be between 1 and {DEFAULT_MAX_GRANT_MINUTES}"
-            )));
+        if minutes == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "minutes must be at least 1".to_owned(),
+            ));
         }
     }
     Ok(())
@@ -2607,5 +2655,68 @@ mod tests {
             "incomplete warning must be surfaced in MCP revoke message: {}",
             res.message
         );
+    }
+
+    #[test]
+    fn approve_pending_overflow_leaves_request_pending() {
+        let broker = InMemoryBrokerClient::new();
+        let req = broker
+            .request_access(&AccessRequest {
+                kind: AccessKind::DbRead,
+                pod: Some("pod-overflow".to_owned()),
+                session: Some("sess-overflow".to_owned()),
+                target: AccessTarget {
+                    tenant: Some("billing".to_owned()),
+                    ..AccessTarget::default()
+                },
+                minutes: 60,
+                reason: "test overflow".to_owned(),
+                approval_token: None,
+                ssh_public_key: None,
+                grant_scope: GrantScope::Thread,
+                thread_id: None,
+                target_threads: Vec::new(),
+            })
+            .expect("request access");
+        let request_id = match req {
+            AccessRequestOutcome::Pending { request } => request.request_id,
+            other => panic!("expected pending, got {other:?}"),
+        };
+
+        // Overflowing duration (u32::MAX minutes exceeds year 9999 RFC 3339) must fail
+        // with InvalidRequest and leave the request Pending (retryable).
+        let err = broker
+            .approve_pending(&ApprovePendingRequest {
+                request_id: request_id.clone(),
+                approver: "thomas".to_owned(),
+                minutes: Some(u32::MAX),
+                grant_scope: GrantScope::Thread,
+                thread_id: None,
+                target_threads: Vec::new(),
+            })
+            .expect_err("overflow must fail");
+        assert!(matches!(err, BrokerError::InvalidRequest(_)));
+
+        let still_pending = broker
+            .list_pending()
+            .expect("list pending")
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+            .expect("request still exists");
+        assert_eq!(still_pending.status, ApprovalStatus::Pending);
+
+        // Retry with a valid duration succeeds.
+        let approved = broker
+            .approve_pending(&ApprovePendingRequest {
+                request_id,
+                approver: "thomas".to_owned(),
+                minutes: Some(120),
+                grant_scope: GrantScope::Thread,
+                thread_id: None,
+                target_threads: Vec::new(),
+            })
+            .expect("retry succeeds");
+        assert_eq!(approved.request.status, ApprovalStatus::Approved);
+        assert!(approved.grant.is_some());
     }
 }

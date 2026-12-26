@@ -309,14 +309,9 @@ async fn service_enforces_allowlist_ttl_and_expiry() {
         .unwrap_err();
     assert!(matches!(err, DbGateError::TenantNotAllowed(_)));
 
-    // Mint TTL bounds: < 1s and > 61min rejected; exact 1s and 61min allowed.
+    // Mint TTL bounds: < 1s and RFC 3339 overflow rejected; 1s, 61m, 12h, 24h, and 7d allowed by default.
     assert!(matches!(
         svc.mint("0123456789", "orders", now).await,
-        Err(DbGateError::InvalidRequest(_))
-    ));
-    assert!(matches!(
-        svc.mint("0123456789", "orders", now + Duration::seconds(61 * 60 + 1))
-            .await,
         Err(DbGateError::InvalidRequest(_))
     ));
     assert!(svc
@@ -325,6 +320,39 @@ async fn service_enforces_allowlist_ttl_and_expiry() {
         .is_ok());
     let max_exp = now + Duration::minutes(61);
     assert!(svc.mint("0123456789", "orders", max_exp).await.is_ok());
+    for minutes in [720i64, 1440, 10080] {
+        assert!(svc
+            .mint("0123456789", "orders", now + Duration::minutes(minutes))
+            .await
+            .is_ok());
+    }
+    let far_future =
+        OffsetDateTime::from_unix_timestamp(253_402_300_799).expect("max RFC 3339 year");
+    assert!(svc.mint("0123456789", "orders", far_future).await.is_ok());
+
+    // Optional explicit max_mint_ttl enforces a cap when configured.
+    let mut capped_cfg = DbGateConfig::new(BTreeSet::from(["orders".to_owned()]));
+    capped_cfg.max_mint_ttl = Some(Duration::minutes(61));
+    let capped_svc = DbGateService::with_clock(
+        capped_cfg,
+        GateKey::new(vec![0x42; 32]).unwrap(),
+        Arc::clone(&backend) as Arc<dyn DbBackend>,
+        Arc::new({
+            let c = Arc::clone(&clock_cell);
+            move || *c.lock().unwrap()
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        capped_svc
+            .mint("0123456789", "orders", now + Duration::seconds(61 * 60 + 1))
+            .await,
+        Err(DbGateError::InvalidRequest(_))
+    ));
+    assert!(capped_svc
+        .mint("0123456789", "orders", max_exp)
+        .await
+        .is_ok());
 
     // Query rejected when SQL fails guard (backend never called).
     assert!(matches!(

@@ -178,7 +178,10 @@
       }
       box.appendChild(makeMeta("Reason", card.reason));
       box.appendChild(makeMeta("Risk", card.risk_summary));
-      box.appendChild(makeMeta("Duration", card.duration_cap_minutes + " min (max " + card.max_duration_minutes + " min)"));
+      const durationSummary = card.max_duration_minutes != null
+        ? card.duration_cap_minutes + " min (max " + card.max_duration_minutes + " min)"
+        : card.duration_cap_minutes + " min (no max limit)";
+      box.appendChild(makeMeta("Duration", durationSummary));
 
       if (card.status === "pending") {
         const actions = document.createElement("div");
@@ -189,7 +192,9 @@
         const input = document.createElement("input");
         input.type = "number";
         input.min = "1";
-        input.max = String(card.max_duration_minutes || 60);
+        if (card.max_duration_minutes != null) {
+          input.max = String(card.max_duration_minutes);
+        }
         input.value = String(card.duration_cap_minutes || card.requested_minutes || 15);
         input.className = "duration-input";
         label.appendChild(input);

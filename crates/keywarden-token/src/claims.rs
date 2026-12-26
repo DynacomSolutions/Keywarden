@@ -572,9 +572,17 @@ pub(crate) fn validate_claims_structure(
             if !is_non_empty_trimmed(tenant) {
                 return Err(TokenError::InvalidClaim("tenant must be non-empty"));
             }
-            if claims.minutes == 0 || claims.minutes > max_grant_minutes {
+            if claims.minutes == 0 {
+                return Err(TokenError::InvalidClaim("minutes must be at least 1"));
+            }
+            let expires_at = iat
+                .checked_add(Duration::minutes(i64::from(claims.minutes)))
+                .ok_or(TokenError::InvalidClaim(
+                    "minutes overflows grant expiry timestamp",
+                ))?;
+            if format_utc_rfc3339(expires_at).is_err() {
                 return Err(TokenError::InvalidClaim(
-                    "minutes must be between 1 and max_grant_minutes",
+                    "minutes overflows RFC 3339 grant expiry timestamp",
                 ));
             }
         }

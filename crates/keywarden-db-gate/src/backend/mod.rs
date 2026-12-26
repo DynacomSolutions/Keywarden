@@ -67,6 +67,19 @@ pub trait DbBackend: Send + Sync + fmt::Debug {
         Ok(true)
     }
 
+    /// Drops one ephemeral role only if its `VALID UNTIL` is at or before `max_valid_until`.
+    ///
+    /// Returns `Ok(true)` when the role was dropped and `Ok(false)` when it was kept because
+    /// its `VALID UNTIL` moved forward past `max_valid_until` (for example after a concurrent
+    /// grant renewal).
+    async fn drop_role_if_valid_until(
+        &self,
+        role: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<bool, DbGateError> {
+        self.drop_role_if_expired(role, max_valid_until).await
+    }
+
     /// Checks database reachability for health probes.
     async fn ping(&self) -> Result<(), DbGateError>;
 }

@@ -22,10 +22,10 @@ use tokio::task::JoinSet;
 
 use crate::backend::DbQueryResult;
 use crate::error::DbGateError;
-use crate::rfc3339_utc;
 use crate::service::{
     DbGateMetricsSnapshot, DbGateService, DropResponse, MintResponse, SweepResponse,
 };
+use crate::{option_rfc3339_utc, rfc3339_utc};
 
 /// Maximum size of a single newline-delimited JSON RPC request (64 KiB).
 pub const MAX_REQ_BYTES: u64 = 64 * 1024;
@@ -59,6 +59,14 @@ pub enum DbGateRequest {
     },
     Drop {
         pod_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_rfc3339_utc"
+        )]
+        max_valid_until: Option<OffsetDateTime>,
     },
     Sweep {
         #[serde(default)]
@@ -445,10 +453,25 @@ async fn dispatch(line: &str, service: &DbGateService) -> DbGateResponse {
             Ok(query) => DbGateResponse::Query { ok: true, query },
             Err(e) => err_resp(e.code(), e.is_retryable(), e.to_string()),
         },
-        DbGateRequest::Drop { pod_hash } => match service.drop(&pod_hash).await {
-            Ok(drop) => DbGateResponse::Drop { ok: true, drop },
-            Err(e) => err_resp(e.code(), e.is_retryable(), e.to_string()),
-        },
+        DbGateRequest::Drop {
+            pod_hash,
+            tenant,
+            max_valid_until,
+        } => {
+            let res = match (tenant.as_deref(), max_valid_until) {
+                (Some(t), Some(max_exp)) => {
+                    service
+                        .drop_tenant_if_valid_until(&pod_hash, t, max_exp)
+                        .await
+                }
+                (Some(t), None) => service.drop_tenant(&pod_hash, t).await,
+                (None, _) => service.drop(&pod_hash).await,
+            };
+            match res {
+                Ok(drop) => DbGateResponse::Drop { ok: true, drop },
+                Err(e) => err_resp(e.code(), e.is_retryable(), e.to_string()),
+            }
+        }
         DbGateRequest::Sweep { active_pod_hashes } => {
             match service.sweep(active_pod_hashes.as_ref()).await {
                 Ok(sweep) => DbGateResponse::Sweep { ok: true, sweep },

@@ -2687,3 +2687,207 @@ fn web_blocks_unauth_dns_rebinding_origin_mismatch_and_forged_approver() {
 
     handle.shutdown();
 }
+
+#[test]
+fn db_read_request_and_approval_allow_unbounded_duration_and_card_omits_max() {
+    let broker = Arc::new(InMemoryBrokerClient::new());
+    let metrics = Arc::new(Metrics::new());
+    let server = McpServer::new(
+        Arc::clone(&broker) as Arc<dyn BrokerClient>,
+        Arc::clone(&metrics),
+        McpConfig {
+            base_url: Some("https://kw.example".to_owned()),
+        },
+    );
+
+    // 1. keywarden_request tool schema has no maximum on minutes; metrics-scrape still caps at 60.
+    let tools_json = server
+        .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+        .expect("tools/list response");
+    let tools = tools_json["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let req_tool = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_request")
+        .expect("keywarden_request tool");
+    assert!(
+        req_tool["inputSchema"]["properties"]["minutes"]
+            .get("maximum")
+            .is_none(),
+        "keywarden_request minutes must not have a hardcoded maximum"
+    );
+    let metrics_tool = tools
+        .iter()
+        .find(|t| t["name"] == "keywarden_request_metrics_scrape")
+        .expect("keywarden_request_metrics_scrape tool");
+    assert_eq!(
+        metrics_tool["inputSchema"]["properties"]["minutes"]["maximum"],
+        60
+    );
+
+    // 2. db-read requests for 12h (720m), 24h (1440m), and 7d (10080m) are accepted unclamped.
+    let mut last_req_id = String::new();
+    for minutes in [720u32, 1440, 10080] {
+        let outcome = broker
+            .request_access(&AccessRequest {
+                kind: AccessKind::DbRead,
+                pod: Some("agent-cf".to_owned()),
+                session: Some("sess-cf".to_owned()),
+                target: AccessTarget {
+                    tenant: Some("contracts".to_owned()),
+                    ..AccessTarget::default()
+                },
+                minutes,
+                reason: format!("Long analysis {minutes}m"),
+                approval_token: None,
+                ssh_public_key: None,
+                grant_scope: GrantScope::Thread,
+                thread_id: None,
+                target_threads: Vec::new(),
+            })
+            .expect("long db-read request succeeds");
+        let pending = match outcome {
+            keywarden_mcp::AccessRequestOutcome::Pending { request } => request,
+            other => panic!("expected pending db-read request, got {other:?}"),
+        };
+        assert_eq!(pending.requested_minutes, minutes);
+        assert_eq!(pending.duration_cap_minutes, minutes);
+
+        let card = ApprovalCard::from_pending(&pending, Some("https://kw.example"));
+        assert_eq!(card.max_duration_minutes, None);
+        let card_json = serde_json::to_value(&card).expect("serialize card");
+        assert!(card_json.get("max_duration_minutes").is_none());
+        assert!(card.render_markdown().contains("no upper limit"));
+        last_req_id = pending.request_id;
+    }
+
+    // 3. Owner can approve and adjust a db-read request to 2880 minutes (48h).
+    let approved = broker
+        .approve_pending(&ApprovePendingRequest {
+            request_id: last_req_id,
+            approver: "thomas".to_owned(),
+            minutes: Some(2880),
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        })
+        .expect("approve db-read with 2880m succeeds");
+    assert_eq!(approved.request.duration_cap_minutes, 2880);
+    assert_eq!(
+        approved.grant.expect("grant issued").remaining_seconds,
+        2880 * 60
+    );
+
+    // 4. Zero-minute and overflow db-read requests fail cleanly.
+    assert!(matches!(
+        broker.request_access(&AccessRequest {
+            kind: AccessKind::DbRead,
+            pod: Some("agent-cf".to_owned()),
+            session: Some("sess-cf".to_owned()),
+            target: AccessTarget {
+                tenant: Some("contracts".to_owned()),
+                ..AccessTarget::default()
+            },
+            minutes: 0,
+            reason: "Zero minutes".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        }),
+        Err(keywarden_mcp::BrokerError::InvalidRequest(_))
+    ));
+
+    let overflow_pending = match broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::DbRead,
+            pod: Some("agent-cf".to_owned()),
+            session: Some("sess-cf".to_owned()),
+            target: AccessTarget {
+                tenant: Some("contracts".to_owned()),
+                ..AccessTarget::default()
+            },
+            minutes: u32::MAX,
+            reason: "Overflow minutes".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        })
+        .expect("pending created before mint")
+    {
+        keywarden_mcp::AccessRequestOutcome::Pending { request } => request,
+        other => panic!("expected pending, got {other:?}"),
+    };
+    assert!(matches!(
+        broker.approve_pending(&ApprovePendingRequest {
+            request_id: overflow_pending.request_id,
+            approver: "thomas".to_owned(),
+            minutes: Some(u32::MAX),
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        }),
+        Err(keywarden_mcp::BrokerError::InvalidRequest(_))
+    ));
+
+    // 5. SSH remains capped at 60 minutes on request, card, and approval.
+    assert!(matches!(
+        broker.request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: Some("agent-cf".to_owned()),
+            session: Some("sess-cf".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 61,
+            reason: "Over cap ssh".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        }),
+        Err(keywarden_mcp::BrokerError::InvalidRequest(_))
+    ));
+    let ssh_pending = match broker
+        .request_access(&AccessRequest {
+            kind: AccessKind::Ssh,
+            pod: Some("agent-cf".to_owned()),
+            session: Some("sess-cf".to_owned()),
+            target: AccessTarget {
+                nodes: Some(vec!["node-a".to_owned()]),
+                ..AccessTarget::default()
+            },
+            minutes: 30,
+            reason: "Valid ssh".to_owned(),
+            approval_token: None,
+            ssh_public_key: None,
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        })
+        .expect("valid ssh request")
+    {
+        keywarden_mcp::AccessRequestOutcome::Pending { request } => request,
+        other => panic!("expected pending ssh, got {other:?}"),
+    };
+    let ssh_card = ApprovalCard::from_pending(&ssh_pending, Some("https://kw.example"));
+    assert_eq!(ssh_card.max_duration_minutes, Some(60));
+    assert!(ssh_card.render_markdown().contains("max 60 min"));
+    assert!(matches!(
+        broker.approve_pending(&ApprovePendingRequest {
+            request_id: ssh_pending.request_id,
+            approver: "thomas".to_owned(),
+            minutes: Some(61),
+            grant_scope: GrantScope::Thread,
+            thread_id: None,
+            target_threads: Vec::new(),
+        }),
+        Err(keywarden_mcp::BrokerError::InvalidRequest(_))
+    ));
+}

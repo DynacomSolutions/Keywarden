@@ -672,3 +672,106 @@ fn grant_scope_claim_validation_and_backwards_compatibility() {
         "invalid_claim"
     );
 }
+
+#[test]
+fn db_read_allows_unbounded_duration_rejects_zero_and_overflow_and_keeps_other_caps() {
+    let (sk, ring) = keyring_with_primary();
+    let opts = VerifyOptions::new("prod-cluster", base_time());
+
+    // 12h (720m), 24h (1440m), and 7d (10080m) db-read tokens succeed.
+    for minutes in [720u32, 1440, 10080] {
+        let mut db = valid_ssh_claims();
+        db.kind = TokenKind::DbRead;
+        db.nodes = None;
+        db.tenant = Some("billing".to_owned());
+        db.minutes = minutes;
+        let tok = sign_token(&sk, "approval-2026-12", &db).expect("sign long db-read");
+        let verified = verify_token(&tok, &ring, &opts).expect("verify long db-read");
+        assert_eq!(verified.claims.minutes, minutes);
+    }
+
+    // 0 minutes rejected for db-read.
+    let mut db_zero = valid_ssh_claims();
+    db_zero.kind = TokenKind::DbRead;
+    db_zero.nodes = None;
+    db_zero.tenant = Some("billing".to_owned());
+    db_zero.minutes = 0;
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &db_zero)
+            .expect_err("0-minute db-read rejected")
+            .code(),
+        "invalid_claim"
+    );
+
+    // Overflow past RFC 3339 year 9999 rejected for db-read on both sign and raw verify.
+    let mut db_overflow = valid_ssh_claims();
+    db_overflow.kind = TokenKind::DbRead;
+    db_overflow.nodes = None;
+    db_overflow.tenant = Some("billing".to_owned());
+    db_overflow.minutes = u32::MAX;
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &db_overflow)
+            .expect_err("overflow db-read rejected on sign")
+            .code(),
+        "invalid_claim"
+    );
+    let raw_overflow = sign_raw_for_vectors(
+        &sk,
+        &serde_json::to_vec(&db_overflow).expect("json"),
+        br#"{"kid":"approval-2026-12"}"#,
+    );
+    assert_eq!(
+        verify_token(&raw_overflow, &ring, &opts)
+            .expect_err("overflow db-read rejected on verify")
+            .code(),
+        "invalid_claim"
+    );
+
+    // Other token kinds remain capped at 60 minutes.
+    let mut ssh_over = valid_ssh_claims();
+    ssh_over.minutes = 61;
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &ssh_over)
+            .expect_err("61m ssh rejected")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut secret_over = valid_ssh_claims();
+    secret_over.kind = TokenKind::CloudwardenSecret;
+    secret_over.nodes = None;
+    secret_over.secret = Some("app/key".to_owned());
+    secret_over.minutes = 61;
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &secret_over)
+            .expect_err("61m cloudwarden-secret rejected")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut gws_over = valid_ssh_claims();
+    gws_over.kind = TokenKind::GwsToken;
+    gws_over.nodes = None;
+    gws_over.account = Some("ops@example.com".to_owned());
+    gws_over.scope = Some(GwsScope::ReadOnly);
+    gws_over.minutes = 61;
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &gws_over)
+            .expect_err("61m gws-token rejected")
+            .code(),
+        "invalid_claim"
+    );
+
+    let mut aws_over = valid_ssh_claims();
+    aws_over.kind = TokenKind::AwsSsoRead;
+    aws_over.nodes = None;
+    aws_over.aws_account_id = Some("123456789012".to_owned());
+    aws_over.aws_role = Some("ReadOnlyAccess".to_owned());
+    aws_over.minutes = 61;
+    assert_eq!(
+        sign_token(&sk, "approval-2026-12", &aws_over)
+            .expect_err("61m aws-sso-read rejected")
+            .code(),
+        "invalid_claim"
+    );
+}

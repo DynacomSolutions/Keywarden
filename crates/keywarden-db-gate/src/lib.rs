@@ -25,7 +25,7 @@ pub use rpc::{
 pub use service::{
     ClockFn, DbGateConfig, DbGateMetricsSnapshot, DbGateService, DropResponse, HealthzResponse,
     MintResponse, SweepResponse, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_SWEEP_GRACE,
-    MAX_MINT_TTL, MIN_MINT_TTL,
+    MIN_MINT_TTL,
 };
 pub use sql_guard::{validate_read_only_sql, MAX_SQL_BYTES};
 
@@ -48,5 +48,33 @@ pub(crate) mod rfc3339_utc {
     {
         let s = String::deserialize(deserializer)?;
         parse_utc_rfc3339(&s, "not_after").map_err(serde::de::Error::custom)
+    }
+}
+
+pub(crate) mod option_rfc3339_utc {
+    use keywarden_token::{format_utc_rfc3339, parse_utc_rfc3339};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    pub fn serialize<S>(dt: &Option<OffsetDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match dt {
+            Some(dt) => {
+                let s = format_utc_rfc3339(*dt).map_err(serde::ser::Error::custom)?;
+                serializer.serialize_some(&s)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<OffsetDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        opt.map(|s| parse_utc_rfc3339(&s, "max_valid_until").map_err(serde::de::Error::custom))
+            .transpose()
     }
 }

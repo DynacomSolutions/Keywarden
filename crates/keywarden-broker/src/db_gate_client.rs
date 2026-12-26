@@ -48,6 +48,20 @@ pub trait DbGateTransport: Send + Sync + fmt::Debug {
     /// Drops all ephemeral `agro_<pod_hash>_*` roles for `pod_hash`.
     async fn drop_pod(&self, pod_hash: &str) -> Result<DropResponse, BrokerError>;
 
+    /// Drops the ephemeral `agro_<pod_hash>_<tenant>` role for a single tenant.
+    async fn drop_tenant(&self, pod_hash: &str, tenant: &str) -> Result<DropResponse, BrokerError>;
+
+    /// Drops the ephemeral `agro_<pod_hash>_<tenant>` role only if its `VALID UNTIL` is at or
+    /// before `max_valid_until`, preventing a stale sweep or revoke from dropping a newer renewal.
+    async fn drop_tenant_if_valid_until(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+        _max_valid_until: OffsetDateTime,
+    ) -> Result<DropResponse, BrokerError> {
+        self.drop_tenant(pod_hash, tenant).await
+    }
+
     /// Sweeps expired or inactive ephemeral roles.
     async fn sweep(
         &self,
@@ -189,6 +203,8 @@ impl DbGateClient {
     pub async fn drop_pod(&self, pod_hash: &str) -> Result<DropResponse, BrokerError> {
         let req = DbGateRequest::Drop {
             pod_hash: pod_hash.to_owned(),
+            tenant: None,
+            max_valid_until: None,
         };
         match self.call(&req).await? {
             DbGateResponse::Drop { ok: true, drop } => Ok(drop),
@@ -204,6 +220,66 @@ impl DbGateClient {
             }),
             other => Err(BrokerError::DbGateUnavailable(format!(
                 "unexpected db-gate drop response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Drops the ephemeral role for `(pod_hash, tenant)`.
+    pub async fn drop_tenant(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+    ) -> Result<DropResponse, BrokerError> {
+        let req = DbGateRequest::Drop {
+            pod_hash: pod_hash.to_owned(),
+            tenant: Some(tenant.to_owned()),
+            max_valid_until: None,
+        };
+        match self.call(&req).await? {
+            DbGateResponse::Drop { ok: true, drop } => Ok(drop),
+            DbGateResponse::Error {
+                code,
+                retryable,
+                error,
+                ..
+            } => Err(BrokerError::DbGateFailed {
+                code,
+                message: error,
+                retryable,
+            }),
+            other => Err(BrokerError::DbGateUnavailable(format!(
+                "unexpected db-gate drop_tenant response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Drops the ephemeral role for `(pod_hash, tenant)` only if its `VALID UNTIL` is at or
+    /// before `max_valid_until`.
+    pub async fn drop_tenant_if_valid_until(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<DropResponse, BrokerError> {
+        let req = DbGateRequest::Drop {
+            pod_hash: pod_hash.to_owned(),
+            tenant: Some(tenant.to_owned()),
+            max_valid_until: Some(max_valid_until),
+        };
+        match self.call(&req).await? {
+            DbGateResponse::Drop { ok: true, drop } => Ok(drop),
+            DbGateResponse::Error {
+                code,
+                retryable,
+                error,
+                ..
+            } => Err(BrokerError::DbGateFailed {
+                code,
+                message: error,
+                retryable,
+            }),
+            other => Err(BrokerError::DbGateUnavailable(format!(
+                "unexpected db-gate drop_tenant_if_valid_until response: {other:?}"
             ))),
         }
     }
@@ -351,6 +427,19 @@ impl DbGateTransport for DbGateClient {
 
     async fn drop_pod(&self, pod_hash: &str) -> Result<DropResponse, BrokerError> {
         Self::drop_pod(self, pod_hash).await
+    }
+
+    async fn drop_tenant(&self, pod_hash: &str, tenant: &str) -> Result<DropResponse, BrokerError> {
+        Self::drop_tenant(self, pod_hash, tenant).await
+    }
+
+    async fn drop_tenant_if_valid_until(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<DropResponse, BrokerError> {
+        Self::drop_tenant_if_valid_until(self, pod_hash, tenant, max_valid_until).await
     }
 
     async fn sweep(

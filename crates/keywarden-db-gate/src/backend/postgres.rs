@@ -136,7 +136,7 @@ pub struct PgDbBackend {
     ro_host: String,
     ro_port: u16,
     tls_connector: Option<MakeRustlsConnect>,
-    minter_client: Mutex<Option<Arc<Client>>>,
+    minter_client: Mutex<Option<Client>>,
 }
 
 impl fmt::Debug for PgDbBackend {
@@ -185,25 +185,24 @@ impl PgDbBackend {
         })
     }
 
-    async fn get_minter_client(&self) -> Result<Arc<Client>, DbGateError> {
+    async fn lock_minter_client(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Client>>, DbGateError> {
         let mut guard = self.minter_client.lock().await;
-        if let Some(ref existing) = *guard {
-            if !existing.is_closed() {
-                return Ok(Arc::clone(existing));
-            }
+        let needs_dial = match guard.as_ref() {
+            Some(existing) => existing.is_closed(),
+            None => true,
+        };
+        if needs_dial {
+            let fresh = self.dial_raw(&self.minter_pg_config).await?;
+            *guard = Some(fresh);
         }
-        let fresh = self.dial(&self.minter_pg_config).await?;
-        *guard = Some(Arc::clone(&fresh));
-        Ok(fresh)
+        Ok(guard)
     }
 
     async fn reset_minter_client(&self) {
         let mut guard = self.minter_client.lock().await;
         *guard = None;
-    }
-
-    async fn dial(&self, pg_cfg: &PgConfig) -> Result<Arc<Client>, DbGateError> {
-        self.dial_raw(pg_cfg).await.map(Arc::new)
     }
 
     async fn dial_raw(&self, pg_cfg: &PgConfig) -> Result<Client, DbGateError> {
@@ -343,6 +342,98 @@ impl PgDbBackend {
         }
         pg
     }
+
+    async fn drop_role_if_valid_until_cmp(
+        &self,
+        role: &str,
+        cutoff: OffsetDateTime,
+        cmp_op: &str,
+        op_name: &str,
+    ) -> Result<bool, DbGateError> {
+        if parse_role_name(role).is_none() {
+            return Err(DbGateError::InvalidRequest(
+                "refusing to drop role outside agro_<pod_hash>_<tenant>".to_owned(),
+            ));
+        }
+        let cutoff = truncate_to_micros(cutoff);
+        let cutoff_str = format_utc_rfc3339(cutoff)
+            .map_err(|e| DbGateError::InvalidRequest(format!("format cutoff: {e}")))?;
+        let escaped_role = escape_sql_literal(role);
+        let escaped_cutoff = escape_sql_literal(&cutoff_str);
+        // Allow a 1 microsecond tolerance on `<=` drops so roles minted before
+        // sub-microsecond truncation (where PostgreSQL rounded >= 500 ns up by 1 us)
+        // are still dropped cleanly.
+        let cutoff_expr = if cmp_op == "<=" {
+            format!("'{escaped_cutoff}'::timestamptz + interval '1 microsecond'")
+        } else {
+            format!("'{escaped_cutoff}'::timestamptz")
+        };
+        let lock_key = role_advisory_lock_key(role);
+
+        let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
+            let mut guard = self.lock_minter_client().await?;
+            let client = guard.as_mut().ok_or_else(|| {
+                DbGateError::BackendUnavailable("minter client missing".to_owned())
+            })?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| classify_pg_error(e, op_name))?;
+            // Hold a per-role transaction-scoped advisory lock so concurrent mints and
+            // conditional drops on the same role are serialized across all gate instances.
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
+                .await
+                .map_err(|e| classify_pg_error(e, op_name))?;
+            let sql = format!(
+                "DO $kw$ \
+                 DECLARE \
+                     v_valid timestamptz; \
+                 BEGIN \
+                     SELECT rolvaliduntil INTO v_valid \
+                     FROM pg_roles \
+                     WHERE rolname = '{escaped_role}'; \
+                     IF FOUND AND v_valid IS NOT NULL AND isfinite(v_valid) \
+                        AND v_valid {cmp_op} {cutoff_expr} THEN \
+                         EXECUTE format('DROP ROLE IF EXISTS %I', '{escaped_role}'); \
+                     END IF; \
+                 END \
+                 $kw$;"
+            );
+            tx.batch_execute(&sql)
+                .await
+                .map_err(|e| classify_pg_error(e, op_name))?;
+            let dropped: bool = tx
+                .query_one(
+                    "SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+                    &[&role],
+                )
+                .await
+                .map_err(|e| classify_pg_error(e, "verify dropped role"))?
+                .try_get(0)
+                .map_err(|e| classify_pg_error(e, "decode drop verification"))?;
+            tx.commit()
+                .await
+                .map_err(|e| classify_pg_error(e, op_name))?;
+            Ok::<bool, DbGateError>(dropped)
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(dropped)) => Ok(dropped),
+            Ok(Err(err)) => {
+                if err.is_retryable() {
+                    self.reset_minter_client().await;
+                }
+                Err(err)
+            }
+            Err(_) => {
+                self.reset_minter_client().await;
+                Err(DbGateError::BackendUnavailable(format!(
+                    "{op_name} operation timed out"
+                )))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -360,12 +451,24 @@ impl DbBackend for PgDbBackend {
             ));
         }
         validate_group_name(group)?;
+        let not_after = truncate_to_micros(not_after);
         let valid_until = format_utc_rfc3339(not_after)
             .map_err(|e| DbGateError::InvalidRequest(format!("format not_after: {e}")))?;
+        let lock_key = role_advisory_lock_key(role);
 
         let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
-            let client = self.get_minter_client().await?;
-            let exists = client
+            let mut guard = self.lock_minter_client().await?;
+            let client = guard
+                .as_mut()
+                .ok_or_else(|| DbGateError::BackendUnavailable("minter client missing".to_owned()))?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| classify_pg_error(e, "mint role"))?;
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
+                .await
+                .map_err(|e| classify_pg_error(e, "mint role"))?;
+            let exists = tx
                 .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role])
                 .await
                 .map_err(|e| classify_pg_error(e, "check role existence"))?
@@ -383,16 +486,17 @@ impl DbBackend for PgDbBackend {
                 )
             };
 
-            client
-                .batch_execute(&ddl)
+            tx.batch_execute(&ddl)
                 .await
                 .map_err(|e| classify_pg_error(e, "mint role"))?;
 
             let grant_sql = format!("GRANT \"{group}\" TO \"{role}\"");
-            client
-                .batch_execute(&grant_sql)
+            tx.batch_execute(&grant_sql)
                 .await
                 .map_err(|e| classify_pg_error(e, "grant role membership"))?;
+            tx.commit()
+                .await
+                .map_err(|e| classify_pg_error(e, "mint role"))?;
             Ok::<(), DbGateError>(())
         })
         .await;
@@ -632,7 +736,10 @@ impl DbBackend for PgDbBackend {
 
     async fn list_roles(&self) -> Result<BTreeMap<String, Option<OffsetDateTime>>, DbGateError> {
         let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
-            let client = self.get_minter_client().await?;
+            let guard = self.lock_minter_client().await?;
+            let client = guard.as_ref().ok_or_else(|| {
+                DbGateError::BackendUnavailable("minter client missing".to_owned())
+            })?;
             let rows = client
                 .query(
                     "SELECT rolname, \
@@ -681,11 +788,24 @@ impl DbBackend for PgDbBackend {
                 "refusing to drop role outside agro_<pod_hash>_<tenant>".to_owned(),
             ));
         }
+        let lock_key = role_advisory_lock_key(role);
         let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
-            let client = self.get_minter_client().await?;
+            let mut guard = self.lock_minter_client().await?;
+            let client = guard.as_mut().ok_or_else(|| {
+                DbGateError::BackendUnavailable("minter client missing".to_owned())
+            })?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| classify_pg_error(e, "drop role"))?;
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key])
+                .await
+                .map_err(|e| classify_pg_error(e, "drop role"))?;
             let sql = format!("DROP ROLE IF EXISTS \"{role}\"");
-            client
-                .batch_execute(&sql)
+            tx.batch_execute(&sql)
+                .await
+                .map_err(|e| classify_pg_error(e, "drop role"))?;
+            tx.commit()
                 .await
                 .map_err(|e| classify_pg_error(e, "drop role"))?;
             Ok::<(), DbGateError>(())
@@ -714,72 +834,25 @@ impl DbBackend for PgDbBackend {
         role: &str,
         expired_cutoff: OffsetDateTime,
     ) -> Result<bool, DbGateError> {
-        if parse_role_name(role).is_none() {
-            return Err(DbGateError::InvalidRequest(
-                "refusing to drop role outside agro_<pod_hash>_<tenant>".to_owned(),
-            ));
-        }
-        let cutoff_str = format_utc_rfc3339(expired_cutoff)
-            .map_err(|e| DbGateError::InvalidRequest(format!("format expired_cutoff: {e}")))?;
-        let escaped_role = escape_sql_literal(role);
-        let escaped_cutoff = escape_sql_literal(&cutoff_str);
+        self.drop_role_if_valid_until_cmp(role, expired_cutoff, "<", "drop_role_if_expired")
+            .await
+    }
 
-        let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
-            let client = self.get_minter_client().await?;
-            // Re-check `rolvaliduntil` inside the same DO block as the drop so a
-            // concurrent mint from another gate instance cannot be raced and dropped.
-            let sql = format!(
-                "DO $kw$ \
-                 DECLARE \
-                     v_valid timestamptz; \
-                 BEGIN \
-                     SELECT rolvaliduntil INTO v_valid \
-                     FROM pg_roles \
-                     WHERE rolname = '{escaped_role}'; \
-                     IF FOUND AND v_valid IS NOT NULL AND isfinite(v_valid) \
-                        AND v_valid < '{escaped_cutoff}'::timestamptz THEN \
-                         EXECUTE format('DROP ROLE IF EXISTS %I', '{escaped_role}'); \
-                     END IF; \
-                 END \
-                 $kw$;"
-            );
-            client
-                .batch_execute(&sql)
-                .await
-                .map_err(|e| classify_pg_error(e, "drop expired role"))?;
-            let dropped: bool = client
-                .query_one(
-                    "SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
-                    &[&role],
-                )
-                .await
-                .map_err(|e| classify_pg_error(e, "verify dropped role"))?
-                .try_get(0)
-                .map_err(|e| classify_pg_error(e, "decode drop verification"))?;
-            Ok::<bool, DbGateError>(dropped)
-        })
-        .await;
-
-        match outcome {
-            Ok(Ok(dropped)) => Ok(dropped),
-            Ok(Err(err)) => {
-                if err.is_retryable() {
-                    self.reset_minter_client().await;
-                }
-                Err(err)
-            }
-            Err(_) => {
-                self.reset_minter_client().await;
-                Err(DbGateError::BackendUnavailable(
-                    "drop_role_if_expired operation timed out".to_owned(),
-                ))
-            }
-        }
+    async fn drop_role_if_valid_until(
+        &self,
+        role: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<bool, DbGateError> {
+        self.drop_role_if_valid_until_cmp(role, max_valid_until, "<=", "drop_role_if_valid_until")
+            .await
     }
 
     async fn ping(&self) -> Result<(), DbGateError> {
         let outcome = tokio::time::timeout(self.cfg.mint_timeout, async {
-            let client = self.get_minter_client().await?;
+            let guard = self.lock_minter_client().await?;
+            let client = guard.as_ref().ok_or_else(|| {
+                DbGateError::BackendUnavailable("minter client missing".to_owned())
+            })?;
             client
                 .simple_query("SELECT 1")
                 .await
@@ -886,6 +959,18 @@ fn classify_pg_error(err: tokio_postgres::Error, context: &str) -> DbGateError {
         ));
     }
     DbGateError::BackendUnavailable(format!("{context}: postgres transport error"))
+}
+
+fn truncate_to_micros(dt: OffsetDateTime) -> OffsetDateTime {
+    let nanos = (dt.nanosecond() / 1_000) * 1_000;
+    dt.replace_nanosecond(nanos).unwrap_or(dt)
+}
+
+fn role_advisory_lock_key(role: &str) -> i64 {
+    let digest = Sha256::digest(role.as_bytes());
+    i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1017,4 +1102,36 @@ fn build_rustls_connector(ca_cert_path: &PathBuf) -> Result<MakeRustlsConnect, D
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(MakeRustlsConnect::new(tls_cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_to_micros_drops_sub_microsecond_nanos() {
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid ts");
+        for (input_ns, expected_ns) in [
+            (0u32, 0u32),
+            (400, 0),
+            (500, 0),
+            (600, 0),
+            (999, 0),
+            (1_234_567, 1_234_000),
+            (999_999_999, 999_999_000),
+        ] {
+            let dt = base.replace_nanosecond(input_ns).expect("replace ns");
+            let truncated = truncate_to_micros(dt);
+            assert_eq!(truncated.nanosecond(), expected_ns, "input_ns={input_ns}");
+        }
+    }
+
+    #[test]
+    fn role_advisory_lock_key_is_deterministic_and_distinct() {
+        let k1 = role_advisory_lock_key("agro_0123456789_billing");
+        let k2 = role_advisory_lock_key("agro_0123456789_billing");
+        let k3 = role_advisory_lock_key("agro_abcdef0123_billing");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+    }
 }

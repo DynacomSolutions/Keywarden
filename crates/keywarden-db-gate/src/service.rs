@@ -19,8 +19,6 @@ use crate::sql_guard::validate_read_only_sql;
 
 /// Minimum allowed TTL for `mint` requests (1 second).
 pub const MIN_MINT_TTL: Duration = Duration::seconds(1);
-/// Maximum allowed TTL for `mint` requests (61 minutes).
-pub const MAX_MINT_TTL: Duration = Duration::minutes(61);
 /// Default maximum rows returned per query.
 pub const DEFAULT_MAX_ROWS: usize = 1000;
 /// Default maximum serialised row bytes returned per query (1 MiB).
@@ -42,6 +40,8 @@ pub struct DbGateConfig {
     pub max_bytes: usize,
     /// Grace duration after `VALID UNTIL` before `sweep` drops a role (default 5 minutes).
     pub sweep_grace: Duration,
+    /// Optional maximum TTL for `mint` requests (`None` means unbounded).
+    pub max_mint_ttl: Option<Duration>,
 }
 
 impl DbGateConfig {
@@ -53,7 +53,15 @@ impl DbGateConfig {
             max_rows: DEFAULT_MAX_ROWS,
             max_bytes: DEFAULT_MAX_BYTES,
             sweep_grace: DEFAULT_SWEEP_GRACE,
+            max_mint_ttl: None,
         }
+    }
+
+    /// Sets an optional maximum TTL in seconds for `mint` requests.
+    #[must_use]
+    pub fn with_max_mint_ttl_seconds(mut self, seconds: i64) -> Self {
+        self.max_mint_ttl = Some(Duration::seconds(seconds));
+        self
     }
 }
 
@@ -167,6 +175,13 @@ impl DbGateService {
                 "sweep_grace must not be negative".to_owned(),
             ));
         }
+        if let Some(max_ttl) = config.max_mint_ttl {
+            if max_ttl < MIN_MINT_TTL {
+                return Err(DbGateError::Config(
+                    "max_mint_ttl must be at least 1 second".to_owned(),
+                ));
+            }
+        }
         Ok(Self {
             config,
             gate_key,
@@ -221,11 +236,24 @@ impl DbGateService {
 
         let now = (self.clock)();
         let ttl = not_after - now;
-        if ttl < MIN_MINT_TTL || ttl > MAX_MINT_TTL {
+        if ttl < MIN_MINT_TTL {
             return Err(DbGateError::InvalidRequest(
-                "not_after must be between 1 second and 61 minutes from now".to_owned(),
+                "not_after must be at least 1 second from now".to_owned(),
             ));
         }
+        if let Some(max_ttl) = self.config.max_mint_ttl {
+            if ttl > max_ttl {
+                return Err(DbGateError::InvalidRequest(format!(
+                    "not_after exceeds maximum allowed TTL of {} seconds",
+                    max_ttl.whole_seconds()
+                )));
+            }
+        }
+        keywarden_token::format_utc_rfc3339(not_after).map_err(|_| {
+            DbGateError::InvalidRequest(
+                "not_after is not a valid RFC 3339 UTC timestamp".to_owned(),
+            )
+        })?;
 
         let role = role_name(pod_hash, tenant)?;
         let group = group_name(tenant)?;
@@ -300,6 +328,50 @@ impl DbGateService {
         Ok(DropResponse { dropped })
     }
 
+    /// Drops the managed `agro_<pod_hash>_<tenant>` role for a single tenant if present.
+    pub async fn drop_tenant(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+    ) -> Result<DropResponse, DbGateError> {
+        validate_pod_hash(pod_hash)?;
+        validate_tenant(tenant)?;
+
+        let target = role_name(pod_hash, tenant)?;
+        let roles = self.backend.list_roles().await?;
+        let mut dropped = Vec::new();
+        if roles.contains_key(&target) {
+            self.backend.drop_role(&target).await?;
+            dropped.push(target);
+        }
+        Ok(DropResponse { dropped })
+    }
+
+    /// Drops the managed `agro_<pod_hash>_<tenant>` role only if its `VALID UNTIL` is at or
+    /// before `max_valid_until`, so a concurrent renewal with a later expiry is never dropped.
+    pub async fn drop_tenant_if_valid_until(
+        &self,
+        pod_hash: &str,
+        tenant: &str,
+        max_valid_until: OffsetDateTime,
+    ) -> Result<DropResponse, DbGateError> {
+        validate_pod_hash(pod_hash)?;
+        validate_tenant(tenant)?;
+
+        let target = role_name(pod_hash, tenant)?;
+        let roles = self.backend.list_roles().await?;
+        let mut dropped = Vec::new();
+        if roles.contains_key(&target)
+            && self
+                .backend
+                .drop_role_if_valid_until(&target, max_valid_until)
+                .await?
+        {
+            dropped.push(target);
+        }
+        Ok(DropResponse { dropped })
+    }
+
     /// Sweeps stale `agro_*` roles.
     ///
     /// Drops any managed `agro_*` role whose expiry is older than `now - sweep_grace`
@@ -368,7 +440,7 @@ impl DbGateService {
 
             // Re-check recent in-process mints right before dropping so a concurrent
             // mint that refreshed `VALID UNTIL` is not raced and dropped.
-            if !pod_inactive && self.was_recently_minted_active(&role, expired_cutoff) {
+            if self.was_recently_minted_active(&role, expired_cutoff) {
                 continue;
             }
 
