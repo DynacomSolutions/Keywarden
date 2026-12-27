@@ -1752,6 +1752,7 @@ mod rereview_races {
     struct HookGate {
         inner: DbGateClient,
         pause_mint: AtomicBool,
+        pause_before_mint: AtomicBool,
         pause_sweep: AtomicBool,
         fail_drop_tenant: AtomicBool,
         pause_drop: AtomicBool,
@@ -1766,6 +1767,7 @@ mod rereview_races {
             Arc::new(Self {
                 inner: DbGateClient::new(&h.db_gate_socket, current_uid()),
                 pause_mint: AtomicBool::new(false),
+                pause_before_mint: AtomicBool::new(false),
                 pause_sweep: AtomicBool::new(false),
                 fail_drop_tenant: AtomicBool::new(false),
                 pause_drop: AtomicBool::new(false),
@@ -1794,6 +1796,7 @@ mod rereview_races {
             t: &str,
             e: OffsetDateTime,
         ) -> Result<MintResponse, BrokerError> {
+            self.pause(&self.pause_before_mint).await;
             if self.fail_mint.swap(false, Ordering::SeqCst) {
                 return Err(BrokerError::DbGateUnavailable(
                     "injected mint failure".to_owned(),
@@ -2494,6 +2497,138 @@ mod rereview_races {
         assert!(
             after_sweep.is_ok(),
             "sweep must repair queued post-write resync mismatch: {after_sweep:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m1_reconcile_converges_across_overlapping_third_renewal() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r4c-3way");
+        let p = test_peer("pod-b", "agents");
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s2, p2, r2) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 600, "jti-r4-3way-000000000001"),
+        );
+        let renew = tokio::spawn(async move { s2.request_db_read(p2, r2).await });
+        gate.reached.notified().await;
+        svc.request_db_read(p.clone(), rqm(&h, "pod-b", 60, "jti-r4-3way-000000000002"))
+            .await
+            .unwrap();
+        // Pause again right after the corrective 10h mint in reconcile_db_role round 0,
+        // then insert a 12h active grant before round 0's verification read runs.
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        gate.go.notify_one();
+        gate.reached.notified().await;
+        let now = h.now();
+        let exp_12h = now + Duration::minutes(720);
+        h.store
+            .insert_grant(&keywarden_broker::GrantRecord {
+                id: "grant-12h-overlapping".to_owned(),
+                kind: GrantKind::DbRead,
+                pod: "pod-b".to_owned(),
+                session: "sess-12h".to_owned(),
+                principal: None,
+                key_fingerprint: None,
+                nodes: vec!["billing".to_owned()],
+                first_grant_at: now,
+                expires_at: exp_12h,
+                state: GrantState::Active,
+                approver: "thomas".to_owned(),
+                issuer: "test-issuer".to_owned(),
+                serials: Vec::new(),
+                metadata: json!({"tenant": "billing"}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        gate.go.notify_one();
+        let res = renew.await.unwrap();
+        let q = r4_q(&svc, &p).await;
+        h.stop().await;
+        assert!(
+            res.is_ok(),
+            "reconcile_db_role should converge across overlapping 12h grant: {res:?}"
+        );
+        assert!(
+            q.is_ok(),
+            "query against 12h effective grant must succeed after convergence: {q:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m1_sweep_cancellation_and_restart_recover_pending_resync() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r4c-cancel");
+        let p = test_peer("pod-b", "agents");
+        // Seed startup sweep first so Part A specifically exercises pending_db_resyncs.
+        svc.sweep_stale_db_roles().await.unwrap();
+
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s2, p2, r2) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 600, "jti-r4-cancel-0000000001"),
+        );
+        let renew = tokio::spawn(async move { s2.request_db_read(p2, r2).await });
+        gate.reached.notified().await;
+        svc.request_db_read(p.clone(), rqm(&h, "pod-b", 60, "jti-r4-cancel-0000000002"))
+            .await
+            .unwrap();
+        gate.fail_next_mints.store(3, Ordering::SeqCst);
+        gate.go.notify_one();
+        assert!(renew.await.unwrap().is_err());
+
+        // Part A: abort sweep mid-await before mint executes; pending entry must not be lost.
+        gate.pause_before_mint.store(true, Ordering::SeqCst);
+        let s_cancel = Arc::clone(&svc);
+        let sweep_task = tokio::spawn(async move { s_cancel.sweep_stale_db_roles().await });
+        gate.reached.notified().await;
+        sweep_task.abort();
+        let _ = sweep_task.await;
+        assert!(
+            r4_q(&svc, &p).await.is_err(),
+            "role must still be mismatched after aborted sweep"
+        );
+        svc.sweep_stale_db_roles().await.unwrap();
+        assert!(
+            r4_q(&svc, &p).await.is_ok(),
+            "subsequent sweep must still repair pending entry after cancellation"
+        );
+
+        // Part B: simulate broker restart (fresh BrokerService with empty in-memory queue)
+        // when a new 12h grant failed post-insert resync while PG still has the 10h password.
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s3, p3, r3) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 720, "jti-r4-cancel-0000000003"),
+        );
+        let renew2 = tokio::spawn(async move { s3.request_db_read(p3, r3).await });
+        gate.reached.notified().await;
+        svc.request_db_read(p.clone(), rqm(&h, "pod-b", 60, "jti-r4-cancel-0000000004"))
+            .await
+            .unwrap();
+        gate.fail_next_mints.store(3, Ordering::SeqCst);
+        gate.go.notify_one();
+        assert!(renew2.await.unwrap().is_err());
+        drop(svc);
+
+        let restarted = broker(&h, Arc::clone(&gate), "sp-r4c-restarted");
+        assert!(
+            r4_q(&restarted, &p).await.is_err(),
+            "role must be mismatched immediately after broker restart"
+        );
+        restarted.sweep_stale_db_roles().await.unwrap();
+        let after_restart_sweep = r4_q(&restarted, &p).await;
+        h.stop().await;
+        assert!(
+            after_restart_sweep.is_ok(),
+            "first sweep after broker restart must repair active grant mismatch: {after_restart_sweep:?}"
         );
     }
 

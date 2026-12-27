@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
@@ -942,6 +943,7 @@ pub struct BrokerService {
     db_sweep_cursor: Mutex<String>,
     in_flight_db_mints: Mutex<BTreeMap<String, usize>>,
     pending_db_resyncs: Mutex<BTreeMap<(String, String), OffsetDateTime>>,
+    db_startup_resync_seeded: AtomicBool,
 }
 
 struct InFlightDbMintGuard<'a> {
@@ -1026,6 +1028,7 @@ impl BrokerService {
             db_sweep_cursor: Mutex::new(String::new()),
             in_flight_db_mints: Mutex::new(BTreeMap::new()),
             pending_db_resyncs: Mutex::new(BTreeMap::new()),
+            db_startup_resync_seeded: AtomicBool::new(false),
         })
     }
 
@@ -5135,10 +5138,11 @@ impl BrokerService {
 
     /// Reconciles a single `(pod_uid, tenant)` PostgreSQL role against fresh store state.
     ///
-    /// Reads active grants immediately before acting, performs either a re-mint or a conditional
-    /// drop (using `drop_cutoff`), and then re-reads active grants immediately afterward so any
-    /// concurrent renewal (longer or shorter) or concurrent revocation that raced with the action
-    /// is corrected before returning.
+    /// Iterates up to `MAX_RECONCILE_ROUNDS` times: reads active grants, performs either a
+    /// re-mint or a conditional drop (using `drop_cutoff`), and immediately re-reads active
+    /// grants to verify convergence. Store errors during verification are never swallowed, and
+    /// if concurrent writes prevent convergence within the bounded rounds, returns an error so
+    /// callers retry or queue a sweep repair.
     #[allow(clippy::too_many_arguments)]
     async fn reconcile_db_role(
         &self,
@@ -5151,80 +5155,66 @@ impl BrokerService {
         now: OffsetDateTime,
         skip_mint_if_cutoff_lte_active: bool,
     ) -> Result<usize, BrokerError> {
+        const MAX_RECONCILE_ROUNDS: usize = 4;
         let pod_hash = derive_pod_hash(pod_uid);
-        let drop_cutoff = truncate_to_micros(drop_cutoff);
-        let read_now = self.now().max(now);
-        let active_before = match self
-            .effective_db_read_grant(pod_uid, tenant, exclude_ids, read_now)
-            .await
-        {
-            Ok(grant) => grant.map(|g| truncate_to_micros(g.expires_at)),
-            Err(err) => {
-                if let Some(fallback) = store_err_fallback {
-                    fallback.map(truncate_to_micros)
-                } else {
-                    return Err(err);
-                }
-            }
-        };
-
+        let mut current_cutoff = truncate_to_micros(drop_cutoff);
+        let mut allow_skip = skip_mint_if_cutoff_lte_active;
         let mut dropped = 0usize;
-        match active_before {
-            Some(target_exp) => {
-                if skip_mint_if_cutoff_lte_active && drop_cutoff <= target_exp {
-                    return Ok(0);
-                }
-                db_gate.mint(&pod_hash, tenant, target_exp).await?;
-                let check_now = self.now().max(read_now);
-                match self
-                    .effective_db_read_grant(pod_uid, tenant, exclude_ids, check_now)
-                    .await
-                {
-                    Ok(Some(latest)) => {
-                        let latest_exp = truncate_to_micros(latest.expires_at);
-                        if latest_exp != target_exp {
-                            db_gate.mint(&pod_hash, tenant, latest_exp).await?;
+
+        for round in 0..MAX_RECONCILE_ROUNDS {
+            let read_now = self.now().max(now);
+            let desired = match self
+                .effective_db_read_grant(pod_uid, tenant, exclude_ids, read_now)
+                .await
+            {
+                Ok(grant) => grant.map(|g| truncate_to_micros(g.expires_at)),
+                Err(err) => {
+                    if round == 0 {
+                        if let Some(fallback) = store_err_fallback {
+                            fallback.map(truncate_to_micros)
+                        } else {
+                            return Err(err);
                         }
-                    }
-                    Ok(None) => {
-                        let resp = db_gate
-                            .drop_tenant_if_valid_until(&pod_hash, tenant, target_exp)
-                            .await?;
-                        dropped += resp.dropped.len();
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "warning: post-mint active grant re-read failed for pod '{pod_uid}' tenant '{tenant}': {err}"
-                        );
+                    } else {
+                        return Err(err);
                     }
                 }
-            }
-            None => {
-                let resp = db_gate
-                    .drop_tenant_if_valid_until(&pod_hash, tenant, drop_cutoff)
-                    .await?;
-                dropped += resp.dropped.len();
-                let check_now = self.now().max(read_now);
-                match self
-                    .effective_db_read_grant(pod_uid, tenant, exclude_ids, check_now)
-                    .await
-                {
-                    Ok(Some(latest)) => {
-                        let latest_exp = truncate_to_micros(latest.expires_at);
-                        db_gate.mint(&pod_hash, tenant, latest_exp).await?;
-                        // If a concurrent grant landed and we re-minted it, do not report it dropped.
-                        dropped = 0;
+            };
+
+            let applied = match desired {
+                Some(target_exp) => {
+                    if allow_skip && current_cutoff <= target_exp {
+                        return Ok(dropped);
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        eprintln!(
-                            "warning: post-drop active grant re-read failed for pod '{pod_uid}' tenant '{tenant}': {err}"
-                        );
-                    }
+                    db_gate.mint(&pod_hash, tenant, target_exp).await?;
+                    dropped = 0;
+                    current_cutoff = current_cutoff.max(target_exp);
+                    Some(target_exp)
                 }
+                None => {
+                    let resp = db_gate
+                        .drop_tenant_if_valid_until(&pod_hash, tenant, current_cutoff)
+                        .await?;
+                    dropped += resp.dropped.len();
+                    None
+                }
+            };
+            // After the first action, always enforce exact convergence on corrective rounds.
+            allow_skip = false;
+
+            let check_now = self.now().max(read_now);
+            let observed = self
+                .effective_db_read_grant(pod_uid, tenant, exclude_ids, check_now)
+                .await?
+                .map(|g| truncate_to_micros(g.expires_at));
+            if observed == applied {
+                return Ok(dropped);
             }
         }
-        Ok(dropped)
+
+        Err(BrokerError::DbGateUnavailable(format!(
+            "db-gate role reconciliation for pod '{pod_uid}' tenant '{tenant}' did not converge after {MAX_RECONCILE_ROUNDS} rounds"
+        )))
     }
 
     /// Rolls back a freshly minted delegated role when recording the child pod fails.
@@ -5424,18 +5414,61 @@ impl BrokerService {
         }
 
         let empty_exclude = BTreeSet::new();
+        // On the first sweep after startup (or broker restart), seed `pending_db_resyncs`
+        // once from durable active `db-read` grants so any active role mismatch left behind
+        // before a restart is repaired without re-scanning all active grants on every sweep.
+        if !self.db_startup_resync_seeded.load(Ordering::Acquire) && !*shutdown.borrow() {
+            let active = self.store.list_active_grants(now).await.inspect_err(|_| {
+                self.metrics.record_store_error("list_active_grants");
+            })?;
+            {
+                let mut map = self
+                    .pending_db_resyncs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for grant in active {
+                    if grant.kind != GrantKind::DbRead
+                        || grant.state != GrantState::Active
+                        || grant.expires_at <= now
+                    {
+                        continue;
+                    }
+                    for tenant in &grant.nodes {
+                        map.entry((grant.pod.clone(), tenant.clone()))
+                            .and_modify(|exp| {
+                                if grant.expires_at > *exp {
+                                    *exp = grant.expires_at;
+                                }
+                            })
+                            .or_insert(grant.expires_at);
+                        for child in extract_child_pods(&grant.metadata) {
+                            map.entry((child.pod, tenant.clone()))
+                                .and_modify(|exp| {
+                                    if grant.expires_at > *exp {
+                                        *exp = grant.expires_at;
+                                    }
+                                })
+                                .or_insert(grant.expires_at);
+                        }
+                    }
+                }
+            }
+            self.db_startup_resync_seeded.store(true, Ordering::Release);
+        }
+
+        // Snapshot pending resyncs without removing them first so cancelling this future
+        // mid-await never drops un-reconciled entries; remove each entry only after
+        // `reconcile_db_role` succeeds and no newer failure raised its cutoff.
         let pending_resyncs: Vec<((String, String), OffsetDateTime)> = {
-            let mut map = self
+            let map = self
                 .pending_db_resyncs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *map).into_iter().collect()
+            map.iter().map(|(k, &v)| (k.clone(), v)).collect()
         };
-        let mut requeue: Vec<((String, String), OffsetDateTime)> = Vec::new();
         for ((pod_uid, tenant), cutoff) in pending_resyncs {
             if *shutdown.borrow() {
-                requeue.push(((pod_uid, tenant), cutoff));
-                continue;
+                break;
             }
             let pod_hash = derive_pod_hash(&pod_uid);
             let is_in_flight = self
@@ -5443,7 +5476,6 @@ impl BrokerService {
                 .lock()
                 .is_ok_and(|m| m.contains_key(&pod_hash));
             if is_in_flight {
-                requeue.push(((pod_uid, tenant), cutoff));
                 continue;
             }
             let check_now = self.now().max(now);
@@ -5462,28 +5494,20 @@ impl BrokerService {
             {
                 Ok(n) => {
                     dropped += n;
+                    let mut map = self
+                        .pending_db_resyncs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let key = (pod_uid, tenant);
+                    if map.get(&key).is_some_and(|&stored| stored <= cutoff) {
+                        map.remove(&key);
+                    }
                 }
                 Err(err) => {
                     eprintln!(
                         "warning: sweep pending db-gate resync failed for pod '{pod_uid}' tenant '{tenant}': {err}"
                     );
-                    requeue.push(((pod_uid, tenant), cutoff));
                 }
-            }
-        }
-        if !requeue.is_empty() {
-            let mut map = self
-                .pending_db_resyncs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (key, cutoff) in requeue {
-                map.entry(key)
-                    .and_modify(|exp| {
-                        if cutoff > *exp {
-                            *exp = cutoff;
-                        }
-                    })
-                    .or_insert(cutoff);
             }
         }
 
