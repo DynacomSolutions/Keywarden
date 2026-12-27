@@ -495,6 +495,8 @@ fn pg_config_validation_and_ro_addr_parsing() {
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("super-secret-pass"));
     assert!(dbg.contains("REDACTED"));
+    assert!(dbg.contains("lock_timeout"));
+    assert_eq!(cfg.lock_timeout, keywarden_db_gate::DEFAULT_LOCK_TIMEOUT);
 
     // sslmode=disable rejected when VerifyFull is requested.
     let bad_tls_cfg = PgDbConfig::verify_full(

@@ -625,6 +625,33 @@ impl Store for InMemoryStore {
         Ok(out)
     }
 
+    async fn list_active_db_read_grants_for_target(
+        &self,
+        pod: &str,
+        tenant: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.check_available()?;
+        let g = self.lock();
+        let mut out: Vec<GrantRecord> = g
+            .grants
+            .values()
+            .filter(|rec| {
+                rec.kind == GrantKind::DbRead
+                    && rec.state == GrantState::Active
+                    && rec.expires_at > now
+                    && rec.nodes.iter().any(|t| t == tenant)
+                    && (rec.pod == pod
+                        || crate::store::extract_child_pod_uids(&rec.metadata)
+                            .iter()
+                            .any(|cp| cp == pod))
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|rec| rec.created_at);
+        Ok(out)
+    }
+
     async fn list_active_scoped_grants(
         &self,
         kind: GrantKind,

@@ -541,6 +541,30 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// Lists active, non-expired `db-read` grants that authorize `(pod, tenant)` either as the
+    /// owning pod or via `metadata.child_pods`.
+    async fn list_active_db_read_grants_for_target(
+        &self,
+        pod: &str,
+        tenant: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        let grants = self.list_active_grants(now).await?;
+        Ok(grants
+            .into_iter()
+            .filter(|rec| {
+                rec.kind == GrantKind::DbRead
+                    && rec.state == GrantState::Active
+                    && rec.expires_at > now
+                    && rec.nodes.iter().any(|t| t == tenant)
+                    && (rec.pod == pod
+                        || extract_child_pod_uids(&rec.metadata)
+                            .iter()
+                            .any(|cp| cp == pod))
+            })
+            .collect())
+    }
+
     /// Lists all active, non-expired grants of `kind` that carry `grant_scope` metadata.
     async fn list_active_scoped_grants(
         &self,

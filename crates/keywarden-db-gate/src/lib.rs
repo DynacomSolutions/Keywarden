@@ -9,8 +9,8 @@ pub mod sql_guard;
 
 pub use backend::memory::{FailureInjection, InMemoryDbBackend};
 pub use backend::postgres::{
-    parse_ro_addr, PgDbBackend, PgDbConfig, PgTlsMode, DEFAULT_MINT_TIMEOUT, DEFAULT_QUERY_TIMEOUT,
-    DEFAULT_STATEMENT_TIMEOUT,
+    parse_ro_addr, PgDbBackend, PgDbConfig, PgTlsMode, DEFAULT_LOCK_TIMEOUT, DEFAULT_MINT_TIMEOUT,
+    DEFAULT_QUERY_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT,
 };
 pub use backend::{DbBackend, DbQueryResult};
 pub use error::DbGateError;

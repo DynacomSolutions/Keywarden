@@ -50,6 +50,7 @@ Rules for the values:
 - `ssh-extend`: more time for an existing grant. The nodes must equal the approved set that the signer state holds for the grant. The set can have grown by an `ssh-amend` token.
 - `ssh-amend`: a node that is not in the approved set. The grant keeps its expiry. The verifier finds the grant by `pod` and `session`. A change inside the approved set and window needs no token. Removing a node never needs a token.
 - `db-read`: no 60-minute cap. Any `minutes >= 1` is accepted as long as the resulting expiry fits in a valid RFC 3339 UTC timestamp. A deployment can set an optional cap with `--max-db-read-minutes` (broker) or `--max-mint-ttl-seconds` (db-gate).
+  - **PostgreSQL `roAddr` isolation:** `keywarden db-gate` `--ro-addr` (`roAddr`) must point to a read-only replica or a separate database/cluster from `--minter-dsn`. If both point to the same PostgreSQL server and database, an agent query calling `SELECT pg_advisory_lock(<key>), pg_sleep(...)` shares the advisory lock namespace and can block conditional drops and mints on its own role.
 
 The limits keep the rules of the system that Keywarden replaces:
 

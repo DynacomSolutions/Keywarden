@@ -1049,6 +1049,41 @@ impl Store for PostgresStore {
         .await
     }
 
+    async fn list_active_db_read_grants_for_target(
+        &self,
+        pod: &str,
+        tenant: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<GrantRecord>, BrokerError> {
+        self.run_with_retry(|client| async move {
+            let rows = client
+                .query(
+                    "SELECT * FROM \"grant\" \
+                     WHERE kind = 'db-read' \
+                       AND state = 'active' \
+                       AND expires_at > $3 \
+                       AND $2 = ANY(nodes) \
+                       AND ( \
+                         pod = $1 \
+                         OR ( \
+                           jsonb_typeof(metadata->'child_pods') = 'array' \
+                           AND EXISTS ( \
+                             SELECT 1 FROM jsonb_array_elements(metadata->'child_pods') AS cp \
+                             WHERE cp->>'pod' = $1 \
+                                OR (jsonb_typeof(cp) = 'string' AND cp #>> '{}' = $1) \
+                           ) \
+                         ) \
+                       ) \
+                     ORDER BY created_at ASC",
+                    &[&pod, &tenant, &now],
+                )
+                .await
+                .map_err(|e| self.classify_pg_error(e))?;
+            rows.iter().map(row_to_grant).collect()
+        })
+        .await
+    }
+
     async fn list_active_scoped_grants(
         &self,
         kind: GrantKind,
