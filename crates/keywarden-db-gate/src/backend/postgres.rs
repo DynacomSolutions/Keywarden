@@ -999,8 +999,10 @@ fn role_advisory_lock_key(role: &str) -> i64 {
     ])
 }
 
+const MAX_LOCK_TIMEOUT_MS: u128 = i32::MAX as u128;
+
 fn format_lock_timeout_sql(timeout: Duration) -> String {
-    let ms = timeout.as_millis().max(1);
+    let ms = timeout.as_millis().clamp(1, MAX_LOCK_TIMEOUT_MS);
     format!("SET LOCAL lock_timeout = '{ms}ms'")
 }
 
@@ -1179,6 +1181,10 @@ mod tests {
         assert_eq!(
             format_lock_timeout_sql(Duration::from_millis(250)),
             "SET LOCAL lock_timeout = '250ms'"
+        );
+        assert_eq!(
+            format_lock_timeout_sql(Duration::from_secs(u64::MAX)),
+            format!("SET LOCAL lock_timeout = '{}ms'", i32::MAX)
         );
     }
 }

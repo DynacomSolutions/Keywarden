@@ -1744,7 +1744,7 @@ mod rereview_races {
     use keywarden_db_gate::{
         DbQueryResult, DropResponse, HealthzResponse, MintResponse, SweepResponse,
     };
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
     /// Real db-gate client that can pause after `mint` or before `sweep`, or fail `drop_tenant`.
@@ -1756,6 +1756,7 @@ mod rereview_races {
         fail_drop_tenant: AtomicBool,
         pause_drop: AtomicBool,
         fail_mint: AtomicBool,
+        fail_next_mints: AtomicUsize,
         reached: Notify,
         go: Notify,
     }
@@ -1769,6 +1770,7 @@ mod rereview_races {
                 fail_drop_tenant: AtomicBool::new(false),
                 pause_drop: AtomicBool::new(false),
                 fail_mint: AtomicBool::new(false),
+                fail_next_mints: AtomicUsize::new(0),
                 reached: Notify::new(),
                 go: Notify::new(),
             })
@@ -1796,6 +1798,21 @@ mod rereview_races {
                 return Err(BrokerError::DbGateUnavailable(
                     "injected mint failure".to_owned(),
                 ));
+            }
+            loop {
+                let remaining = self.fail_next_mints.load(Ordering::SeqCst);
+                if remaining == 0 {
+                    break;
+                }
+                if self
+                    .fail_next_mints
+                    .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return Err(BrokerError::DbGateUnavailable(
+                        "injected counted mint failure".to_owned(),
+                    ));
+                }
             }
             let r = self.inner.mint(p, t, e).await;
             self.pause(&self.pause_mint).await;
@@ -2397,6 +2414,86 @@ mod rereview_races {
         assert!(
             first.is_ok() && later.is_ok(),
             "first={first:?} later={later:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m1_resync_transient_failure_retries_and_recovers() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r4c-retry");
+        let p = test_peer("pod-b", "agents");
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s2, p2, r2) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 600, "jti-r4-retry-0000000000001"),
+        );
+        let renew = tokio::spawn(async move { s2.request_db_read(p2, r2).await });
+        gate.reached.notified().await;
+        svc.request_db_read(
+            p.clone(),
+            rqm(&h, "pod-b", 60, "jti-r4-retry-0000000000002"),
+        )
+        .await
+        .unwrap();
+        // Fail the first post-insert resync attempt; bounded retry should recover.
+        gate.fail_next_mints.store(1, Ordering::SeqCst);
+        gate.go.notify_one();
+        let res = renew.await.unwrap();
+        let q = r4_q(&svc, &p).await;
+        h.stop().await;
+        assert!(
+            res.is_ok(),
+            "expected transient resync retry to succeed: {res:?}"
+        );
+        assert!(
+            q.is_ok(),
+            "expected query after retry recovery to succeed: {q:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m1_resync_persistent_failure_returns_err_and_sweep_repairs() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r4c-sweep");
+        let p = test_peer("pod-b", "agents");
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s2, p2, r2) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 600, "jti-r4-sweep-0000000000001"),
+        );
+        let renew = tokio::spawn(async move { s2.request_db_read(p2, r2).await });
+        gate.reached.notified().await;
+        svc.request_db_read(
+            p.clone(),
+            rqm(&h, "pod-b", 60, "jti-r4-sweep-0000000000002"),
+        )
+        .await
+        .unwrap();
+        // Fail all 3 post-insert resync attempts so request_db_read must surface the error
+        // and queue (pod-b, billing) for sweep repair.
+        gate.fail_next_mints.store(3, Ordering::SeqCst);
+        gate.go.notify_one();
+        let res = renew.await.unwrap();
+        assert!(
+            res.is_err(),
+            "post-insert resync failure must not be swallowed: {res:?}"
+        );
+        let before_sweep = r4_q(&svc, &p).await;
+        assert!(
+            before_sweep.is_err(),
+            "role should still have 1h password before sweep repair: {before_sweep:?}"
+        );
+        // Sweep runs with no ended grants in store and must repair the queued active target.
+        svc.sweep_stale_db_roles().await.unwrap();
+        let after_sweep = r4_q(&svc, &p).await;
+        h.stop().await;
+        assert!(
+            after_sweep.is_ok(),
+            "sweep must repair queued post-write resync mismatch: {after_sweep:?}"
         );
     }
 

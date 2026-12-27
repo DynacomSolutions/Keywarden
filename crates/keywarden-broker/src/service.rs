@@ -941,6 +941,7 @@ pub struct BrokerService {
     label_sweep: Mutex<LabelSweepState>,
     db_sweep_cursor: Mutex<String>,
     in_flight_db_mints: Mutex<BTreeMap<String, usize>>,
+    pending_db_resyncs: Mutex<BTreeMap<(String, String), OffsetDateTime>>,
 }
 
 struct InFlightDbMintGuard<'a> {
@@ -1024,6 +1025,7 @@ impl BrokerService {
             label_sweep: Mutex::new(LabelSweepState::default()),
             db_sweep_cursor: Mutex::new(String::new()),
             in_flight_db_mints: Mutex::new(BTreeMap::new()),
+            pending_db_resyncs: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -3318,7 +3320,7 @@ impl BrokerService {
                 now,
                 "post-update",
             )
-            .await;
+            .await?;
             self.metrics
                 .record_grant(GrantKind::DbRead.as_str(), "delegate_issue");
             return Ok(DbReadResponse {
@@ -3497,15 +3499,16 @@ impl BrokerService {
             }
             return Err(err);
         }
-        self.resync_db_role_after_write(
-            db_gate.as_ref(),
-            &peer.pod_uid,
-            &req.tenant,
-            mint_not_after,
-            now,
-            "post-insert",
-        )
-        .await;
+        let resync_res = self
+            .resync_db_role_after_write(
+                db_gate.as_ref(),
+                &peer.pod_uid,
+                &req.tenant,
+                mint_not_after,
+                now,
+                "post-insert",
+            )
+            .await;
 
         let _ = self
             .store
@@ -3547,6 +3550,8 @@ impl BrokerService {
 
         self.metrics
             .record_grant(GrantKind::DbRead.as_str(), "issue");
+
+        resync_res?;
 
         Ok(DbReadResponse {
             grant_id,
@@ -5058,6 +5063,10 @@ impl BrokerService {
     /// store commit (e.g., 10h and 1h approvals racing, or `owner_revoke` racing with renewal),
     /// the database role is re-minted to the current effective active expiry or dropped if no
     /// active grant remains.
+    ///
+    /// Retries transient failures briefly; if all attempts fail, queues `(pod_uid, tenant)` for
+    /// unconditional repair on the next `sweep_stale_db_roles` pass and returns the error so the
+    /// caller never silently succeeds with a mismatched PostgreSQL role password.
     async fn resync_db_role_after_write(
         &self,
         db_gate: &dyn DbGateTransport,
@@ -5066,25 +5075,51 @@ impl BrokerService {
         mint_not_after: OffsetDateTime,
         now: OffsetDateTime,
         phase: &str,
-    ) {
+    ) -> Result<(), BrokerError> {
+        const RETRY_DELAYS_MS: [u64; 2] = [20, 50];
         let empty_exclude = BTreeSet::new();
-        let check_now = self.now().max(now);
-        if let Err(reconcile_err) = self
-            .reconcile_db_role(
-                db_gate,
-                pod_uid,
-                tenant,
-                &empty_exclude,
-                mint_not_after,
-                None,
-                check_now,
-                false,
-            )
-            .await
-        {
-            eprintln!(
-                "warning: {phase} db-gate re-sync failed for pod '{pod_uid}' tenant '{tenant}': {reconcile_err}"
-            );
+        let mut attempt = 0usize;
+        loop {
+            let check_now = self.now().max(now);
+            match self
+                .reconcile_db_role(
+                    db_gate,
+                    pod_uid,
+                    tenant,
+                    &empty_exclude,
+                    mint_not_after,
+                    None,
+                    check_now,
+                    false,
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(reconcile_err) => {
+                    if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt) {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    eprintln!(
+                        "warning: {phase} db-gate re-sync failed for pod '{pod_uid}' tenant '{tenant}' after {} attempts (queued for sweep repair): {reconcile_err}",
+                        attempt + 1
+                    );
+                    let mut pending = self
+                        .pending_db_resyncs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    pending
+                        .entry((pod_uid.to_owned(), tenant.to_owned()))
+                        .and_modify(|exp| {
+                            if mint_not_after > *exp {
+                                *exp = mint_not_after;
+                            }
+                        })
+                        .or_insert(mint_not_after);
+                    return Err(reconcile_err);
+                }
+            }
         }
     }
 
@@ -5388,11 +5423,74 @@ impl BrokerService {
             }
         }
 
+        let empty_exclude = BTreeSet::new();
+        let pending_resyncs: Vec<((String, String), OffsetDateTime)> = {
+            let mut map = self
+                .pending_db_resyncs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *map).into_iter().collect()
+        };
+        let mut requeue: Vec<((String, String), OffsetDateTime)> = Vec::new();
+        for ((pod_uid, tenant), cutoff) in pending_resyncs {
+            if *shutdown.borrow() {
+                requeue.push(((pod_uid, tenant), cutoff));
+                continue;
+            }
+            let pod_hash = derive_pod_hash(&pod_uid);
+            let is_in_flight = self
+                .in_flight_db_mints
+                .lock()
+                .is_ok_and(|m| m.contains_key(&pod_hash));
+            if is_in_flight {
+                requeue.push(((pod_uid, tenant), cutoff));
+                continue;
+            }
+            let check_now = self.now().max(now);
+            match self
+                .reconcile_db_role(
+                    db_gate.as_ref(),
+                    &pod_uid,
+                    &tenant,
+                    &empty_exclude,
+                    cutoff,
+                    None,
+                    check_now,
+                    false,
+                )
+                .await
+            {
+                Ok(n) => {
+                    dropped += n;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warning: sweep pending db-gate resync failed for pod '{pod_uid}' tenant '{tenant}': {err}"
+                    );
+                    requeue.push(((pod_uid, tenant), cutoff));
+                }
+            }
+        }
+        if !requeue.is_empty() {
+            let mut map = self
+                .pending_db_resyncs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (key, cutoff) in requeue {
+                map.entry(key)
+                    .and_modify(|exp| {
+                        if cutoff > *exp {
+                            *exp = cutoff;
+                        }
+                    })
+                    .or_insert(cutoff);
+            }
+        }
+
         if targets.is_empty() || *shutdown.borrow() {
             return Ok(dropped);
         }
 
-        let empty_exclude = BTreeSet::new();
         for ((pod_uid, tenant), ended_max_exp) in targets {
             if *shutdown.borrow() {
                 break;
