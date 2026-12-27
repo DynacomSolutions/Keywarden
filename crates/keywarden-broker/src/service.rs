@@ -942,8 +942,50 @@ pub struct BrokerService {
     label_sweep: Mutex<LabelSweepState>,
     db_sweep_cursor: Mutex<String>,
     in_flight_db_mints: Mutex<BTreeMap<String, usize>>,
-    pending_db_resyncs: Mutex<BTreeMap<(String, String), OffsetDateTime>>,
+    pending_db_resyncs: Mutex<PendingDbResyncQueue>,
     db_startup_resync_seeded: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingDbResync {
+    cutoff: OffsetDateTime,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+struct PendingDbResyncQueue {
+    next_gen: u64,
+    entries: BTreeMap<(String, String), PendingDbResync>,
+}
+
+impl PendingDbResyncQueue {
+    fn enqueue(&mut self, pod_uid: String, tenant: String, cutoff: OffsetDateTime) {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.entries
+            .entry((pod_uid, tenant))
+            .and_modify(|entry| {
+                if cutoff > entry.cutoff {
+                    entry.cutoff = cutoff;
+                }
+                entry.generation = generation;
+            })
+            .or_insert(PendingDbResync { cutoff, generation });
+    }
+
+    fn snapshot(&self) -> Vec<((String, String), PendingDbResync)> {
+        self.entries.iter().map(|(k, &v)| (k.clone(), v)).collect()
+    }
+
+    fn remove_if_gen(&mut self, key: &(String, String), generation: u64) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|stored| stored.generation == generation)
+        {
+            self.entries.remove(key);
+        }
+    }
 }
 
 struct InFlightDbMintGuard<'a> {
@@ -1027,7 +1069,7 @@ impl BrokerService {
             label_sweep: Mutex::new(LabelSweepState::default()),
             db_sweep_cursor: Mutex::new(String::new()),
             in_flight_db_mints: Mutex::new(BTreeMap::new()),
-            pending_db_resyncs: Mutex::new(BTreeMap::new()),
+            pending_db_resyncs: Mutex::new(PendingDbResyncQueue::default()),
             db_startup_resync_seeded: AtomicBool::new(false),
         })
     }
@@ -5112,14 +5154,7 @@ impl BrokerService {
                         .pending_db_resyncs
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    pending
-                        .entry((pod_uid.to_owned(), tenant.to_owned()))
-                        .and_modify(|exp| {
-                            if mint_not_after > *exp {
-                                *exp = mint_not_after;
-                            }
-                        })
-                        .or_insert(mint_not_after);
+                    pending.enqueue(pod_uid.to_owned(), tenant.to_owned(), mint_not_after);
                     return Err(reconcile_err);
                 }
             }
@@ -5422,7 +5457,7 @@ impl BrokerService {
                 self.metrics.record_store_error("list_active_grants");
             })?;
             {
-                let mut map = self
+                let mut queue = self
                     .pending_db_resyncs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -5434,21 +5469,9 @@ impl BrokerService {
                         continue;
                     }
                     for tenant in &grant.nodes {
-                        map.entry((grant.pod.clone(), tenant.clone()))
-                            .and_modify(|exp| {
-                                if grant.expires_at > *exp {
-                                    *exp = grant.expires_at;
-                                }
-                            })
-                            .or_insert(grant.expires_at);
+                        queue.enqueue(grant.pod.clone(), tenant.clone(), grant.expires_at);
                         for child in extract_child_pods(&grant.metadata) {
-                            map.entry((child.pod, tenant.clone()))
-                                .and_modify(|exp| {
-                                    if grant.expires_at > *exp {
-                                        *exp = grant.expires_at;
-                                    }
-                                })
-                                .or_insert(grant.expires_at);
+                            queue.enqueue(child.pod, tenant.clone(), grant.expires_at);
                         }
                     }
                 }
@@ -5458,15 +5481,15 @@ impl BrokerService {
 
         // Snapshot pending resyncs without removing them first so cancelling this future
         // mid-await never drops un-reconciled entries; remove each entry only after
-        // `reconcile_db_role` succeeds and no newer failure raised its cutoff.
-        let pending_resyncs: Vec<((String, String), OffsetDateTime)> = {
-            let map = self
+        // `reconcile_db_role` succeeds and only if its generation matches the snapshot.
+        let pending_resyncs: Vec<((String, String), PendingDbResync)> = {
+            let queue = self
                 .pending_db_resyncs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.iter().map(|(k, &v)| (k.clone(), v)).collect()
+            queue.snapshot()
         };
-        for ((pod_uid, tenant), cutoff) in pending_resyncs {
+        for ((pod_uid, tenant), entry) in pending_resyncs {
             if *shutdown.borrow() {
                 break;
             }
@@ -5485,7 +5508,7 @@ impl BrokerService {
                     &pod_uid,
                     &tenant,
                     &empty_exclude,
-                    cutoff,
+                    entry.cutoff,
                     None,
                     check_now,
                     false,
@@ -5494,14 +5517,12 @@ impl BrokerService {
             {
                 Ok(n) => {
                     dropped += n;
-                    let mut map = self
+                    let mut queue = self
                         .pending_db_resyncs
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     let key = (pod_uid, tenant);
-                    if map.get(&key).is_some_and(|&stored| stored <= cutoff) {
-                        map.remove(&key);
-                    }
+                    queue.remove_if_gen(&key, entry.generation);
                 }
                 Err(err) => {
                     eprintln!(

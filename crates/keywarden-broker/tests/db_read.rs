@@ -1757,6 +1757,7 @@ mod rereview_races {
         fail_drop_tenant: AtomicBool,
         pause_drop: AtomicBool,
         fail_mint: AtomicBool,
+        skip_fail_mints: AtomicUsize,
         fail_next_mints: AtomicUsize,
         reached: Notify,
         go: Notify,
@@ -1772,6 +1773,7 @@ mod rereview_races {
                 fail_drop_tenant: AtomicBool::new(false),
                 pause_drop: AtomicBool::new(false),
                 fail_mint: AtomicBool::new(false),
+                skip_fail_mints: AtomicUsize::new(0),
                 fail_next_mints: AtomicUsize::new(0),
                 reached: Notify::new(),
                 go: Notify::new(),
@@ -1802,19 +1804,41 @@ mod rereview_races {
                     "injected mint failure".to_owned(),
                 ));
             }
+            let mut skipped = false;
             loop {
-                let remaining = self.fail_next_mints.load(Ordering::SeqCst);
-                if remaining == 0 {
+                let skip = self.skip_fail_mints.load(Ordering::SeqCst);
+                if skip == 0 {
                     break;
                 }
                 if self
-                    .fail_next_mints
-                    .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .skip_fail_mints
+                    .compare_exchange(skip, skip - 1, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    return Err(BrokerError::DbGateUnavailable(
-                        "injected counted mint failure".to_owned(),
-                    ));
+                    skipped = true;
+                    break;
+                }
+            }
+            if !skipped {
+                loop {
+                    let remaining = self.fail_next_mints.load(Ordering::SeqCst);
+                    if remaining == 0 {
+                        break;
+                    }
+                    if self
+                        .fail_next_mints
+                        .compare_exchange(
+                            remaining,
+                            remaining - 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        return Err(BrokerError::DbGateUnavailable(
+                            "injected counted mint failure".to_owned(),
+                        ));
+                    }
                 }
             }
             let r = self.inner.mint(p, t, e).await;
@@ -2629,6 +2653,81 @@ mod rereview_races {
         assert!(
             after_restart_sweep.is_ok(),
             "first sweep after broker restart must repair active grant mismatch: {after_restart_sweep:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m1_sweep_preserves_concurrent_same_cutoff_pending_resync() {
+        let h = DbReadHarness::start(|_| {}).await;
+        let gate = HookGate::new(&h);
+        let svc = broker(&h, Arc::clone(&gate), "sp-r4d-gen");
+        let p = test_peer("pod-b", "agents");
+        // Seed startup sweep first so this test exercises pending_db_resyncs generation tracking.
+        svc.sweep_stale_db_roles().await.unwrap();
+
+        // Enqueue gen 1 with cutoff = now + 600m (10h grant active, PG left at 1h password).
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let (s2, p2, r2) = (
+            Arc::clone(&svc),
+            p.clone(),
+            rqm(&h, "pod-b", 600, "jti-r4-gen-0000000000001"),
+        );
+        let renew1 = tokio::spawn(async move { s2.request_db_read(p2, r2).await });
+        gate.reached.notified().await;
+        let g_short = svc
+            .request_db_read(p.clone(), rqm(&h, "pod-b", 60, "jti-r4-gen-0000000000002"))
+            .await
+            .unwrap();
+        let pod_hash = g_short
+            .role
+            .strip_prefix("agro_")
+            .and_then(|s| s.strip_suffix("_billing"))
+            .expect("role format")
+            .to_owned();
+        gate.fail_next_mints.store(3, Ordering::SeqCst);
+        gate.go.notify_one();
+        assert!(renew1.await.unwrap().is_err());
+
+        // Start Sweep #1 and pause it right after its corrective mint for gen 1,
+        // before Sweep #1 finishes reconcile_db_role and removes the pending entry.
+        gate.pause_mint.store(true, Ordering::SeqCst);
+        let s_sweep = Arc::clone(&svc);
+        let sweep1 = tokio::spawn(async move { s_sweep.sweep_stale_db_roles().await });
+        gate.reached.notified().await;
+
+        // While Sweep #1 is paused, a concurrent 10h renewal (same cutoff = now + 600m)
+        // fails its 3 post-insert resync attempts, re-enqueuing the same key with the same
+        // cutoff and bumping generation to gen 2, while a concurrent shorter mint leaves PG
+        // at the 1h password.
+        gate.skip_fail_mints.store(1, Ordering::SeqCst);
+        gate.fail_next_mints.store(3, Ordering::SeqCst);
+        let renew2 = svc
+            .request_db_read(p.clone(), rqm(&h, "pod-b", 600, "jti-r4-gen-0000000000003"))
+            .await;
+        assert!(
+            renew2.is_err(),
+            "concurrent renewal post-insert resync must fail and enqueue gen 2"
+        );
+        gate.inner
+            .mint(&pod_hash, "billing", h.now() + Duration::minutes(60))
+            .await
+            .expect("simulate concurrent shorter mint overwriting PG role");
+
+        // Resume Sweep #1. It must NOT remove gen 2 even though the stored cutoff is unchanged.
+        gate.go.notify_one();
+        sweep1.await.unwrap().expect("sweep 1");
+        assert!(
+            r4_q(&svc, &p).await.is_err(),
+            "PG role is still at the 1h password immediately after Sweep #1"
+        );
+
+        // Sweep #2 must still see gen 2 and repair PG back to the 10h password.
+        svc.sweep_stale_db_roles().await.expect("sweep 2");
+        let after_sweep2 = r4_q(&svc, &p).await;
+        h.stop().await;
+        assert!(
+            after_sweep2.is_ok(),
+            "sweep 2 must repair concurrent same-cutoff pending resync: {after_sweep2:?}"
         );
     }
 
